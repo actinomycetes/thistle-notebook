@@ -254,5 +254,40 @@ class SemaphoreConcurrencyTests(unittest.TestCase):
         asyncio.run(run())
 
 
+class ConfigAndNormalizationTests(unittest.TestCase):
+    def test_normalize_embeddings_handles_unnormalized_and_zero_vectors(self) -> None:
+        normed = rag_server.normalize_embeddings([[3.0, 4.0], [0.0, 0.0]])
+        self.assertAlmostEqual(float(normed[0][0]), 0.6, places=5)
+        self.assertAlmostEqual(float(normed[0][1]), 0.8, places=5)
+        self.assertEqual([float(x) for x in normed[1]], [0.0, 0.0])
+
+    def test_resolve_env_file_and_bom_loading(self) -> None:
+        import os
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env_path = Path(tmp) / "custom.env"
+            env_path.write_text("\ufeffTEST_RAG_BOM_KEY=from_file\nTEST_RAG_EXISTING=ignored\n", encoding="utf-8")
+            prev_env = os.environ.get("RAG_ENV_FILE")
+            prev_existing = os.environ.get("TEST_RAG_EXISTING")
+            os.environ["RAG_ENV_FILE"] = str(env_path)
+            os.environ["TEST_RAG_EXISTING"] = "kept"
+            try:
+                self.assertEqual(rag_server.resolve_env_file(), env_path)
+                self.assertEqual(sync_wiki.resolve_env_file(), env_path)
+                rag_server._load_dotenv_file(env_path)
+                self.assertEqual(os.environ.get("TEST_RAG_BOM_KEY"), "from_file")
+                self.assertEqual(os.environ.get("TEST_RAG_EXISTING"), "kept")
+            finally:
+                os.environ.pop("TEST_RAG_BOM_KEY", None)
+                if prev_env is None:
+                    os.environ.pop("RAG_ENV_FILE", None)
+                else:
+                    os.environ["RAG_ENV_FILE"] = prev_env
+                if prev_existing is None:
+                    os.environ.pop("TEST_RAG_EXISTING", None)
+                else:
+                    os.environ["TEST_RAG_EXISTING"] = prev_existing
+
+
 if __name__ == "__main__":
     unittest.main()

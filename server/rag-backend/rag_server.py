@@ -46,10 +46,10 @@ BASE_DIR = Path(__file__).resolve().parent
 
 
 def _load_dotenv_file(path: Path) -> None:
-    """Load KEY=VALUE pairs from a local .env file without overriding existing environment variables."""
+    """Load KEY=VALUE pairs from a .env file without overriding existing environment variables."""
     if not path.is_file():
         return
-    for raw_line in path.read_text(encoding="utf-8").splitlines():
+    for raw_line in path.read_text(encoding="utf-8-sig").splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
@@ -60,7 +60,12 @@ def _load_dotenv_file(path: Path) -> None:
             os.environ[key] = value
 
 
-_load_dotenv_file(BASE_DIR / ".env")
+def resolve_env_file(base_dir: Path = BASE_DIR) -> Path:
+    custom = os.getenv("RAG_ENV_FILE", "").strip()
+    return Path(custom) if custom else (base_dir / ".env")
+
+
+_load_dotenv_file(resolve_env_file())
 
 WIKI_EXPORT_DIR = Path(os.getenv("WIKI_EXPORT_DIR", str(BASE_DIR / "wiki_export")))
 RAG_INDEX_DIR = Path(os.getenv("RAG_INDEX_DIR", str(BASE_DIR / "rag_index")))
@@ -333,6 +338,23 @@ def fuse_rrf_rankings(
 # Embeddings & Hybrid Index (atomic hot-reload)
 # ---------------------------------------------------------------------------
 
+def normalize_embeddings(vectors: Any) -> Any:
+    """L2-normalize a 2D matrix of embeddings (NumPy array or nested Python floats), preserving zero rows."""
+    if np is not None:
+        arr = np.asarray(vectors, dtype=np.float32)
+        if arr.ndim == 2 and arr.shape[0] > 0:
+            norms = np.linalg.norm(arr, axis=1, keepdims=True)
+            norms = np.where(norms > 0, norms, 1.0)
+            arr = arr / norms
+        return arr
+    out: list[list[float]] = []
+    for row in vectors:
+        vals = [float(x) for x in row]
+        norm = sum(x * x for x in vals) ** 0.5
+        out.append([x / norm for x in vals] if norm > 0 else vals)
+    return out
+
+
 async def get_embeddings(texts: Sequence[str], batch_size: int = 32) -> Any:
     if httpx is None or np is None:
         raise RuntimeError("httpx and numpy are required to compute embeddings.")
@@ -350,12 +372,7 @@ async def get_embeddings(texts: Sequence[str], batch_size: int = 32) -> Any:
             if not isinstance(embs, list) or len(embs) != len(batch):
                 raise RuntimeError("Unexpected response shape from Ollama /api/embed.")
             vectors.extend(embs)
-    arr = np.asarray(vectors, dtype=np.float32)
-    if arr.ndim == 2 and arr.shape[0] > 0:
-        norms = np.linalg.norm(arr, axis=1, keepdims=True)
-        norms = np.where(norms > 0, norms, 1.0)
-        arr = arr / norms
-    return arr
+    return normalize_embeddings(vectors)
 
 
 @dataclass(frozen=True)
@@ -386,7 +403,7 @@ class HybridIndex:
             self._state = IndexState(chunks=[], embeddings=None, bm25=None)
             return 0
         chunks = json.loads(meta_path.read_text(encoding="utf-8"))
-        embeddings = np.load(emb_path)
+        embeddings = normalize_embeddings(np.load(emb_path))
         if len(chunks) != len(embeddings):
             logger.warning(
                 "Index mismatch (%d chunks vs %d embeddings); ignoring corrupt index.",

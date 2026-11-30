@@ -43,7 +43,7 @@ BASE_DIR = Path(__file__).resolve().parent
 def _load_dotenv_file(path: Path) -> None:
     if not path.is_file():
         return
-    for raw_line in path.read_text(encoding="utf-8").splitlines():
+    for raw_line in path.read_text(encoding="utf-8-sig").splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
@@ -54,7 +54,12 @@ def _load_dotenv_file(path: Path) -> None:
             os.environ[key] = value
 
 
-_load_dotenv_file(BASE_DIR / ".env")
+def resolve_env_file(base_dir: Path = BASE_DIR) -> Path:
+    custom = os.getenv("RAG_ENV_FILE", "").strip()
+    return Path(custom) if custom else (base_dir / ".env")
+
+
+_load_dotenv_file(resolve_env_file())
 
 WIKI_BASE_URL = os.getenv("WIKI_BASE_URL", "https://www.wiki.ed.ac.uk").rstrip("/")
 WIKI_SPACE_KEY = os.getenv("WIKI_SPACE_KEY", "TAG")
