@@ -168,6 +168,91 @@ class SyncWikiTests(unittest.TestCase):
             sync_wiki.trigger_reindex(server_url="http://127.0.0.1:8000", token="replace-with-strong-lab-secret")
         )
 
+    def test_resolve_next_page_url_follows_links_next_even_when_server_caps_limit(self) -> None:
+        cur = "https://www.wiki.ed.ac.uk/rest/api/content?spaceKey=TAG&start=0&limit=50"
+        payload = {
+            "results": [{"id": str(i)} for i in range(25)],  # server capped at 25 < 50
+            "_links": {
+                "base": "https://www.wiki.ed.ac.uk",
+                "next": "/rest/api/content?spaceKey=TAG&start=25&limit=25",
+            },
+        }
+        nxt = sync_wiki.resolve_next_page_url("https://www.wiki.ed.ac.uk", payload, cur, fallback_limit=50)
+        self.assertEqual(nxt, "https://www.wiki.ed.ac.uk/rest/api/content?spaceKey=TAG&start=25&limit=25")
+
+    def test_resolve_next_page_url_handles_context_path_and_stops_on_last_page(self) -> None:
+        cur = "https://wiki.example/confluence/rest/api/content?start=0"
+        payload_rel = {
+            "results": [{"id": "1"}],
+            "_links": {"base": "https://wiki.example/confluence", "next": "/rest/api/content?start=1"},
+        }
+        self.assertEqual(
+            sync_wiki.resolve_next_page_url("https://wiki.example/confluence", payload_rel, cur),
+            "https://wiki.example/confluence/rest/api/content?start=1",
+        )
+        payload_prefixed = {
+            "results": [{"id": "1"}],
+            "_links": {"base": "https://wiki.example/confluence", "next": "/confluence/rest/api/content?start=2"},
+        }
+        self.assertEqual(
+            sync_wiki.resolve_next_page_url("https://wiki.example/confluence", payload_prefixed, cur),
+            "https://wiki.example/confluence/rest/api/content?start=2",
+        )
+        payload_last = {"results": [{"id": "2"}], "_links": {"base": "https://wiki.example/confluence"}}
+        self.assertIsNone(sync_wiki.resolve_next_page_url("https://wiki.example/confluence", payload_last, cur))
+
+    def test_resolve_next_page_url_blocks_cross_origin_and_self_loop(self) -> None:
+        cur = "https://www.wiki.ed.ac.uk/rest/api/content?start=0"
+        evil = {"results": [], "_links": {"next": "https://evil.example/steal-cookies"}}
+        self.assertIsNone(sync_wiki.resolve_next_page_url("https://www.wiki.ed.ac.uk", evil, cur))
+        loop = {"results": [], "_links": {"next": cur}}
+        self.assertIsNone(sync_wiki.resolve_next_page_url("https://www.wiki.ed.ac.uk", loop, cur))
+
+
+class SemaphoreConcurrencyTests(unittest.TestCase):
+    def test_semaphore_caps_concurrent_streams_and_releases_on_error(self) -> None:
+        async def run() -> None:
+            sem = asyncio.Semaphore(2)
+            active = 0
+            max_seen = 0
+
+            async def worker(idx: int, fail: bool = False) -> list[str]:
+                async def fake_stream():
+                    nonlocal active, max_seen
+                    active += 1
+                    max_seen = max(max_seen, active)
+                    try:
+                        yield f"a-{idx}"
+                        await asyncio.sleep(0.01)
+                        if fail:
+                            raise RuntimeError("boom")
+                        yield f"b-{idx}"
+                    finally:
+                        active -= 1
+
+                out: list[str] = []
+                async for tok in rag_server.stream_with_semaphore(fake_stream, sem):
+                    out.append(tok)
+                return out
+
+            results = await asyncio.gather(
+                worker(1),
+                worker(2, fail=True),
+                worker(3),
+                worker(4),
+                return_exceptions=True,
+            )
+            self.assertLessEqual(max_seen, 2)
+            self.assertEqual(active, 0)
+            self.assertEqual(results[0], ["a-1", "b-1"])
+            self.assertIsInstance(results[1], RuntimeError)
+            self.assertEqual(results[2], ["a-3", "b-3"])
+            self.assertEqual(results[3], ["a-4", "b-4"])
+            # Semaphore must be fully released (2 slots available again)
+            self.assertEqual(sem._value, 2)
+
+        asyncio.run(run())
+
 
 if __name__ == "__main__":
     unittest.main()

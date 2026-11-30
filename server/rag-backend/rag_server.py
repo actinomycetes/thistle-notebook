@@ -69,6 +69,11 @@ LAB_TOKEN_FILE = Path(os.getenv("LAB_TOKEN_FILE", str(BASE_DIR / "lab_token.txt"
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
 EMBED_MODEL = os.getenv("EMBED_MODEL", "bge-m3")
 DEFAULT_LOCAL_MODEL = os.getenv("DEFAULT_LOCAL_MODEL", "qwen2.5:14b")
+try:
+    MAX_CONCURRENT_LOCAL_CHATS = max(1, int(os.getenv("MAX_CONCURRENT_LOCAL_CHATS", "2")))
+except ValueError:
+    MAX_CONCURRENT_LOCAL_CHATS = 2
+local_chat_semaphore = asyncio.Semaphore(MAX_CONCURRENT_LOCAL_CHATS)
 
 ELM_BASE_URL = os.getenv("ELM_BASE_URL", "https://elm.edina.ac.uk/api/v1").rstrip("/")
 DEFAULT_ELM_MODEL = os.getenv("DEFAULT_ELM_MODEL", "gpt-4o")
@@ -473,7 +478,17 @@ class HybridIndex:
 # Upstream LLM streaming (Ollama + ELM proxy)
 # ---------------------------------------------------------------------------
 
-async def stream_ollama(messages: list[dict[str, str]], model: str) -> AsyncIterator[str]:
+async def stream_with_semaphore(
+    stream_factory: Callable[[], AsyncIterator[str]],
+    semaphore: asyncio.Semaphore,
+) -> AsyncIterator[str]:
+    """Limit concurrent local LLM generations; always releases slot on completion, error, or disconnect."""
+    async with semaphore:
+        async for token in stream_factory():
+            yield token
+
+
+async def _stream_ollama_raw(messages: list[dict[str, str]], model: str) -> AsyncIterator[str]:
     if httpx is None:
         raise RuntimeError("httpx is required for Ollama streaming.")
     async with httpx.AsyncClient(timeout=httpx.Timeout(180.0, connect=10.0)) as client:
@@ -495,6 +510,16 @@ async def stream_ollama(messages: list[dict[str, str]], model: str) -> AsyncIter
                 content = data.get("message", {}).get("content")
                 if content:
                     yield str(content)
+
+
+async def stream_ollama(
+    messages: list[dict[str, str]],
+    model: str,
+    semaphore: asyncio.Semaphore | None = None,
+) -> AsyncIterator[str]:
+    sem = local_chat_semaphore if semaphore is None else semaphore
+    async for token in stream_with_semaphore(lambda: _stream_ollama_raw(messages, model), sem):
+        yield token
 
 
 async def stream_elm(
@@ -585,6 +610,7 @@ async def health(_auth: None = Depends(verify_token)) -> dict[str, Any]:
         "indexed_chunks": rag_index.chunk_count,
         "default_local_model": DEFAULT_LOCAL_MODEL,
         "default_elm_model": DEFAULT_ELM_MODEL,
+        "max_concurrent_local_chats": MAX_CONCURRENT_LOCAL_CHATS,
     }
 
 

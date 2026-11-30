@@ -17,7 +17,7 @@ import sys
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 try:
     from bs4 import BeautifulSoup
@@ -283,6 +283,52 @@ def trigger_reindex(server_url: str = RAG_SERVER_URL, token: str | None = None) 
         return False
 
 
+def resolve_next_page_url(
+    base_url: str,
+    payload: dict[str, Any],
+    current_url: str,
+    fallback_limit: int = 50,
+    fallback_start: int = 0,
+    space_key: str = WIKI_SPACE_KEY,
+) -> str | None:
+    """Resolve the next Confluence REST API page URL via _links.next (same-origin only).
+
+    Confluence Server/Data Center/Cloud returns `_links.next` whenever another page exists — even
+    when the server caps page size below the requested `limit`. Only falls back to offset pagination
+    when `_links` is completely absent.
+    """
+    links = payload.get("_links")
+    base_parsed = urlparse(base_url)
+
+    if isinstance(links, dict) and links:
+        next_rel = str(links.get("next") or "").strip()
+        if not next_rel:
+            return None
+        if next_rel.startswith(("http://", "https://")):
+            candidate = next_rel
+        else:
+            link_base = str(links.get("base") or base_url).rstrip("/")
+            base_path = urlparse(link_base).path.rstrip("/")
+            if base_path and next_rel.startswith(base_path + "/"):
+                candidate = urljoin(f"{urlparse(link_base).scheme}://{urlparse(link_base).netloc}", next_rel)
+            else:
+                candidate = f"{link_base}/{next_rel.lstrip('/')}"
+        cand_parsed = urlparse(candidate)
+        if (cand_parsed.scheme, cand_parsed.netloc) != (base_parsed.scheme, base_parsed.netloc):
+            logger.warning("Refusing cross-origin Confluence pagination link: %s", candidate)
+            return None
+        return None if candidate == current_url else candidate
+
+    results = payload.get("results") or []
+    if len(results) < fallback_limit:
+        return None
+    next_start = fallback_start + len(results)
+    return (
+        f"{base_url.rstrip('/')}/rest/api/content"
+        f"?spaceKey={space_key}&type=page&expand=body.view&start={next_start}&limit={fallback_limit}"
+    )
+
+
 def sync_space() -> int:
     from playwright.sync_api import sync_playwright
 
@@ -298,13 +344,19 @@ def sync_space() -> int:
         browser = p.chromium.launch(headless=True)
         context = browser.new_context(storage_state=str(AUTH_STATE_FILE))
         api = context.request
-        start = 0
         limit = 50
-        while True:
-            endpoint = (
-                f"{WIKI_BASE_URL}/rest/api/content"
-                f"?spaceKey={WIKI_SPACE_KEY}&type=page&expand=body.view&start={start}&limit={limit}"
-            )
+        start = 0
+        endpoint: str | None = (
+            f"{WIKI_BASE_URL}/rest/api/content"
+            f"?spaceKey={WIKI_SPACE_KEY}&type=page&expand=body.view&start={start}&limit={limit}"
+        )
+        seen_endpoints: set[str] = set()
+        while endpoint:
+            if endpoint in seen_endpoints:
+                logger.warning("Stopping Confluence pagination on repeated URL: %s", endpoint)
+                break
+            seen_endpoints.add(endpoint)
+
             resp = api.get(endpoint)
             if resp.status in (401, 403):
                 notify_windows("Lab Wiki Sync", "Session expired — run sync_wiki.py --login")
@@ -325,9 +377,15 @@ def sync_space() -> int:
                     encoding="utf-8",
                 )
                 exported += 1
-            if len(results) < limit:
-                break
-            start += limit
+            endpoint = resolve_next_page_url(
+                WIKI_BASE_URL,
+                payload,
+                current_url=endpoint,
+                fallback_limit=limit,
+                fallback_start=start,
+                space_key=WIKI_SPACE_KEY,
+            )
+            start += len(results)
         browser.close()
 
     logger.info("Exported %d pages from space %s into %s", exported, WIKI_SPACE_KEY, WIKI_EXPORT_DIR)
