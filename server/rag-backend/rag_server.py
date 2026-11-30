@@ -1,0 +1,651 @@
+"""Hybrid RAG server (dense Ollama embeddings + BM25 RRF) for Thistle Notebook's Lab Wiki AI drawer.
+
+Exposes:
+- GET  /api/health   — liveness and indexed chunk count
+- POST /api/chat     — SSE stream of sources, tokens, error, and done events
+- POST /api/reindex  — atomically rebuilds the hybrid index from WIKI_EXPORT_DIR
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hmac
+import json
+import logging
+import os
+import re
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, AsyncIterator, Callable, Iterable, Literal, Sequence
+
+from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
+
+try:
+    import httpx
+except ImportError:  # pragma: no cover - optional in pure-stdlib unit test environments
+    httpx = None  # type: ignore[assignment]
+
+try:
+    import numpy as np
+except ImportError:  # pragma: no cover - optional in pure-stdlib unit test environments
+    np = None  # type: ignore[assignment]
+
+try:
+    from rank_bm25 import BM25Okapi
+except ImportError:  # pragma: no cover - optional in pure-stdlib unit test environments
+    BM25Okapi = None  # type: ignore[assignment]
+
+logger = logging.getLogger("lab_wiki_rag")
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+
+BASE_DIR = Path(__file__).resolve().parent
+
+
+def _load_dotenv_file(path: Path) -> None:
+    """Load KEY=VALUE pairs from a local .env file without overriding existing environment variables."""
+    if not path.is_file():
+        return
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if key and key not in os.environ:
+            os.environ[key] = value
+
+
+_load_dotenv_file(BASE_DIR / ".env")
+
+WIKI_EXPORT_DIR = Path(os.getenv("WIKI_EXPORT_DIR", str(BASE_DIR / "wiki_export")))
+RAG_INDEX_DIR = Path(os.getenv("RAG_INDEX_DIR", str(BASE_DIR / "rag_index")))
+LAB_TOKEN_FILE = Path(os.getenv("LAB_TOKEN_FILE", str(BASE_DIR / "lab_token.txt")))
+
+OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
+EMBED_MODEL = os.getenv("EMBED_MODEL", "bge-m3")
+DEFAULT_LOCAL_MODEL = os.getenv("DEFAULT_LOCAL_MODEL", "qwen2.5:14b")
+
+ELM_BASE_URL = os.getenv("ELM_BASE_URL", "https://elm.edina.ac.uk/api/v1").rstrip("/")
+DEFAULT_ELM_MODEL = os.getenv("DEFAULT_ELM_MODEL", "gpt-4o")
+
+DEFAULT_ALLOWED_ORIGINS = (
+    "https://actinomycetes.github.io,"
+    "https://lab-wiki-rag.tagawa-lab.org,"
+    "http://localhost:8000,"
+    "http://127.0.0.1:8000,"
+    "http://localhost:8765,"
+    "http://127.0.0.1:8765"
+)
+ALLOWED_ORIGINS = [
+    o.strip()
+    for o in os.getenv("ALLOWED_ORIGINS", DEFAULT_ALLOWED_ORIGINS).split(",")
+    if o.strip()
+]
+
+PLACEHOLDER_TOKENS = {
+    "",
+    "replace-with-strong-lab-secret",
+    "changeme",
+    "change-me",
+    "your-token-here",
+    "secret",
+    "token",
+}
+
+SYSTEM_PROMPT_TEMPLATE = """You are the Lab Wiki Assistant for a biological research group.
+Answer the researcher's question strictly using the Lab Wiki excerpts provided below.
+- Preserve exact plasmid IDs, cell line names, strain identifiers, storage boxes, freezer locations, concentrations, and protocol steps verbatim.
+- Cite the relevant wiki page titles in your answer.
+- If the provided excerpts do not contain the answer, state clearly that it was not found in the indexed Lab Wiki rather than guessing.
+
+Lab Wiki excerpts:
+{context}
+"""
+
+
+# ---------------------------------------------------------------------------
+# Authentication (fail-closed + constant-time comparison)
+# ---------------------------------------------------------------------------
+
+def is_placeholder_token(token: str) -> bool:
+    return token.strip().lower() in PLACEHOLDER_TOKENS
+
+
+def load_expected_token(
+    env_token: str | None = None,
+    token_file: Path | None = None,
+) -> str:
+    candidate = (os.getenv("LAB_ACCESS_TOKEN", "") if env_token is None else env_token).strip()
+    if not candidate:
+        path = LAB_TOKEN_FILE if token_file is None else token_file
+        if path.is_file():
+            candidate = path.read_text(encoding="utf-8").strip()
+    if is_placeholder_token(candidate):
+        return ""
+    return candidate
+
+
+def verify_bearer_token(authorization: str | None, expected_token: str) -> None:
+    if is_placeholder_token(expected_token):
+        raise HTTPException(
+            status_code=503,
+            detail="Server authentication token is not configured (set LAB_ACCESS_TOKEN or lab_token.txt).",
+        )
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Missing Bearer authorization token.")
+    provided = authorization[7:].strip()
+    if not provided or not hmac.compare_digest(provided, expected_token):
+        raise HTTPException(status_code=401, detail="Invalid lab access token.")
+
+
+def verify_token(authorization: str | None = Header(default=None)) -> None:
+    verify_bearer_token(authorization, load_expected_token())
+
+
+# ---------------------------------------------------------------------------
+# Text tokenization, frontmatter parsing, chunking, and prompt assembly
+# ---------------------------------------------------------------------------
+
+_TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9_.-]*")
+_HEADING_RE = re.compile(r"^(#{1,4})\s+(.+?)\s*$")
+
+
+def tokenize_for_bm25(text: str) -> list[str]:
+    """Tokenize text while keeping hyphenated/dotted biological IDs (e.g. pLV-123, HEK293T-KO) intact."""
+    tokens: list[str] = []
+    for tok in _TOKEN_RE.findall((text or "").lower()):
+        clean = tok.strip("._-")
+        if not clean:
+            continue
+        tokens.append(clean)
+        if any(sep in clean for sep in ("-", "_", ".")):
+            for part in re.split(r"[-_.]+", clean):
+                if part and part != clean:
+                    tokens.append(part)
+    return tokens
+
+
+def parse_frontmatter(md_text: str) -> tuple[dict[str, str], str]:
+    text = (md_text or "").lstrip("\ufeff")
+    if not text.startswith("---"):
+        return {}, text
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return {}, text
+    meta: dict[str, str] = {}
+    end_idx = None
+    for i in range(1, len(lines)):
+        if lines[i].strip() == "---":
+            end_idx = i
+            break
+        if ":" in lines[i]:
+            k, v = lines[i].split(":", 1)
+            meta[k.strip().lower()] = v.strip().strip('"').strip("'")
+    if end_idx is None:
+        return {}, text
+    return meta, "\n".join(lines[end_idx + 1 :]).strip()
+
+
+def _split_long_block(block: str, max_chars: int) -> list[str]:
+    if len(block) <= max_chars:
+        return [block]
+    parts: list[str] = []
+    cur_lines: list[str] = []
+    cur_len = 0
+    for line in block.splitlines():
+        if len(line) > max_chars:
+            if cur_lines:
+                parts.append("\n".join(cur_lines))
+                cur_lines, cur_len = [], 0
+            for start in range(0, len(line), max_chars):
+                parts.append(line[start : start + max_chars])
+            continue
+        added = len(line) + (1 if cur_lines else 0)
+        if cur_lines and cur_len + added > max_chars:
+            parts.append("\n".join(cur_lines))
+            cur_lines = [line]
+            cur_len = len(line)
+        else:
+            cur_lines.append(line)
+            cur_len += added
+    if cur_lines:
+        parts.append("\n".join(cur_lines))
+    return parts
+
+
+def parse_and_chunk_markdown(
+    md_text: str,
+    fallback_title: str = "Untitled Wiki Page",
+    max_chars: int = 1400,
+    overlap_chars: int = 200,
+) -> list[dict[str, str]]:
+    """Parse frontmatter + headings and split into bounded, progress-safe chunks."""
+    if max_chars < 100:
+        raise ValueError("max_chars must be >= 100")
+    safe_overlap = max(0, min(overlap_chars, max_chars // 2))
+    meta, body = parse_frontmatter(md_text)
+    title = meta.get("title") or fallback_title
+    url = meta.get("url", "")
+
+    sections: list[tuple[str, list[str]]] = []
+    current_section = "Overview"
+    current_lines: list[str] = []
+
+    for line in body.splitlines():
+        m = _HEADING_RE.match(line)
+        if m:
+            if current_lines:
+                sections.append((current_section, current_lines))
+            current_section = m.group(2).strip()
+            current_lines = []
+        else:
+            current_lines.append(line)
+    if current_lines:
+        sections.append((current_section, current_lines))
+
+    chunks: list[dict[str, str]] = []
+    for section, lines in sections:
+        section_text = "\n".join(lines).strip()
+        if not section_text:
+            continue
+        raw_blocks = [b.strip() for b in re.split(r"\n{2,}", section_text) if b.strip()]
+        blocks: list[str] = []
+        for blk in raw_blocks:
+            blocks.extend(_split_long_block(blk, max_chars))
+
+        buf = ""
+        for blk in blocks:
+            candidate = f"{buf}\n\n{blk}" if buf else blk
+            if len(candidate) <= max_chars:
+                buf = candidate
+                continue
+            if buf:
+                chunks.append(
+                    {
+                        "title": title,
+                        "url": url,
+                        "section": section,
+                        "text": f"# {title} — {section}\n{buf}",
+                    }
+                )
+                tail = buf[-safe_overlap:].lstrip() if safe_overlap > 0 else ""
+                if tail and len(tail) + 2 + len(blk) <= max_chars:
+                    buf = f"{tail}\n\n{blk}"
+                else:
+                    buf = blk
+            else:
+                buf = blk
+        if buf:
+            chunks.append(
+                {
+                    "title": title,
+                    "url": url,
+                    "section": section,
+                    "text": f"# {title} — {section}\n{buf}",
+                }
+            )
+    return chunks
+
+
+def build_chat_messages(
+    system_prompt: str,
+    history: Sequence[dict[str, str] | Any],
+    query: str,
+    max_history: int = 10,
+) -> list[dict[str, str]]:
+    """Build LLM message list, keeping only user/assistant history and ending with role='user'."""
+    messages: list[dict[str, str]] = [{"role": "system", "content": system_prompt}]
+    for item in list(history)[-max_history:]:
+        role = item.get("role") if isinstance(item, dict) else getattr(item, "role", None)
+        content = item.get("content") if isinstance(item, dict) else getattr(item, "content", "")
+        if role in ("user", "assistant") and str(content).strip():
+            messages.append({"role": role, "content": str(content)})
+    messages.append({"role": "user", "content": str(query)})
+    return messages
+
+
+def fuse_rrf_rankings(
+    dense_order: Sequence[int],
+    sparse_order: Sequence[int],
+    top_k: int,
+    k_rrf: int = 60,
+) -> list[int]:
+    """Reciprocal Rank Fusion over two candidate index rankings."""
+    scores: dict[int, float] = {}
+    for rank, idx in enumerate(dense_order):
+        scores[idx] = scores.get(idx, 0.0) + 1.0 / (k_rrf + rank + 1)
+    for rank, idx in enumerate(sparse_order):
+        scores[idx] = scores.get(idx, 0.0) + 1.0 / (k_rrf + rank + 1)
+    return [idx for idx, _ in sorted(scores.items(), key=lambda kv: kv[1], reverse=True)[:top_k]]
+
+
+# ---------------------------------------------------------------------------
+# Embeddings & Hybrid Index (atomic hot-reload)
+# ---------------------------------------------------------------------------
+
+async def get_embeddings(texts: Sequence[str], batch_size: int = 32) -> Any:
+    if httpx is None or np is None:
+        raise RuntimeError("httpx and numpy are required to compute embeddings.")
+    vectors: list[list[float]] = []
+    async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=10.0)) as client:
+        for i in range(0, len(texts), batch_size):
+            batch = list(texts[i : i + batch_size])
+            res = await client.post(
+                f"{OLLAMA_BASE_URL}/api/embed",
+                json={"model": EMBED_MODEL, "input": batch},
+            )
+            res.raise_for_status()
+            data = res.json()
+            embs = data.get("embeddings")
+            if not isinstance(embs, list) or len(embs) != len(batch):
+                raise RuntimeError("Unexpected response shape from Ollama /api/embed.")
+            vectors.extend(embs)
+    arr = np.asarray(vectors, dtype=np.float32)
+    if arr.ndim == 2 and arr.shape[0] > 0:
+        norms = np.linalg.norm(arr, axis=1, keepdims=True)
+        norms = np.where(norms > 0, norms, 1.0)
+        arr = arr / norms
+    return arr
+
+
+@dataclass(frozen=True)
+class IndexState:
+    chunks: list[dict[str, str]]
+    embeddings: Any
+    bm25: Any
+
+
+class HybridIndex:
+    """In-memory hybrid dense + BM25 index with atomic swap on load/rebuild."""
+
+    def __init__(self, index_dir: Path = RAG_INDEX_DIR, export_dir: Path = WIKI_EXPORT_DIR) -> None:
+        self.index_dir = Path(index_dir)
+        self.export_dir = Path(export_dir)
+        self._state = IndexState(chunks=[], embeddings=None, bm25=None)
+        self._lock = asyncio.Lock()
+
+    @property
+    def chunk_count(self) -> int:
+        return len(self._state.chunks)
+
+    def load(self) -> int:
+        meta_path = self.index_dir / "index_meta.json"
+        emb_path = self.index_dir / "embeddings.npy"
+        if not meta_path.is_file() or not emb_path.is_file() or np is None or BM25Okapi is None:
+            logger.info("No complete prebuilt index found in %s; starting empty.", self.index_dir)
+            self._state = IndexState(chunks=[], embeddings=None, bm25=None)
+            return 0
+        chunks = json.loads(meta_path.read_text(encoding="utf-8"))
+        embeddings = np.load(emb_path)
+        if len(chunks) != len(embeddings):
+            logger.warning(
+                "Index mismatch (%d chunks vs %d embeddings); ignoring corrupt index.",
+                len(chunks),
+                len(embeddings),
+            )
+            self._state = IndexState(chunks=[], embeddings=None, bm25=None)
+            return 0
+        tokenized = [tokenize_for_bm25(c.get("text", "")) for c in chunks]
+        bm25 = BM25Okapi(tokenized) if chunks else None
+        self._state = IndexState(chunks=chunks, embeddings=embeddings, bm25=bm25)
+        logger.info("Loaded %d indexed wiki chunks.", len(chunks))
+        return len(chunks)
+
+    async def build(self, embed_fn: Callable[[Sequence[str]], Any] = get_embeddings) -> int:
+        async with self._lock:
+            chunks: list[dict[str, str]] = []
+            if self.export_dir.is_dir():
+                for md_path in sorted(self.export_dir.rglob("*.md")):
+                    text = md_path.read_text(encoding="utf-8")
+                    chunks.extend(parse_and_chunk_markdown(text, fallback_title=md_path.stem))
+
+            if not chunks:
+                self._state = IndexState(chunks=[], embeddings=None, bm25=None)
+                return 0
+
+            embeddings = await embed_fn([c["text"] for c in chunks])
+            tokenized = [tokenize_for_bm25(c["text"]) for c in chunks]
+            bm25 = BM25Okapi(tokenized) if BM25Okapi is not None else None
+
+            self.index_dir.mkdir(parents=True, exist_ok=True)
+            meta_tmp = self.index_dir / "index_meta.json.tmp"
+            meta_tmp.write_text(json.dumps(chunks, ensure_ascii=False), encoding="utf-8")
+            meta_tmp.replace(self.index_dir / "index_meta.json")
+            if np is not None:
+                emb_tmp = self.index_dir / "embeddings.tmp.npy"
+                np.save(emb_tmp, embeddings)
+                emb_tmp.replace(self.index_dir / "embeddings.npy")
+
+            # Single atomic swap so concurrent search() calls never see mismatched arrays
+            self._state = IndexState(chunks=chunks, embeddings=embeddings, bm25=bm25)
+            logger.info("Indexed %d wiki chunks.", len(chunks))
+            return len(chunks)
+
+    async def search(
+        self,
+        query: str,
+        top_k: int = 8,
+        embed_fn: Callable[[Sequence[str]], Any] = get_embeddings,
+    ) -> list[dict[str, str]]:
+        # Snapshot immutable state BEFORE any await so concurrent reindexing cannot desync indices
+        state = self._state
+        if not state.chunks:
+            return []
+
+        n = len(state.chunks)
+        pool = min(n, max(top_k * 4, 24))
+        dense_order: list[int] = []
+        sparse_order: list[int] = []
+
+        if state.embeddings is not None:
+            q_embs = await embed_fn([query])
+            if np is not None:
+                q_vec = q_embs[0]
+                scores = state.embeddings @ q_vec
+                dense_order = [int(i) for i in np.argsort(scores)[::-1][:pool]]
+            else:
+                q_vec = q_embs[0]
+                scored = [
+                    (idx, sum(a * b for a, b in zip(row, q_vec)))
+                    for idx, row in enumerate(state.embeddings)
+                ]
+                dense_order = [idx for idx, _ in sorted(scored, key=lambda kv: kv[1], reverse=True)[:pool]]
+
+        if state.bm25 is not None:
+            q_tokens = tokenize_for_bm25(query)
+            bm25_scores = state.bm25.get_scores(q_tokens)
+            ranked = sorted(range(n), key=lambda idx: bm25_scores[idx], reverse=True)
+            sparse_order = [idx for idx in ranked[:pool] if bm25_scores[idx] > 0]
+
+        if not dense_order and not sparse_order:
+            return state.chunks[:top_k]
+
+        top_indices = fuse_rrf_rankings(dense_order, sparse_order, top_k=top_k)
+        return [state.chunks[i] for i in top_indices]
+
+
+# ---------------------------------------------------------------------------
+# Upstream LLM streaming (Ollama + ELM proxy)
+# ---------------------------------------------------------------------------
+
+async def stream_ollama(messages: list[dict[str, str]], model: str) -> AsyncIterator[str]:
+    if httpx is None:
+        raise RuntimeError("httpx is required for Ollama streaming.")
+    async with httpx.AsyncClient(timeout=httpx.Timeout(180.0, connect=10.0)) as client:
+        async with client.stream(
+            "POST",
+            f"{OLLAMA_BASE_URL}/api/chat",
+            json={"model": model, "messages": messages, "stream": True},
+        ) as res:
+            if res.status_code >= 400:
+                body = (await res.aread()).decode("utf-8", errors="replace")[:300]
+                raise RuntimeError(f"Ollama returned HTTP {res.status_code}: {body}")
+            async for line in res.aiter_lines():
+                if not line.strip():
+                    continue
+                try:
+                    data = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                content = data.get("message", {}).get("content")
+                if content:
+                    yield str(content)
+
+
+async def stream_elm(
+    messages: list[dict[str, str]],
+    model: str,
+    api_key: str,
+) -> AsyncIterator[str]:
+    if httpx is None:
+        raise RuntimeError("httpx is required for ELM streaming.")
+    async with httpx.AsyncClient(timeout=httpx.Timeout(180.0, connect=15.0)) as client:
+        async with client.stream(
+            "POST",
+            f"{ELM_BASE_URL}/chat/completions",
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            },
+            json={"model": model, "messages": messages, "stream": True},
+        ) as res:
+            if res.status_code >= 400:
+                body = (await res.aread()).decode("utf-8", errors="replace")[:300]
+                raise RuntimeError(f"ELM API returned HTTP {res.status_code}: {body}")
+            async for raw_line in res.aiter_lines():
+                line = raw_line.strip()
+                if not line.startswith("data:"):
+                    continue
+                payload = line[5:].strip()
+                if not payload or payload == "[DONE]":
+                    continue
+                try:
+                    data = json.loads(payload)
+                except json.JSONDecodeError:
+                    continue
+                choices = data.get("choices") or []
+                if not choices:
+                    continue
+                delta = choices[0].get("delta") or {}
+                content = delta.get("content")
+                if content:
+                    yield str(content)
+
+
+# ---------------------------------------------------------------------------
+# FastAPI application
+# ---------------------------------------------------------------------------
+
+class ChatMessage(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str = Field(..., max_length=20000)
+
+
+class ChatRequest(BaseModel):
+    query: str = Field(..., min_length=1, max_length=8000)
+    history: list[ChatMessage] = Field(default_factory=list)
+    provider: Literal["local", "elm"] = "local"
+    model: str | None = None
+    elm_api_key: str | None = None
+    top_k: int = Field(default=8, ge=1, le=20)
+
+
+rag_index = HybridIndex()
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    rag_index.load()
+    yield
+
+
+app = FastAPI(title="Lab Wiki RAG Server", lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=ALLOWED_ORIGINS,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
+)
+
+
+def _sse(payload: dict[str, Any]) -> str:
+    return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+@app.get("/api/health")
+async def health(_auth: None = Depends(verify_token)) -> dict[str, Any]:
+    return {
+        "status": "ok",
+        "indexed_chunks": rag_index.chunk_count,
+        "default_local_model": DEFAULT_LOCAL_MODEL,
+        "default_elm_model": DEFAULT_ELM_MODEL,
+    }
+
+
+@app.post("/api/reindex")
+async def reindex(_auth: None = Depends(verify_token)) -> dict[str, Any]:
+    count = await rag_index.build()
+    return {"status": "ok", "indexed_chunks": count}
+
+
+@app.post("/api/chat")
+async def chat(req: ChatRequest, _auth: None = Depends(verify_token)) -> StreamingResponse:
+    if req.provider == "elm" and not (req.elm_api_key or "").strip():
+        raise HTTPException(status_code=400, detail="elm_api_key is required when provider='elm'.")
+
+    async def event_generator() -> AsyncIterator[str]:
+        try:
+            hits = await rag_index.search(req.query, top_k=req.top_k)
+            sources = [
+                {
+                    "title": c.get("title", "Wiki Page"),
+                    "url": c.get("url", ""),
+                    "section": c.get("section", ""),
+                }
+                for c in hits
+            ]
+            yield _sse({"type": "sources", "sources": sources})
+
+            context = "\n\n---\n\n".join(c.get("text", "") for c in hits) or "(No indexed Lab Wiki pages found.)"
+            system_prompt = SYSTEM_PROMPT_TEMPLATE.format(context=context)
+            messages = build_chat_messages(system_prompt, req.history, req.query)
+
+            if req.provider == "elm":
+                model = (req.model or "").strip() or DEFAULT_ELM_MODEL
+                stream = stream_elm(messages, model=model, api_key=(req.elm_api_key or "").strip())
+            else:
+                model = (req.model or "").strip() or DEFAULT_LOCAL_MODEL
+                stream = stream_ollama(messages, model=model)
+
+            async for token in stream:
+                yield _sse({"type": "token", "content": token})
+        except Exception as exc:
+            logger.exception("Chat streaming error")
+            yield _sse({"type": "error", "message": str(exc) or "Internal RAG server error."})
+        finally:
+            yield _sse({"type": "done"})
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+if __name__ == "__main__":  # pragma: no cover
+    import uvicorn
+
+    uvicorn.run(
+        "rag_server:app",
+        host=os.getenv("RAG_HOST", "127.0.0.1"),
+        port=int(os.getenv("RAG_PORT", "8000")),
+    )

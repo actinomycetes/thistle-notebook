@@ -1,0 +1,281 @@
+/* Lab Wiki RAG Assistant slide-over drawer — uses Thistle Notebook's dark/light CSS variables. */
+
+.wiki-rag-drawer {
+  position: fixed;
+  top: 0;
+  right: 0;
+  z-index: 60; /* above #suiteDrawer (50), below #modal (80), #popover (90), and #toast (100) */
+  width: min(480px, 100vw);
+  height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+  color: var(--text);
+  border-left: 1px solid var(--border);
+  box-shadow: var(--shadow);
+  transform: translateX(100%);
+  visibility: hidden;
+  transition: transform 0.2s ease, visibility 0.2s ease;
+}
+
+.wiki-rag-drawer.open {
+  transform: translateX(0);
+  visibility: visible;
+}
+
+.wiki-rag-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+
+.wiki-rag-title-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.wiki-rag-title-group h2 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.wiki-rag-badge {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.wiki-rag-badge.ok {
+  background: var(--campus-bg);
+  color: var(--campus-tx);
+  border-color: transparent;
+}
+
+.wiki-rag-badge.err {
+  color: var(--danger);
+  border-color: var(--danger);
+}
+
+.wiki-rag-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.wiki-rag-privacy {
+  padding: 6px 12px;
+  font-size: 11px;
+  line-height: 1.45;
+  background: var(--campus-bg);
+  color: var(--campus-tx);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.wiki-rag-settings {
+  padding: 10px 12px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.wiki-rag-settings[hidden] {
+  display: none;
+}
+
+.wiki-rag-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.wiki-rag-field > label:first-child {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.wiki-rag-field input[type="url"],
+.wiki-rag-field input[type="password"],
+.wiki-rag-field input[type="text"],
+.wiki-rag-field select {
+  width: 100%;
+  padding: 5px 7px;
+  font-size: 12px;
+}
+
+.wiki-rag-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.wiki-rag-settings-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.wiki-rag-messages {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.wiki-rag-empty {
+  margin: auto 8px;
+  padding: 14px 12px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.6;
+  border: 1px dashed var(--border);
+  border-radius: 8px;
+}
+
+.wiki-rag-empty strong {
+  color: var(--text);
+}
+
+.wiki-rag-msg {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.wiki-rag-msg.user {
+  align-items: flex-end;
+}
+
+.wiki-rag-msg.assistant {
+  align-items: stretch;
+}
+
+.wiki-rag-bubble {
+  border-radius: 8px;
+  padding: 8px 11px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.wiki-rag-msg.user .wiki-rag-bubble {
+  max-width: 90%;
+  background: var(--user-bg);
+  color: var(--text);
+  white-space: pre-wrap;
+}
+
+.wiki-rag-msg.assistant .wiki-rag-bubble {
+  background: var(--panel);
+  border: 1px solid var(--border);
+}
+
+.wiki-rag-msg.assistant.err .wiki-rag-bubble {
+  border-color: var(--danger);
+}
+
+.wiki-rag-sources {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-bottom: 6px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border);
+}
+
+.wiki-rag-source-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-line);
+  color: var(--accent-tx);
+  text-decoration: none;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wiki-rag-source-pill:hover {
+  text-decoration: underline;
+}
+
+.wiki-rag-source-pill.nolink {
+  color: var(--muted);
+  background: var(--panel-2);
+  border-color: var(--border);
+}
+
+.wiki-rag-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+
+.wiki-rag-actions[hidden] {
+  display: none;
+}
+
+.wiki-rag-form {
+  padding: 10px 12px;
+  background: var(--panel);
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  flex-shrink: 0;
+}
+
+.wiki-rag-form textarea {
+  width: 100%;
+  min-height: 52px;
+  max-height: 160px;
+  resize: vertical;
+  padding: 6px 8px;
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.wiki-rag-form-footer {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+@media (max-width: 560px) {
+  .wiki-rag-row {
+    grid-template-columns: 1fr;
+  }
+}

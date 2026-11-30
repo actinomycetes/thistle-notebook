@@ -182,8 +182,9 @@ export function createLab(ctx) {
       pickFiles: ctx.pickFiles, isIOS: !!ctx.isIOS, addAttachments, toast,
       openProtocolPicker: entry ? cb => ctx.protocols().insertDialog(entry, cb) : null,
       onSave: saveIt,
-      onCancel: () => { L.editing = null; render(); },
+      onCancel: () => { L.editing = null; L.activeEditor = null; render(); },
     });
+    L.activeEditor = ed;
     return ed.el;
   }
 
@@ -542,5 +543,12 @@ export function createLab(ctx) {
     return true;
   }
 
-  return { load, render, activeEntry, card, insertIntoEntry, autoApply, addToSection, addAttachments, promptContext, sections: () => (activeEntry() ? entrySections(activeEntry()) : Object.keys(TEMPLATES.wet)), _L: L };
+  function hasActiveEditor() { return !!(L.editing && L.activeEditor?.el?.isConnected); }
+  function insertIntoActiveEditor(md) {
+    if (!hasActiveEditor()) return false;
+    L.activeEditor.insertMd(md);
+    return true;
+  }
+
+  return { load, render, activeEntry, card, insertIntoEntry, autoApply, addToSection, addAttachments, hasActiveEditor, insertIntoActiveEditor, promptContext, sections: () => (activeEntry() ? entrySections(activeEntry()) : Object.keys(TEMPLATES.wet)), _L: L };
 }
