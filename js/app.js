@@ -17,6 +17,7 @@ import { pageTitle, isFinal } from './labnote.js';
 import { SECTIONS as LAB_SECTIONS } from './labnote.js';
 import { labProtocol } from './prompts.js';
 import * as users from './users.js';
+import { createWikiRag } from './rag.js';
 // Set the title again from script (as Thistle Flow does): Orion 1.1 (WebKit) showed the favicon only on pages whose title
 // changed after loading; the static <title> alone gave the generic github.io icon (v0.5.1, checked with test pages).
 document.title = `Thistle Notebook v${APP_VERSION} (Beta)`;
@@ -49,7 +50,7 @@ const S = {
   files: new Map(),      // source id → original File, for this browser session only (browsers cannot keep paths)
   tableCache: new Map(), // source id → tables re-read from a linked original (datasets too large to keep)
   histPos: -1,
-  users: null, lab: null, protocols: null,
+  users: null, lab: null, protocols: null, rag: null,
 };
 S.users = users.loadUsers(); S.settings.apiKey = users.activeKeyValue(S.users);
 const userName = () => users.currentUser(S.users)?.name || '';
@@ -68,6 +69,7 @@ function renderUserBadge() {
   b.textContent = `👤 ${u?.name || 'Who?'}`;
   b.title = `${u?.name || 'No name set'}${k ? ` · ELM key “${k.label}” (…${k.last4})` : ' · no ELM key'} — click to switch user`;
   S.lab?.render?.(); // who is writing changes what the lab note offers (e.g. ✍ Witness for someone else's entry)
+  S.rag?.refreshPrivacy?.();
 }
 function switchUser(id) {
   S.users.current = id; users.saveUsers(S.users); S.settings.apiKey = users.activeKeyValue(S.users);
@@ -129,6 +131,7 @@ function renderModelSelect() {
   const want = [prev, 'Qwen/Qwen3.5-397B-A17B-FP8'].find(id => id && ms.some(m => m.id === id && allowed(m)));
   sel.value = want || ms.find(allowed)?.id || '';
   updateReasonSelect();
+  S.rag?.refreshPrivacy?.();
 }
 function updateReasonSelect() {
   const info = S.elm?.info(currentModel()) || { reasoning: [] };
@@ -159,6 +162,7 @@ function renderPrivacy() {
     + ' Nothing is sent anywhere else: the page blocks all other connections.';
   renderWebToggle();
   renderModelSelect();
+  S.rag?.refreshPrivacy?.();
 }
 async function refreshCosts() {
   if (!S.settings.apiKey) return;
@@ -194,6 +198,7 @@ async function openNotebook(id) {
   await ensureTabs();
   $('#modeSelect').value = S.nb.mode || 'general'; $('#toneSelect').value = S.nb.tone || 'scientist';
   await renderNbSelect(); renderPrivacy(); renderSources(); renderNotes(); renderChat();
+  S.rag?.onNotebookChange?.();
   await S.lab?.load();
 }
 function newNotebookDialog() {
@@ -216,6 +221,7 @@ function notebookDialog() {
     h('div', { class: 'modal-foot' },
       h('button', { class: 'btn danger', onclick: async () => {
         if (!confirm(`Delete notebook "${nb.name}" with its sources, chat and notes from this browser?`)) return;
+        S.rag?.clearNotebook?.(nb.id);
         await db.deleteNotebook(nb.id); closeModal();
         const list = await db.listNotebooks(); if (!list.length) list.push(await db.createNotebook('My first notebook'));
         openNotebook(list[0].id);
@@ -487,7 +493,7 @@ async function closeNotebook() {
   const nb = S.nb, empty = !S.sources.length && !S.messages.length && !S.notes.length;
   const dirty = (nb.updated || 0) > (nb.savedAt || 0);
   const finish = async () => {
-    closeModal(); await db.deleteNotebook(nb.id);
+    closeModal(); S.rag?.clearNotebook?.(nb.id); await db.deleteNotebook(nb.id);
     let list = await db.listNotebooks(); if (!list.length) list = [await db.createNotebook('Untitled notebook')];
     await openNotebook(list[0].id); toast(`Closed “${nb.name}”`);
   };
@@ -1392,6 +1398,17 @@ async function init() {
     parseFile: f => parseFile(f, { elm: S.elm, visionModel: visionModel(), transcriptionModel: transcriptionModel() || (onCampus() ? '' : 'whisper-1'), onCampusOnly: onCampus(), log: () => { } }),
   });
   await S.protocols.load();
+  S.rag = createWikiRag({
+    $, h, toast, renderMarkdown, labAddMenu,
+    hasActiveEditor: () => S.lab?.hasActiveEditor?.(),
+    insertIntoActiveEditor: md => S.lab?.insertIntoActiveEditor?.(md),
+    notebookId: () => S.nb?.id || '',
+    onCampusOnly: () => onCampus(),
+    elmApiKey: () => S.settings.apiKey,
+    elmKeyHint: () => { const k = users.activeKey(S.users); return k ? `${k.label} · …${k.last4}` : ''; },
+    elmChatModels: () => chatModels().map(m => m.id),
+    classifyModel: classify,
+  });
   let rt = 'lab'; try { rt = localStorage.getItem('tn.rightTab') || 'lab'; } catch { }
   showRightTab(rt);
   $$('#rightTabs button').forEach(b => (b.onclick = () => showRightTab(b.dataset.tab)));
@@ -1434,6 +1451,7 @@ async function init() {
   $('#btnClearChat').onclick = async () => { if (!confirm('Delete this notebook\'s chat history? (Sources and notes stay.)')) return; await db.delWhere('messages', 'nb', S.nb.id); S.messages = []; renderChat(); };
   $('#btnNewNote').onclick = () => { const n = { id: uid(), nb: S.nb.id, title: 'New note', content: '', t: Date.now(), meta: {} }; S.notes.unshift(n); db.put('notes', n); renderNotes(); viewNote(n); };
   $('#btnThistle').onclick = () => openDrawer('tp');
+  $('#btnWikiRag').onclick = () => S.rag.toggle();
   $('#btnCloseDrawer').onclick = closeDrawer;
   $$('#suiteTabs button').forEach(b => (b.onclick = () => openDrawer(b.dataset.app)));
   $('#btnSettings').onclick = settingsDialog;
@@ -1445,7 +1463,11 @@ async function init() {
   document.addEventListener('keydown', e => {
     if (e.key === 'F1' || ((e.metaKey || e.ctrlKey) && e.key === '/')) { e.preventDefault(); helpDialog(); }
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') { e.preventDefault(); saveTnote(); }
-    if (e.key === 'Escape') { closeModal(); $('#popover').hidden = true; }
+    if (e.key === 'Escape') {
+      const hadOverlay = !$('#modal').hidden || !$('#popover').hidden;
+      closeModal(); $('#popover').hidden = true;
+      if (!hadOverlay && S.rag?.isOpen?.()) S.rag.close();
+    }
   });
   document.addEventListener('dragover', e => { e.preventDefault(); document.body.classList.add('dragging'); });
   document.addEventListener('dragleave', e => { if (!e.relatedTarget) document.body.classList.remove('dragging'); });

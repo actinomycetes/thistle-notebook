@@ -1,0 +1,15 @@
+# Secrets & session cookies (never commit)
+.env
+lab_token.txt
+auth_state.json
+
+# Generated wiki export, vector/BM25 indices, and logs
+wiki_export/
+rag_index/
+*.log
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+.venv/
+venv/

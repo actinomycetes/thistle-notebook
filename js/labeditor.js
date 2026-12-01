@@ -839,7 +839,7 @@ export function createRichEditor(opts) {
 
   const el = h('div', { class: 'lab-edit' }, toolbar, tblBar, rich, ta, foot);
   return {
-    el, getMarkdown, setMode,
+    el, getMarkdown, setMode, insertMd,
     focus: () => (mode === 'rich' ? rich : ta).focus(),
   };
 }
