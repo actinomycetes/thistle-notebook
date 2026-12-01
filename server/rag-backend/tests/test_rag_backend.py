@@ -389,6 +389,12 @@ class IncrementalReindexAndKeepaliveTests(unittest.TestCase):
         class _FakeArray:
             def __init__(self, data: list[Any]) -> None:
                 self.data = data
+                if data and isinstance(data[0], list):
+                    self.ndim = 2
+                    self.shape = (len(data), len(data[0]))
+                else:
+                    self.ndim = 1
+                    self.shape = (len(data),)
 
             def __matmul__(self, other: "_FakeArray") -> list[float]:
                 return [sum(a * b for a, b in zip(row, other.data)) for row in self.data]
@@ -508,6 +514,147 @@ class ModelsEndpointTests(unittest.TestCase):
                 os.environ.pop("LAB_ACCESS_TOKEN", None)
             else:
                 os.environ["LAB_ACCESS_TOKEN"] = prev
+
+
+class SyncReconciliationAndPersistenceTests(unittest.TestCase):
+    def test_sync_reconciles_renamed_and_deleted_pages_by_stable_id(self) -> None:
+        async def run() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                export_dir = Path(tmp) / "export"
+                index_dir = Path(tmp) / "index"
+
+                crawl1 = [
+                    {"id": "1", "title": "Old Plasmid Page", "body_html": "<p>pLV-100 original</p>"},
+                    {"id": "2", "title": "Retired Protocol", "body_html": "<p>Old protocol text</p>"},
+                ]
+                exported1 = sync_wiki.sync_space(
+                    export_dir=export_dir,
+                    fetch_pages_fn=lambda: crawl1,
+                    reindex_fn=lambda: True,
+                )
+                self.assertEqual(exported1, 2)
+                self.assertEqual(sorted(p.name for p in export_dir.glob("*.md")), ["1_Old_Plasmid_Page.md", "2_Retired_Protocol.md"])
+
+                # Next complete sync: page 2 deleted, page 1 renamed
+                crawl2 = [
+                    {"id": "1", "title": "Updated Plasmid Page", "body_html": "<p>pLV-100 updated</p>"},
+                ]
+                exported2 = sync_wiki.sync_space(
+                    export_dir=export_dir,
+                    fetch_pages_fn=lambda: crawl2,
+                    reindex_fn=lambda: True,
+                )
+                self.assertEqual(exported2, 1)
+                self.assertEqual([p.name for p in export_dir.glob("*.md")], ["1_Updated_Plasmid_Page.md"])
+
+                idx = rag_server.HybridIndex(index_dir=index_dir, export_dir=export_dir)
+
+                async def embed_2d(texts: list[str]) -> list[list[float]]:
+                    return [[1.0, 0.0] for _ in texts]
+
+                count = await idx.build(embed_fn=embed_2d)
+                self.assertEqual(count, 1)
+
+        asyncio.run(run())
+
+    def test_failed_crawl_preserves_last_good_export_and_failed_reindex_raises(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            export_dir = Path(tmp) / "export"
+            sync_wiki.sync_space(
+                export_dir=export_dir,
+                fetch_pages_fn=lambda: [{"id": "1", "title": "Good Page", "body_html": "<p>Keep me</p>"}],
+                reindex_fn=lambda: True,
+            )
+
+            def failing_crawl() -> list[dict[str, Any]]:
+                raise RuntimeError("Confluence HTTP 500 on page 2")
+
+            with self.assertRaises(RuntimeError):
+                sync_wiki.sync_space(export_dir=export_dir, fetch_pages_fn=failing_crawl, reindex_fn=lambda: True)
+            # Last good export must remain intact
+            self.assertEqual([p.name for p in export_dir.glob("*.md")], ["1_Good_Page.md"])
+
+            # Failed reindex must propagate to caller
+            with self.assertRaises(RuntimeError):
+                sync_wiki.sync_space(
+                    export_dir=export_dir,
+                    fetch_pages_fn=lambda: [{"id": "1", "title": "Good Page", "body_html": "<p>Still here</p>"}],
+                    reindex_fn=lambda: False,
+                )
+
+    def test_empty_and_populated_rebuild_persist_across_restart(self) -> None:
+        async def run() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                export_dir = Path(tmp) / "export"
+                index_dir = Path(tmp) / "index"
+                export_dir.mkdir()
+                (export_dir / "1_a.md").write_text("---\ntitle: \"A\"\n---\n\nAlpha.\n", encoding="utf-8")
+                (export_dir / "2_b.md").write_text("---\ntitle: \"B\"\n---\n\nBeta.\n", encoding="utf-8")
+                (export_dir / "3_c.md").write_text("---\ntitle: \"C\"\n---\n\nGamma.\n", encoding="utf-8")
+
+                async def embed_2d(texts: list[str]) -> list[list[float]]:
+                    return [[1.0, 0.0] if "Alpha" in t else [0.0, 1.0] for t in texts]
+
+                idx1 = rag_server.HybridIndex(index_dir=index_dir, export_dir=export_dir)
+                self.assertEqual(await idx1.build(embed_fn=embed_2d), 3)
+
+                # Restart populated index
+                idx2 = rag_server.HybridIndex(index_dir=index_dir, export_dir=export_dir)
+                self.assertEqual(idx2.load(), 3)
+                hits = await idx2.search("Alpha", top_k=1, embed_fn=lambda _t: asyncio.sleep(0, result=[[1.0, 0.0]]))
+                self.assertEqual(hits[0]["title"], "A")
+
+                # Empty export_dir and rebuild -> persisted empty generation must survive restart
+                for f in export_dir.glob("*.md"):
+                    f.unlink()
+                self.assertEqual(await idx2.build(embed_fn=embed_2d), 0)
+                self.assertEqual(idx2.chunk_count, 0)
+
+                idx3 = rag_server.HybridIndex(index_dir=index_dir, export_dir=export_dir)
+                self.assertEqual(idx3.load(), 0)
+                self.assertEqual(await idx3.search("Alpha", top_k=2, embed_fn=embed_2d), [])
+
+        asyncio.run(run())
+
+    def test_changing_embedding_dimension_or_model_rebuilds_cleanly(self) -> None:
+        async def run() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                export_dir = Path(tmp) / "export"
+                index_dir = Path(tmp) / "index"
+                export_dir.mkdir()
+                (export_dir / "1_doc.md").write_text("---\ntitle: \"Plasmid\"\n---\n\npLV-999 vector.\n", encoding="utf-8")
+
+                async def embed_2d(texts: list[str]) -> list[list[float]]:
+                    return [[1.0, 0.0] for _ in texts]
+
+                async def embed_3d(texts: list[str]) -> list[list[float]]:
+                    return [[0.0, 1.0, 0.0] for _ in texts]
+
+                # Build with 2D vectors and verify search
+                idx1 = rag_server.HybridIndex(index_dir=index_dir, export_dir=export_dir, embed_model="embed-v1")
+                self.assertEqual(await idx1.build(embed_fn=embed_2d), 1)
+                self.assertEqual(len(await idx1.search("pLV-999", top_k=1, embed_fn=embed_2d)), 1)
+
+                # Restart and rebuild with 3D vectors (even under same model tag) -> must detect dim change and rebuild!
+                idx2 = rag_server.HybridIndex(index_dir=index_dir, export_dir=export_dir, embed_model="embed-v1")
+                self.assertEqual(idx2.load(), 1)
+                self.assertEqual(await idx2.build(embed_fn=embed_3d), 1)
+                self.assertEqual(idx2.last_build_stats["reused"], 0)
+                self.assertEqual(idx2.last_build_stats["embedded"], 1)
+                hits = await idx2.search("pLV-999", top_k=1, embed_fn=embed_3d)
+                self.assertEqual(hits[0]["title"], "Plasmid")
+
+                # Changing embed_model identity must also invalidate cache and rebuild
+                idx3 = rag_server.HybridIndex(index_dir=index_dir, export_dir=export_dir, embed_model="embed-v2")
+                self.assertEqual(idx3.load(), 1)
+                self.assertEqual(await idx3.build(embed_fn=embed_3d), 1)
+                self.assertEqual(idx3.last_build_stats["reused"], 0)
+                self.assertEqual(idx3.last_build_stats["embedded"], 1)
+                info = json.loads((index_dir / "index_info.json").read_text(encoding="utf-8"))
+                self.assertEqual(info["embed_model"], "embed-v2")
+                self.assertEqual(info["embedding_dim"], 3)
+
+        asyncio.run(run())
 
 
 if __name__ == "__main__":

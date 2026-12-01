@@ -16,7 +16,7 @@ import subprocess
 import sys
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Sequence
 from urllib.parse import urljoin, urlparse
 
 try:
@@ -334,78 +334,133 @@ def resolve_next_page_url(
     )
 
 
-def sync_space() -> int:
+def reconcile_export_dir(
+    export_dir: Path,
+    pages: Sequence[dict[str, Any]],
+    base_url: str = WIKI_BASE_URL,
+) -> int:
+    """Atomically write all current pages and remove superseded/deleted .md files by stable page ID.
+
+    Only call this after a complete, successful crawl so failed crawls never touch the last good export.
+    """
+    export_dir.mkdir(parents=True, exist_ok=True)
+    rendered_by_id: dict[str, tuple[str, str]] = {}
+    for item in pages:
+        page_id = str(item.get("id", "")).strip()
+        title = str(item.get("title", "Untitled"))
+        page_url = str(item.get("url") or "").strip()
+        if not page_url:
+            webui = (item.get("_links") or {}).get("webui", "")
+            page_url = urljoin(base_url.rstrip("/") + "/", webui.lstrip("/")) if webui else ""
+        body_html = str(
+            item.get("body_html")
+            if "body_html" in item
+            else (((item.get("body") or {}).get("view") or {}).get("value", ""))
+        )
+        fname = safe_filename(title, page_id)
+        md_content = render_page_markdown(title, page_id, page_url, body_html)
+        key = page_id or fname
+        rendered_by_id[key] = (fname, md_content)
+
+    keep_names: set[str] = set()
+    for fname, md_content in rendered_by_id.values():
+        dest = export_dir / fname
+        tmp = export_dir / f".{fname}.tmp"
+        tmp.write_text(md_content, encoding="utf-8")
+        tmp.replace(dest)
+        keep_names.add(fname)
+
+    removed = 0
+    for existing in export_dir.glob("*.md"):
+        if existing.name not in keep_names:
+            existing.unlink()
+            removed += 1
+    if removed:
+        logger.info("Removed %d superseded/deleted markdown export file(s) from %s.", removed, export_dir)
+    return len(rendered_by_id)
+
+
+def _fetch_all_confluence_pages(
+    auth_state_file: Path = AUTH_STATE_FILE,
+    base_url: str = WIKI_BASE_URL,
+    space_key: str = WIKI_SPACE_KEY,
+    limit: int = 50,
+) -> list[dict[str, Any]]:
     from playwright.sync_api import sync_playwright
 
-    if not AUTH_STATE_FILE.is_file():
+    if not auth_state_file.is_file():
         raise FileNotFoundError(
-            f"Missing {AUTH_STATE_FILE}. Run `python sync_wiki.py --login` first to authenticate."
+            f"Missing {auth_state_file}. Run `python sync_wiki.py --login` first to authenticate."
         )
 
-    WIKI_EXPORT_DIR.mkdir(parents=True, exist_ok=True)
-    exported = 0
-
+    all_pages: list[dict[str, Any]] = []
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
-        context = browser.new_context(storage_state=str(AUTH_STATE_FILE))
-        api = context.request
-        limit = 50
-        start = 0
-        endpoint: str | None = (
-            f"{WIKI_BASE_URL}/rest/api/content"
-            f"?spaceKey={WIKI_SPACE_KEY}&type=page&expand=body.view&start={start}&limit={limit}"
-        )
-        seen_endpoints: set[str] = set()
-        while endpoint:
-            if endpoint in seen_endpoints:
-                logger.warning("Stopping Confluence pagination on repeated URL: %s", endpoint)
-                break
-            seen_endpoints.add(endpoint)
-
-            resp = api.get(endpoint)
-            if resp.status in (401, 403):
-                notify_windows("Lab Wiki Sync", "Session expired — run sync_wiki.py --login")
-                raise RuntimeError("Confluence session expired (HTTP 401/403). Re-run with --login.")
-            if not resp.ok:
-                raise RuntimeError(f"Confluence API returned HTTP {resp.status}")
-            payload: dict[str, Any] = resp.json()
-            results = payload.get("results") or []
-            for item in results:
-                page_id = str(item.get("id", ""))
-                title = str(item.get("title", "Untitled"))
-                webui = (item.get("_links") or {}).get("webui", "")
-                page_url = urljoin(WIKI_BASE_URL + "/", webui.lstrip("/")) if webui else ""
-                body_html = ((item.get("body") or {}).get("view") or {}).get("value", "")
-                out_path = WIKI_EXPORT_DIR / safe_filename(title, page_id)
-                out_path.write_text(
-                    render_page_markdown(title, page_id, page_url, body_html),
-                    encoding="utf-8",
-                )
-                exported += 1
-            endpoint = resolve_next_page_url(
-                WIKI_BASE_URL,
-                payload,
-                current_url=endpoint,
-                fallback_limit=limit,
-                fallback_start=start,
-                space_key=WIKI_SPACE_KEY,
+        try:
+            context = browser.new_context(storage_state=str(auth_state_file))
+            api = context.request
+            start = 0
+            endpoint: str | None = (
+                f"{base_url.rstrip('/')}/rest/api/content"
+                f"?spaceKey={space_key}&type=page&expand=body.view&start={start}&limit={limit}"
             )
-            start += len(results)
-        browser.close()
+            seen_endpoints: set[str] = set()
+            while endpoint:
+                if endpoint in seen_endpoints:
+                    logger.warning("Stopping Confluence pagination on repeated URL: %s", endpoint)
+                    break
+                seen_endpoints.add(endpoint)
 
-    logger.info("Exported %d pages from space %s into %s", exported, WIKI_SPACE_KEY, WIKI_EXPORT_DIR)
-    trigger_reindex()
+                resp = api.get(endpoint)
+                if resp.status in (401, 403):
+                    notify_windows("Lab Wiki Sync", "Session expired — run sync_wiki.py --login")
+                    raise RuntimeError("Confluence session expired (HTTP 401/403). Re-run with --login.")
+                if not resp.ok:
+                    raise RuntimeError(f"Confluence API returned HTTP {resp.status}")
+                payload: dict[str, Any] = resp.json()
+                results = payload.get("results") or []
+                all_pages.extend(results)
+                endpoint = resolve_next_page_url(
+                    base_url,
+                    payload,
+                    current_url=endpoint,
+                    fallback_limit=limit,
+                    fallback_start=start,
+                    space_key=space_key,
+                )
+                start += len(results)
+        finally:
+            browser.close()
+    return all_pages
+
+
+def sync_space(
+    export_dir: Path | None = None,
+    fetch_pages_fn: Callable[[], Sequence[dict[str, Any]]] | None = None,
+    reindex_fn: Callable[[], bool] | None = None,
+    run_reindex: bool = True,
+) -> int:
+    """Crawl Confluence completely before reconciling export_dir, then propagate reindex failures."""
+    target_dir = WIKI_EXPORT_DIR if export_dir is None else Path(export_dir)
+    pages = (fetch_pages_fn or _fetch_all_confluence_pages)()
+    exported = reconcile_export_dir(target_dir, pages)
+    logger.info("Exported %d pages from space %s into %s", exported, WIKI_SPACE_KEY, target_dir)
+    if run_reindex:
+        ok = (reindex_fn or trigger_reindex)()
+        if not ok:
+            raise RuntimeError("Wiki export succeeded, but triggering /api/reindex failed.")
     return exported
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Export Confluence Lab Wiki space for the RAG server.")
     parser.add_argument("--login", action="store_true", help="Open a browser to save SSO cookies.")
+    parser.add_argument("--no-reindex", action="store_true", help="Export Markdown files without calling /api/reindex.")
     args = parser.parse_args()
     if args.login:
         interactive_login()
     else:
-        sync_space()
+        sync_space(run_reindex=not args.no_reindex)
 
 
 if __name__ == "__main__":  # pragma: no cover

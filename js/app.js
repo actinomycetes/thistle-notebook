@@ -198,6 +198,7 @@ async function openNotebook(id) {
   await ensureTabs();
   $('#modeSelect').value = S.nb.mode || 'general'; $('#toneSelect').value = S.nb.tone || 'scientist';
   await renderNbSelect(); renderPrivacy(); renderSources(); renderNotes(); renderChat();
+  S.rag?.onNotebookChange?.();
   await S.lab?.load();
 }
 function newNotebookDialog() {
@@ -220,6 +221,7 @@ function notebookDialog() {
     h('div', { class: 'modal-foot' },
       h('button', { class: 'btn danger', onclick: async () => {
         if (!confirm(`Delete notebook "${nb.name}" with its sources, chat and notes from this browser?`)) return;
+        S.rag?.clearNotebook?.(nb.id);
         await db.deleteNotebook(nb.id); closeModal();
         const list = await db.listNotebooks(); if (!list.length) list.push(await db.createNotebook('My first notebook'));
         openNotebook(list[0].id);
@@ -491,7 +493,7 @@ async function closeNotebook() {
   const nb = S.nb, empty = !S.sources.length && !S.messages.length && !S.notes.length;
   const dirty = (nb.updated || 0) > (nb.savedAt || 0);
   const finish = async () => {
-    closeModal(); await db.deleteNotebook(nb.id);
+    closeModal(); S.rag?.clearNotebook?.(nb.id); await db.deleteNotebook(nb.id);
     let list = await db.listNotebooks(); if (!list.length) list = [await db.createNotebook('Untitled notebook')];
     await openNotebook(list[0].id); toast(`Closed “${nb.name}”`);
   };
@@ -1400,6 +1402,7 @@ async function init() {
     $, h, toast, renderMarkdown, labAddMenu,
     hasActiveEditor: () => S.lab?.hasActiveEditor?.(),
     insertIntoActiveEditor: md => S.lab?.insertIntoActiveEditor?.(md),
+    notebookId: () => S.nb?.id || '',
     onCampusOnly: () => onCampus(),
     elmApiKey: () => S.settings.apiKey,
     elmKeyHint: () => { const k = users.activeKey(S.users); return k ? `${k.label} · …${k.last4}` : ''; },

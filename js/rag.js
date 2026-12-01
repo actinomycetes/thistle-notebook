@@ -6,8 +6,13 @@
 export const DEFAULT_RAG_URL = 'https://lab-wiki-rag.tagawa-lab.org';
 const CFG_KEY = 'tn.wikiRag';
 const TOKEN_KEY = 'tn.wikiRagToken';
-const SESSIONS_KEY = 'tn.wikiRagSessions';
+const SESSIONS_KEY_PREFIX = 'tn.wikiRagSessions:';
 const MAX_SESSIONS = 50;
+
+export function sessionsStorageKey(nbId) {
+  const id = String(nbId || '').trim();
+  return id ? `${SESSIONS_KEY_PREFIX}${id}` : '';
+}
 
 function makeId(prefix = 'rag') {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
@@ -41,49 +46,64 @@ export function deleteMessageFromSession(session, messageId) {
 
 export function sessionToHistory(session, maxMessages = 10) {
   if (!session || !Array.isArray(session.messages)) return [];
+  const msgs = session.messages;
   const valid = [];
-  for (const m of session.messages) {
-    if ((m?.role === 'user' || m?.role === 'assistant') && !m.error && String(m.content || '').trim()) {
-      valid.push({ role: m.role, content: String(m.content) });
+  for (let i = 0; i < msgs.length; i++) {
+    const m = msgs[i];
+    if (!m || (m.role !== 'user' && m.role !== 'assistant')) continue;
+    if (m.incomplete || m.error) continue;
+    const text = String(m.content || '').trim();
+    if (!text) continue;
+    if (m.role === 'user') {
+      const next = msgs[i + 1];
+      if (next && next.role === 'assistant' && (next.incomplete || next.error)) continue;
     }
+    valid.push({ role: m.role, content: String(m.content) });
   }
   return valid.slice(-maxMessages);
 }
 
-function loadSessions() {
-  try {
-    const raw = JSON.parse(localStorage.getItem(SESSIONS_KEY) || 'null');
-    if (raw && Array.isArray(raw.sessions) && raw.sessions.length) {
-      const sessions = raw.sessions
-        .filter(s => s && typeof s.id === 'string' && Array.isArray(s.messages))
-        .map(s => ({
-          id: s.id,
-          title: String(s.title || 'New chat'),
-          created: Number(s.created) || Date.now(),
-          updated: Number(s.updated) || Date.now(),
-          messages: s.messages
-            .filter(m => m && (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string')
-            .map(m => ({
-              id: typeof m.id === 'string' ? m.id : makeId('m'),
-              role: m.role,
-              content: m.content,
-              sources: Array.isArray(m.sources) ? m.sources : [],
-              model: typeof m.model === 'string' ? m.model : '',
-              provider: m.provider === 'elm' ? 'elm' : 'local',
-              t: Number(m.t) || Date.now(),
-            })),
-        }));
-      if (sessions.length) {
-        const activeId = sessions.some(s => s.id === raw.activeId) ? raw.activeId : sessions[0].id;
-        return { activeId, sessions };
+function loadSessionsForNotebook(nbId) {
+  const key = sessionsStorageKey(nbId);
+  if (key) {
+    try {
+      const raw = JSON.parse(localStorage.getItem(key) || 'null');
+      if (raw && Array.isArray(raw.sessions) && raw.sessions.length) {
+        const sessions = raw.sessions
+          .filter(s => s && typeof s.id === 'string' && Array.isArray(s.messages))
+          .map(s => ({
+            id: s.id,
+            title: String(s.title || 'New chat'),
+            created: Number(s.created) || Date.now(),
+            updated: Number(s.updated) || Date.now(),
+            messages: s.messages
+              .filter(m => m && (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string')
+              .map(m => ({
+                id: typeof m.id === 'string' ? m.id : makeId('m'),
+                role: m.role,
+                content: m.content,
+                sources: Array.isArray(m.sources) ? m.sources : [],
+                model: typeof m.model === 'string' ? m.model : '',
+                provider: m.provider === 'elm' ? 'elm' : 'local',
+                incomplete: !!m.incomplete,
+                error: typeof m.error === 'string' ? m.error : '',
+                t: Number(m.t) || Date.now(),
+              })),
+          }));
+        if (sessions.length) {
+          const activeId = sessions.some(s => s.id === raw.activeId) ? raw.activeId : sessions[0].id;
+          return { activeId, sessions };
+        }
       }
-    }
-  } catch { /* ignore corrupt storage */ }
+    } catch { /* ignore corrupt storage */ }
+  }
   const first = createEmptySession();
   return { activeId: first.id, sessions: [first] };
 }
 
-function saveSessions(store) {
+function saveSessionsForNotebook(nbId, store) {
+  const key = sessionsStorageKey(nbId);
+  if (!key) return;
   const ordered = [...store.sessions].sort((a, b) => (b.updated || 0) - (a.updated || 0));
   if (ordered.length > MAX_SESSIONS) {
     const kept = ordered.slice(0, MAX_SESSIONS);
@@ -97,7 +117,7 @@ function saveSessions(store) {
   }
   for (let attempt = 0; attempt < 5; attempt++) {
     try {
-      localStorage.setItem(SESSIONS_KEY, JSON.stringify(store));
+      localStorage.setItem(key, JSON.stringify(store));
       return;
     } catch {
       const dropIdx = [...store.sessions].reverse().findIndex(s => s.id !== store.activeId);
@@ -326,7 +346,7 @@ export function buildModelOptions({
 }
 
 export function createWikiRag(ctx) {
-  const { $, h, toast, renderMarkdown, labAddMenu, hasActiveEditor, insertIntoActiveEditor, onCampusOnly, elmApiKey, elmKeyHint, elmChatModels, classifyModel } = ctx;
+  const { $, h, toast, renderMarkdown, labAddMenu, hasActiveEditor, insertIntoActiveEditor, notebookId, onCampusOnly, elmApiKey, elmKeyHint, elmChatModels, classifyModel } = ctx;
 
   const drawer = $('#wikiRagDrawer');
   const triggerBtn = $('#btnWikiRag');
@@ -356,7 +376,7 @@ export function createWikiRag(ctx) {
   const cfgSaveBtn = $('#ragCfgSave');
 
   if (!drawer) {
-    return { open() {}, close() {}, toggle() {}, isOpen: () => false, refreshPrivacy() {}, checkHealth: async () => false };
+    return { open() {}, close() {}, toggle() {}, isOpen: () => false, refreshPrivacy() {}, onNotebookChange() {}, clearNotebook() {}, checkHealth: async () => false };
   }
 
   let cfg = loadConfig();
@@ -365,18 +385,47 @@ export function createWikiRag(ctx) {
     defaultElm: 'gpt-4o',
     localModels: ['qwen2.5:7b', 'qwen2.5:14b'],
   };
-  const sessionStore = loadSessions();
-  let abortCtrl = null;
-  let busy = false;
+  const storesByNb = new Map();
+  const inFlightByNb = new Map();
 
-  function activeSession() {
-    let sess = sessionStore.sessions.find(s => s.id === sessionStore.activeId);
+  function currentNbId() {
+    return String(notebookId?.() || '').trim();
+  }
+
+  function getStoreFor(nbId) {
+    const id = String(nbId || '').trim();
+    if (!id) {
+      const fresh = createEmptySession();
+      return { activeId: fresh.id, sessions: [fresh] };
+    }
+    let store = storesByNb.get(id);
+    if (!store) {
+      store = loadSessionsForNotebook(id);
+      storesByNb.set(id, store);
+    }
+    return store;
+  }
+
+  function activeSessionFor(store) {
+    let sess = store.sessions.find(s => s.id === store.activeId);
     if (!sess) {
-      sess = sessionStore.sessions[0] || createEmptySession();
-      if (!sessionStore.sessions.length) sessionStore.sessions.push(sess);
-      sessionStore.activeId = sess.id;
+      sess = store.sessions[0] || createEmptySession();
+      if (!store.sessions.length) store.sessions.push(sess);
+      store.activeId = sess.id;
     }
     return sess;
+  }
+
+  function currentStore() {
+    return getStoreFor(currentNbId());
+  }
+
+  function activeSession() {
+    return activeSessionFor(currentStore());
+  }
+
+  function isCurrentBusy() {
+    return inFlightByNb.has(currentNbId());
   }
 
   function renderEmptyState() {
@@ -501,8 +550,8 @@ export function createWikiRag(ctx) {
     statusEl.className = `wiki-rag-badge${state ? ` ${state}` : ''}`;
   }
 
-  function setStreaming(active) {
-    busy = active;
+  function syncStreamingUi() {
+    const active = isCurrentBusy();
     submitBtn.disabled = active;
     stopBtn.hidden = !active;
     inputEl.disabled = active;
@@ -593,9 +642,10 @@ export function createWikiRag(ctx) {
 
   function renderSessionSelect() {
     if (!sessionSelect) return;
-    const active = activeSession();
+    const store = currentStore();
+    const active = activeSessionFor(store);
     sessionSelect.replaceChildren(
-      ...sessionStore.sessions.map(s => {
+      ...store.sessions.map(s => {
         const qCount = s.messages.filter(m => m.role === 'user').length;
         const label = qCount ? `${s.title} (${qCount})` : s.title;
         return h('option', { value: s.id }, label);
@@ -605,8 +655,10 @@ export function createWikiRag(ctx) {
   }
 
   function deleteMessageById(msgId) {
-    if (busy) { toast('Wait for the current answer to finish', true); return; }
-    const sess = activeSession();
+    if (isCurrentBusy()) { toast('Wait for the current answer to finish', true); return; }
+    const nbId = currentNbId();
+    const store = getStoreFor(nbId);
+    const sess = activeSessionFor(store);
     const target = sess.messages.find(m => m.id === msgId);
     if (!target) return;
     const promptText = target.role === 'user'
@@ -614,7 +666,7 @@ export function createWikiRag(ctx) {
       : 'Delete this answer from this chat?';
     if (!confirm(promptText)) return;
     deleteMessageFromSession(sess, msgId);
-    saveSessions(sessionStore);
+    saveSessionsForNotebook(nbId, store);
     renderSessionSelect();
     renderActiveSession();
   }
@@ -646,8 +698,9 @@ export function createWikiRag(ctx) {
     const bodyEl = h('div', { class: existingMsg ? 'wiki-rag-body md' : 'wiki-rag-body md streaming' },
       existingMsg ? '' : h('span', { class: 'hint' }, 'Searching Lab Wiki…'),
     );
+    const noticeEl = h('div', { class: 'wiki-rag-incomplete', hidden: true });
     const actionsEl = h('div', { class: 'wiki-rag-actions', hidden: true });
-    const bubble = h('div', { class: 'wiki-rag-bubble' }, sourcesEl, bodyEl, actionsEl);
+    const bubble = h('div', { class: 'wiki-rag-bubble' }, sourcesEl, bodyEl, noticeEl, actionsEl);
     const wrap = h('div', { class: 'wiki-rag-msg assistant', 'data-msg-id': existingMsg?.id || '' }, bubble);
     messagesEl.append(wrap);
     messagesEl.scrollTop = messagesEl.scrollHeight;
@@ -688,17 +741,58 @@ export function createWikiRag(ctx) {
       messagesEl.scrollTop = messagesEl.scrollHeight;
     };
 
-    const renderError = message => {
-      wrap.classList.add('err');
-      bodyEl.classList.remove('streaming');
-      bodyEl.replaceChildren(h('div', { class: 'err-box' }, String(message || 'Request failed.')));
-      messagesEl.scrollTop = messagesEl.scrollHeight;
-    };
-
-    const finalize = (rawText, sources, msgId = '') => {
+    const finalize = (rawText, sources, msgId = '', { incomplete = false, error = '' } = {}) => {
       bodyEl.classList.remove('streaming');
       if (msgId) wrap.dataset.msgId = msgId;
-      if (!rawText.trim()) return;
+      const hasText = !!String(rawText || '').trim();
+      const isIncomplete = !!incomplete || !!error;
+
+      if (isIncomplete) {
+        wrap.classList.add('err');
+        wrap.dataset.incomplete = 'true';
+        const reason = String(error || 'Interrupted before completion.');
+        if (hasText) {
+          renderBody(rawText);
+          noticeEl.replaceChildren(h('div', { class: 'warn-box' }, `⚠ Incomplete answer — ${reason}`));
+          noticeEl.hidden = false;
+        } else {
+          bodyEl.replaceChildren(h('div', { class: 'err-box' }, reason));
+          noticeEl.hidden = true;
+        }
+
+        const btns = [];
+        if (hasText) {
+          const getPartialMd = () => buildCitationMarkdown(rawText, sources);
+          btns.push(h('button', {
+            type: 'button',
+            class: 'btn small',
+            title: 'Copy the partial answer as Markdown (incomplete answers cannot be inserted directly into signed lab notes)',
+            onclick: async () => {
+              try {
+                await navigator.clipboard.writeText(getPartialMd());
+                toast('Copied partial Wiki answer as Markdown');
+              } catch {
+                toast('Clipboard write blocked by browser', true);
+              }
+            },
+          }, '📋 Copy partial Markdown'));
+        }
+        if (msgId) {
+          btns.push(h('button', {
+            type: 'button',
+            class: 'btn small danger',
+            title: 'Delete this incomplete answer from the chat',
+            onclick: () => deleteMessageById(msgId),
+          }, '🗑 Delete'));
+        }
+        actionsEl.replaceChildren(...btns);
+        actionsEl.hidden = btns.length === 0;
+        messagesEl.scrollTop = messagesEl.scrollHeight;
+        return;
+      }
+
+      if (!hasText) return;
+      noticeEl.hidden = true;
       renderBody(rawText);
       const getCitedMd = () => buildCitationMarkdown(rawText, sources);
 
@@ -753,10 +847,13 @@ export function createWikiRag(ctx) {
 
     if (existingMsg) {
       renderSources(existingMsg.sources || []);
-      finalize(existingMsg.content, existingMsg.sources || [], existingMsg.id);
+      finalize(existingMsg.content, existingMsg.sources || [], existingMsg.id, {
+        incomplete: !!existingMsg.incomplete,
+        error: existingMsg.error || '',
+      });
     }
 
-    return { renderSources, renderBody, renderError, finalize, stopCursor: () => bodyEl.classList.remove('streaming') };
+    return { renderSources, renderBody, finalize, stopCursor: () => bodyEl.classList.remove('streaming') };
   }
 
   function renderActiveSession() {
@@ -770,56 +867,93 @@ export function createWikiRag(ctx) {
       if (msg.role === 'user') appendUserBubble(msg);
       else createAssistantMessage(msg);
     }
+    const flight = inFlightByNb.get(currentNbId());
+    if (flight && flight.sessId === sess.id) {
+      const pending = createAssistantMessage();
+      flight.ui = pending;
+      if (flight.sources?.length) pending.renderSources(flight.sources);
+      if (flight.rawAnswer) pending.renderBody(flight.rawAnswer);
+    }
     messagesEl.scrollTop = messagesEl.scrollHeight;
   }
 
+  function onNotebookChange() {
+    refreshPrivacy();
+    renderSessionSelect();
+    renderActiveSession();
+    syncStreamingUi();
+  }
+
+  function clearNotebook(nbId) {
+    const id = String(nbId || '').trim();
+    if (!id) return;
+    const flight = inFlightByNb.get(id);
+    if (flight) {
+      flight.abortCtrl?.abort();
+      inFlightByNb.delete(id);
+    }
+    storesByNb.delete(id);
+    const key = sessionsStorageKey(id);
+    if (key) {
+      try { localStorage.removeItem(key); } catch { /* ignore */ }
+    }
+    syncStreamingUi();
+  }
+
   function startNewChat() {
-    if (busy) { toast('Wait for the current answer to finish', true); return; }
-    const cur = activeSession();
+    if (isCurrentBusy()) { toast('Wait for the current answer to finish', true); return; }
+    const nbId = currentNbId();
+    const store = getStoreFor(nbId);
+    const cur = activeSessionFor(store);
     if (!cur.messages.length) {
       inputEl.focus();
       toast('Already in a new empty chat');
       return;
     }
     const fresh = createEmptySession();
-    sessionStore.sessions.unshift(fresh);
-    sessionStore.activeId = fresh.id;
-    saveSessions(sessionStore);
+    store.sessions.unshift(fresh);
+    store.activeId = fresh.id;
+    saveSessionsForNotebook(nbId, store);
     renderSessionSelect();
     renderActiveSession();
     inputEl.focus();
   }
 
   function clearCurrentChat() {
-    if (busy) { toast('Wait for the current answer to finish', true); return; }
-    const sess = activeSession();
+    if (isCurrentBusy()) { toast('Wait for the current answer to finish', true); return; }
+    const nbId = currentNbId();
+    const store = getStoreFor(nbId);
+    const sess = activeSessionFor(store);
     if (!sess.messages.length) return;
     if (!confirm('Clear all messages in this chat? (Other saved chats stay.)')) return;
     sess.messages = [];
     sess.title = 'New chat';
     sess.updated = Date.now();
-    saveSessions(sessionStore);
+    saveSessionsForNotebook(nbId, store);
     renderSessionSelect();
     renderActiveSession();
   }
 
   function deleteCurrentChat() {
-    if (busy) { toast('Wait for the current answer to finish', true); return; }
-    const sess = activeSession();
+    if (isCurrentBusy()) { toast('Wait for the current answer to finish', true); return; }
+    const nbId = currentNbId();
+    const store = getStoreFor(nbId);
+    const sess = activeSessionFor(store);
     if (sess.messages.length && !confirm(`Delete "${sess.title}" and all its messages?`)) return;
-    sessionStore.sessions = sessionStore.sessions.filter(s => s.id !== sess.id);
-    if (!sessionStore.sessions.length) {
-      sessionStore.sessions.push(createEmptySession());
+    store.sessions = store.sessions.filter(s => s.id !== sess.id);
+    if (!store.sessions.length) {
+      store.sessions.push(createEmptySession());
     }
-    sessionStore.activeId = sessionStore.sessions[0].id;
-    saveSessions(sessionStore);
+    store.activeId = store.sessions[0].id;
+    saveSessionsForNotebook(nbId, store);
     renderSessionSelect();
     renderActiveSession();
   }
 
   async function sendQuery(rawQuery) {
     const query = String(rawQuery || '').trim();
-    if (!query || busy) return;
+    const originNbId = currentNbId();
+    if (!query || !originNbId || inFlightByNb.has(originNbId)) return;
 
     const elmKey = String(elmApiKey?.() || '').trim();
     const check = validateRagRequest({
@@ -837,22 +971,27 @@ export function createWikiRag(ctx) {
       return;
     }
 
-    const sess = activeSession();
-    const priorHistory = sessionToHistory(sess, 10);
+    const originStore = getStoreFor(originNbId);
+    const originSess = activeSessionFor(originStore);
+    const priorHistory = sessionToHistory(originSess, 10);
     const userMsg = { id: makeId('m'), role: 'user', content: query, t: Date.now() };
-    sess.messages.push(userMsg);
-    if (sess.messages.filter(m => m.role === 'user').length === 1) {
-      sess.title = makeSessionTitle(query);
+    originSess.messages.push(userMsg);
+    if (originSess.messages.filter(m => m.role === 'user').length === 1) {
+      originSess.title = makeSessionTitle(query);
     }
-    sess.updated = Date.now();
-    saveSessions(sessionStore);
+    originSess.updated = Date.now();
+    saveSessionsForNotebook(originNbId, originStore);
     renderSessionSelect();
 
     appendUserBubble(userMsg);
     inputEl.value = '';
+    const abortCtrl = new AbortController();
     const ui = createAssistantMessage();
-    setStreaming(true);
-    abortCtrl = new AbortController();
+    const flight = { abortCtrl, sessId: originSess.id, ui, rawAnswer: '', sources: [] };
+    inFlightByNb.set(originNbId, flight);
+    syncStreamingUi();
+
+    const isViewingOrigin = () => currentNbId() === originNbId && activeSessionFor(getStoreFor(originNbId)).id === originSess.id;
 
     const payload = {
       query,
@@ -865,13 +1004,15 @@ export function createWikiRag(ctx) {
     let rawAnswer = '';
     let sources = [];
     let streamError = '';
+    let sawDone = false;
+    let aborted = false;
     let rafId = 0;
 
     const scheduleRender = () => {
-      if (rafId) return;
+      if (rafId || !isViewingOrigin()) return;
       rafId = requestAnimationFrame(() => {
         rafId = 0;
-        ui.renderBody(rawAnswer);
+        if (isViewingOrigin()) flight.ui?.renderBody(rawAnswer);
       });
     };
 
@@ -879,18 +1020,23 @@ export function createWikiRag(ctx) {
       for (const ev of events) {
         if (ev.type === 'sources') {
           sources = Array.isArray(ev.sources) ? ev.sources : [];
-          ui.renderSources(sources);
+          flight.sources = sources;
+          if (isViewingOrigin()) flight.ui?.renderSources(sources);
         } else if (ev.type === 'token') {
           rawAnswer += String(ev.content || '');
+          flight.rawAnswer = rawAnswer;
           scheduleRender();
         } else if (ev.type === 'error') {
           streamError = String(ev.message || 'Server error');
-          ui.renderError(streamError);
+        } else if (ev.type === 'done') {
+          sawDone = true;
         }
       }
     };
 
-    const persistAssistantAnswer = () => {
+    const persistOutcome = ({ incomplete, error }) => {
+      // Do not recreate storage if the originating notebook was deleted/closed mid-flight
+      if (storesByNb.get(originNbId) !== originStore) return;
       const asstMsg = {
         id: makeId('m'),
         role: 'assistant',
@@ -898,13 +1044,17 @@ export function createWikiRag(ctx) {
         sources,
         model: check.model || (check.provider === 'elm' ? serverModels.defaultElm : serverModels.defaultLocal),
         provider: check.provider,
+        incomplete: !!incomplete,
+        error: String(error || ''),
         t: Date.now(),
       };
-      sess.messages.push(asstMsg);
-      sess.updated = Date.now();
-      saveSessions(sessionStore);
-      renderSessionSelect();
-      ui.finalize(rawAnswer, sources, asstMsg.id);
+      originSess.messages.push(asstMsg);
+      originSess.updated = Date.now();
+      saveSessionsForNotebook(originNbId, originStore);
+      if (isViewingOrigin()) {
+        renderSessionSelect();
+        flight.ui?.finalize(rawAnswer, sources, asstMsg.id, { incomplete: asstMsg.incomplete, error: asstMsg.error });
+      }
     };
 
     try {
@@ -945,24 +1095,27 @@ export function createWikiRag(ctx) {
 
       if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
 
-      if (rawAnswer.trim()) {
-        persistAssistantAnswer();
-      } else if (!streamError) {
-        ui.renderError('No response received from the Lab Wiki RAG server.');
+      const isComplete = sawDone && !streamError && !aborted && !!rawAnswer.trim();
+      if (isComplete) {
+        persistOutcome({ incomplete: false, error: '' });
+      } else {
+        const reason = streamError
+          || (!sawDone ? 'Stream ended before completion.' : 'No response received from the Lab Wiki RAG server.');
+        persistOutcome({ incomplete: true, error: reason });
       }
     } catch (err) {
       if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
       if (err?.name === 'AbortError') {
-        if (rawAnswer.trim()) persistAssistantAnswer();
-        else ui.renderError('Generation stopped.');
+        aborted = true;
+        persistOutcome({ incomplete: true, error: 'Stopped before completion.' });
       } else {
-        ui.renderError(err?.message || 'Failed to contact the Lab Wiki RAG server.');
+        persistOutcome({ incomplete: true, error: err?.message || 'Failed to contact the Lab Wiki RAG server.' });
       }
     } finally {
-      ui.stopCursor();
-      abortCtrl = null;
-      setStreaming(false);
-      inputEl.focus();
+      if (inFlightByNb.get(originNbId) === flight) inFlightByNb.delete(originNbId);
+      if (isViewingOrigin()) flight.ui?.stopCursor();
+      syncStreamingUi();
+      if (isViewingOrigin()) inputEl.focus();
     }
   }
 
@@ -971,6 +1124,7 @@ export function createWikiRag(ctx) {
   renderSessionSelect();
   renderActiveSession();
   refreshPrivacy();
+  syncStreamingUi();
 
   closeBtn.addEventListener('click', close);
   settingsToggleBtn.addEventListener('click', () => {
@@ -1006,9 +1160,11 @@ export function createWikiRag(ctx) {
   });
 
   sessionSelect?.addEventListener('change', () => {
-    if (busy) return;
-    sessionStore.activeId = sessionSelect.value;
-    saveSessions(sessionStore);
+    if (isCurrentBusy()) return;
+    const nbId = currentNbId();
+    const store = getStoreFor(nbId);
+    store.activeId = sessionSelect.value;
+    saveSessionsForNotebook(nbId, store);
     renderActiveSession();
   });
   newChatBtn?.addEventListener('click', startNewChat);
@@ -1037,7 +1193,7 @@ export function createWikiRag(ctx) {
   });
 
   submitBtn.addEventListener('click', () => sendQuery(inputEl.value));
-  stopBtn.addEventListener('click', () => abortCtrl?.abort());
+  stopBtn.addEventListener('click', () => inFlightByNb.get(currentNbId())?.abortCtrl?.abort());
   clearBtn.addEventListener('click', clearCurrentChat);
 
   inputEl.addEventListener('keydown', e => {
@@ -1071,5 +1227,5 @@ export function createWikiRag(ctx) {
     }
   });
 
-  return { open, close, toggle, isOpen, refreshPrivacy, checkHealth, sendQuery };
+  return { open, close, toggle, isOpen, refreshPrivacy, onNotebookChange, clearNotebook, checkHealth, sendQuery };
 }

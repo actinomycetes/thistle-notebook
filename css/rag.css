@@ -251,6 +251,12 @@
   border-color: var(--danger);
 }
 
+.wiki-rag-incomplete {
+  margin-top: 6px;
+  font-size: 11px;
+  line-height: 1.4;
+}
+
 .wiki-rag-sources {
   display: flex;
   flex-wrap: wrap;

@@ -381,11 +381,26 @@ async def get_embeddings(texts: Sequence[str], batch_size: int = 32) -> Any:
     return normalize_embeddings(vectors)
 
 
+def _embedding_dim(embeddings: Any) -> int:
+    if embeddings is None:
+        return 0
+    if hasattr(embeddings, "shape"):
+        shape = embeddings.shape
+        return int(shape[1]) if len(shape) == 2 and shape[0] > 0 else 0
+    if isinstance(embeddings, Sequence) and len(embeddings) > 0:
+        first = embeddings[0]
+        return len(first) if isinstance(first, Sequence) else 0
+    return 0
+
+
 @dataclass(frozen=True)
 class IndexState:
     chunks: list[dict[str, str]]
     embeddings: Any
     bm25: Any
+    embed_model: str = ""
+    embedding_dim: int = 0
+    from_disk: bool = False
 
 
 def _chunk_text_hash(text: str) -> str:
@@ -393,28 +408,83 @@ def _chunk_text_hash(text: str) -> str:
 
 
 class HybridIndex:
-    """In-memory hybrid dense + BM25 index with atomic swap and incremental embedding reuse."""
+    """In-memory hybrid dense + BM25 index with atomic swap and model/dimension-safe incremental reuse."""
 
-    def __init__(self, index_dir: Path = RAG_INDEX_DIR, export_dir: Path = WIKI_EXPORT_DIR) -> None:
+    def __init__(
+        self,
+        index_dir: Path = RAG_INDEX_DIR,
+        export_dir: Path = WIKI_EXPORT_DIR,
+        embed_model: str | None = None,
+    ) -> None:
         self.index_dir = Path(index_dir)
         self.export_dir = Path(export_dir)
+        self._embed_model_override = embed_model
         self._state = IndexState(chunks=[], embeddings=None, bm25=None)
         self._lock = asyncio.Lock()
         self.last_build_stats: dict[str, int] = {"total": 0, "reused": 0, "embedded": 0}
+
+    def _active_embed_model(self, explicit: str | None = None) -> str:
+        if explicit is not None:
+            return str(explicit).strip()
+        if self._embed_model_override is not None:
+            return str(self._embed_model_override).strip()
+        return str(EMBED_MODEL).strip()
 
     @property
     def chunk_count(self) -> int:
         return len(self._state.chunks)
 
+    def _write_json_atomic(self, path: Path, data: Any) -> None:
+        tmp = path.with_name(f".{path.name}.tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(path)
+
     def load(self) -> int:
         meta_path = self.index_dir / "index_meta.json"
-        emb_path = self.index_dir / "embeddings.npy"
-        if not meta_path.is_file() or not emb_path.is_file() or np is None or BM25Okapi is None:
-            logger.info("No complete prebuilt index found in %s; starting empty.", self.index_dir)
+        info_path = self.index_dir / "index_info.json"
+        emb_npy = self.index_dir / "embeddings.npy"
+        emb_json = self.index_dir / "embeddings.json"
+
+        if not meta_path.is_file():
+            logger.info("No prebuilt index found in %s; starting empty.", self.index_dir)
             self._state = IndexState(chunks=[], embeddings=None, bm25=None)
             return 0
+
         chunks = json.loads(meta_path.read_text(encoding="utf-8"))
-        embeddings = normalize_embeddings(np.load(emb_path))
+        info: dict[str, Any] = {}
+        if info_path.is_file():
+            try:
+                loaded_info = json.loads(info_path.read_text(encoding="utf-8"))
+                if isinstance(loaded_info, dict):
+                    info = loaded_info
+            except Exception:
+                info = {}
+
+        persisted_model = str(info.get("embed_model") or "").strip()
+        persisted_dim = int(info.get("embedding_dim") or 0)
+
+        if not chunks:
+            self._state = IndexState(
+                chunks=[],
+                embeddings=None,
+                bm25=None,
+                embed_model=persisted_model,
+                embedding_dim=0,
+                from_disk=True,
+            )
+            logger.info("Loaded empty wiki index generation from %s.", self.index_dir)
+            return 0
+
+        embeddings: Any = None
+        if np is not None and emb_npy.is_file():
+            embeddings = normalize_embeddings(np.load(emb_npy))
+        elif emb_json.is_file():
+            embeddings = normalize_embeddings(json.loads(emb_json.read_text(encoding="utf-8")))
+        else:
+            logger.info("No compatible embeddings file found in %s; starting empty.", self.index_dir)
+            self._state = IndexState(chunks=[], embeddings=None, bm25=None)
+            return 0
+
         if len(chunks) != len(embeddings):
             logger.warning(
                 "Index mismatch (%d chunks vs %d embeddings); ignoring corrupt index.",
@@ -423,35 +493,98 @@ class HybridIndex:
             )
             self._state = IndexState(chunks=[], embeddings=None, bm25=None)
             return 0
+
+        actual_dim = _embedding_dim(embeddings)
+        if persisted_dim > 0 and actual_dim != persisted_dim:
+            logger.warning(
+                "Index dimension mismatch (metadata=%d vs embeddings=%d); ignoring corrupt index.",
+                persisted_dim,
+                actual_dim,
+            )
+            self._state = IndexState(chunks=[], embeddings=None, bm25=None)
+            return 0
+
         tokenized = [tokenize_for_bm25(c.get("text", "")) for c in chunks]
-        bm25 = BM25Okapi(tokenized) if chunks else None
-        self._state = IndexState(chunks=chunks, embeddings=embeddings, bm25=bm25)
-        logger.info("Loaded %d indexed wiki chunks.", len(chunks))
+        bm25 = BM25Okapi(tokenized) if BM25Okapi is not None and chunks else None
+        self._state = IndexState(
+            chunks=chunks,
+            embeddings=embeddings,
+            bm25=bm25,
+            embed_model=persisted_model,
+            embedding_dim=actual_dim,
+            from_disk=True,
+        )
+        logger.info(
+            "Loaded %d indexed wiki chunks (embed_model=%s, dim=%d).",
+            len(chunks),
+            persisted_model or "unknown",
+            actual_dim,
+        )
         return len(chunks)
 
-    async def build(self, embed_fn: Callable[[Sequence[str]], Any] = get_embeddings) -> int:
+    async def build(
+        self,
+        embed_fn: Callable[[Sequence[str]], Any] = get_embeddings,
+        embed_model: str | None = None,
+    ) -> int:
         async with self._lock:
+            target_model = self._active_embed_model(embed_model)
             chunks: list[dict[str, str]] = []
             if self.export_dir.is_dir():
                 for md_path in sorted(self.export_dir.rglob("*.md")):
                     text = md_path.read_text(encoding="utf-8-sig")
                     chunks.extend(parse_and_chunk_markdown(text, fallback_title=md_path.stem))
 
+            self.index_dir.mkdir(parents=True, exist_ok=True)
+            meta_path = self.index_dir / "index_meta.json"
+            info_path = self.index_dir / "index_info.json"
+            emb_npy = self.index_dir / "embeddings.npy"
+            emb_json = self.index_dir / "embeddings.json"
+
             if not chunks:
-                self._state = IndexState(chunks=[], embeddings=None, bm25=None)
+                # Persist the empty index generation so a restart cannot resurrect previous chunks
+                self._write_json_atomic(meta_path, [])
+                self._write_json_atomic(
+                    info_path,
+                    {"embed_model": target_model, "embedding_dim": 0, "chunk_count": 0},
+                )
+                for stale in (emb_npy, emb_json):
+                    if stale.exists():
+                        stale.unlink()
+                self._state = IndexState(
+                    chunks=[],
+                    embeddings=None,
+                    bm25=None,
+                    embed_model=target_model,
+                    embedding_dim=0,
+                    from_disk=False,
+                )
                 self.last_build_stats = {"total": 0, "reused": 0, "embedded": 0}
+                logger.info("Indexed 0 wiki chunks (empty generation persisted).")
                 return 0
 
-            # Build SHA-256 lookup from the currently loaded state so unchanged chunks reuse cached vectors
+            # Build SHA-256 lookup from the currently loaded state only when embed_model and dim match
             prev = self._state
             cached_by_hash: dict[str, Any] = {}
-            if prev.embeddings is not None and len(prev.chunks) == len(prev.embeddings):
+            cache_compatible = (
+                prev.embeddings is not None
+                and len(prev.chunks) == len(prev.embeddings)
+                and prev.embedding_dim > 0
+                and bool(prev.embed_model)
+                and prev.embed_model == target_model
+            )
+            if cache_compatible:
                 for prev_chunk, prev_vec in zip(prev.chunks, prev.embeddings):
                     h = _chunk_text_hash(prev_chunk.get("text", ""))
                     if h not in cached_by_hash:
                         cached_by_hash[h] = prev_vec
 
             chunk_hashes = [_chunk_text_hash(c["text"]) for c in chunks]
+            unique_text_by_hash: dict[str, str] = {}
+            for ch, h in zip(chunks, chunk_hashes):
+                if h not in unique_text_by_hash:
+                    unique_text_by_hash[h] = ch["text"]
+
             missing_hashes: list[str] = []
             missing_texts: list[str] = []
             seen_missing: set[str] = set()
@@ -464,37 +597,99 @@ class HybridIndex:
                     missing_hashes.append(h)
                     missing_texts.append(ch["text"])
 
+            embedded_count = 0
             if missing_texts:
                 fresh_embs = normalize_embeddings(await embed_fn(missing_texts))
-                for h, vec in zip(missing_hashes, fresh_embs):
-                    cached_by_hash[h] = vec
+                fresh_dim = _embedding_dim(fresh_embs)
+                if cache_compatible and fresh_dim != prev.embedding_dim:
+                    logger.warning(
+                        "Embedding dimension changed (%d -> %d); discarding cached vectors and rebuilding all chunks.",
+                        prev.embedding_dim,
+                        fresh_dim,
+                    )
+                    cached_by_hash = {}
+                    for h, vec in zip(missing_hashes, fresh_embs):
+                        cached_by_hash[h] = vec
+                    embedded_count = len(missing_texts)
+                    remaining_hashes = [h for h in unique_text_by_hash if h not in cached_by_hash]
+                    if remaining_hashes:
+                        rem_embs = normalize_embeddings(
+                            await embed_fn([unique_text_by_hash[h] for h in remaining_hashes])
+                        )
+                        for h, vec in zip(remaining_hashes, rem_embs):
+                            cached_by_hash[h] = vec
+                        embedded_count += len(remaining_hashes)
+                    reused_count = 0
+                else:
+                    for h, vec in zip(missing_hashes, fresh_embs):
+                        cached_by_hash[h] = vec
+                    embedded_count = len(missing_texts)
+            elif cache_compatible and prev.from_disk:
+                # After loading from disk with 100% cache hit, verify live embed_fn dimension with a 1-chunk probe
+                probe_hash = chunk_hashes[0]
+                probe_embs = normalize_embeddings(await embed_fn([unique_text_by_hash[probe_hash]]))
+                probe_dim = _embedding_dim(probe_embs)
+                if probe_dim != prev.embedding_dim:
+                    logger.warning(
+                        "Post-load embedding dimension changed (%d -> %d); rebuilding all chunks.",
+                        prev.embedding_dim,
+                        probe_dim,
+                    )
+                    cached_by_hash = {probe_hash: probe_embs[0]}
+                    embedded_count = 1
+                    remaining_hashes = [h for h in unique_text_by_hash if h != probe_hash]
+                    if remaining_hashes:
+                        rem_embs = normalize_embeddings(
+                            await embed_fn([unique_text_by_hash[h] for h in remaining_hashes])
+                        )
+                        for h, vec in zip(remaining_hashes, rem_embs):
+                            cached_by_hash[h] = vec
+                        embedded_count += len(remaining_hashes)
+                    reused_count = 0
 
             ordered_rows = [cached_by_hash[h] for h in chunk_hashes]
             embeddings = normalize_embeddings(ordered_rows)
+            final_dim = _embedding_dim(embeddings)
             tokenized = [tokenize_for_bm25(c["text"]) for c in chunks]
             bm25 = BM25Okapi(tokenized) if BM25Okapi is not None else None
 
-            self.index_dir.mkdir(parents=True, exist_ok=True)
-            meta_tmp = self.index_dir / "index_meta.json.tmp"
-            meta_tmp.write_text(json.dumps(chunks, ensure_ascii=False), encoding="utf-8")
-            meta_tmp.replace(self.index_dir / "index_meta.json")
+            self._write_json_atomic(meta_path, chunks)
             if np is not None:
                 emb_tmp = self.index_dir / "embeddings.tmp.npy"
                 np.save(emb_tmp, embeddings)
-                emb_tmp.replace(self.index_dir / "embeddings.npy")
+                emb_tmp.replace(emb_npy)
+                if emb_json.exists():
+                    emb_json.unlink()
+            else:
+                self._write_json_atomic(emb_json, embeddings)
+                if emb_npy.exists():
+                    emb_npy.unlink()
+            self._write_json_atomic(
+                info_path,
+                {"embed_model": target_model, "embedding_dim": final_dim, "chunk_count": len(chunks)},
+            )
 
             # Single atomic swap so concurrent search() calls never see mismatched arrays
-            self._state = IndexState(chunks=chunks, embeddings=embeddings, bm25=bm25)
+            self._state = IndexState(
+                chunks=chunks,
+                embeddings=embeddings,
+                bm25=bm25,
+                embed_model=target_model,
+                embedding_dim=final_dim,
+                from_disk=False,
+            )
             self.last_build_stats = {
                 "total": len(chunks),
                 "reused": reused_count,
-                "embedded": len(missing_texts),
+                "embedded": embedded_count,
             }
             logger.info(
-                "Indexed %d wiki chunks (%d reused, %d newly embedded).",
+                "Indexed %d wiki chunks (%d reused, %d newly embedded, model=%s, dim=%d).",
                 len(chunks),
                 reused_count,
-                len(missing_texts),
+                embedded_count,
+                target_model,
+                final_dim,
             )
             return len(chunks)
 
@@ -519,10 +714,19 @@ class HybridIndex:
             if np is not None:
                 emb_matrix = np.asarray(state.embeddings, dtype=np.float32)
                 q_vec = np.asarray(q_embs[0], dtype=np.float32)
+                if emb_matrix.ndim == 2 and q_vec.ndim == 1 and emb_matrix.shape[1] != q_vec.shape[0]:
+                    raise RuntimeError(
+                        f"Embedding dimension mismatch (index={emb_matrix.shape[1]}, query={q_vec.shape[0]}); run POST /api/reindex."
+                    )
                 scores = emb_matrix @ q_vec
                 dense_order = [int(i) for i in np.argsort(scores)[::-1][:pool]]
             else:
                 q_vec = q_embs[0]
+                index_dim = _embedding_dim(state.embeddings)
+                if index_dim and len(q_vec) != index_dim:
+                    raise RuntimeError(
+                        f"Embedding dimension mismatch (index={index_dim}, query={len(q_vec)}); run POST /api/reindex."
+                    )
                 scored = [
                     (idx, sum(a * b for a, b in zip(row, q_vec)))
                     for idx, row in enumerate(state.embeddings)
