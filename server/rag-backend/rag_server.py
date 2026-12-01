@@ -250,26 +250,34 @@ def resolve_source_metadata(
 ) -> tuple[str, str, str]:
     """Normalize display title and synthesize a Confluence viewpage.action URL from numeric page IDs.
 
-    Handles both current exports (frontmatter `id`/`url`) and legacy exports lacking YAML frontmatter
-    whose filenames follow `<page_id>_<Title>.md`.
+    ID precedence:
+      1. Explicit `page_id` (e.g. frontmatter `id:`)
+      2. Legacy `<page_id>_<title>` filename prefix from `fallback_title`
+      3. Legacy `<page_id>_<title>` prefix on `title` ONLY when provenance (`fallback_title`) is
+         unavailable and neither `page_id` nor `url` is set (e.g. enriching a previously persisted
+         legacy chunk in `HybridIndex.load()`).
     """
     base = (WIKI_BASE_URL if wiki_base_url is None else wiki_base_url).rstrip("/")
-    clean_title = (title or "").strip()
+    explicit_title = (title or "").strip()
     clean_url = (url or "").strip()
     clean_id = (page_id or "").strip()
+    clean_fallback = (fallback_title or "").strip()
 
-    if not clean_title:
-        clean_title = (fallback_title or "Untitled Wiki Page").strip() or "Untitled Wiki Page"
+    fallback_match = _LEGACY_ID_PREFIX_RE.match(clean_fallback) if clean_fallback else None
+    if not clean_id and fallback_match:
+        clean_id = fallback_match.group(1)
 
-    m = _LEGACY_ID_PREFIX_RE.match(clean_title)
-    if m and not clean_url:
-        if not clean_id:
-            clean_id = m.group(1)
-        clean_title = m.group(2).strip() or clean_title
-    elif not clean_id and fallback_title:
-        fm = _LEGACY_ID_PREFIX_RE.match(fallback_title.strip())
-        if fm:
-            clean_id = fm.group(1)
+    if explicit_title:
+        clean_title = explicit_title
+        if not clean_fallback and not clean_url and not clean_id:
+            title_match = _LEGACY_ID_PREFIX_RE.match(clean_title)
+            if title_match:
+                clean_id = title_match.group(1)
+                clean_title = title_match.group(2).strip() or clean_title
+    elif fallback_match:
+        clean_title = fallback_match.group(2).strip() or clean_fallback
+    else:
+        clean_title = clean_fallback or "Untitled Wiki Page"
 
     if not clean_url and clean_id.isdigit() and base:
         clean_url = f"{base}/pages/viewpage.action?pageId={clean_id}"
@@ -678,8 +686,12 @@ class HybridIndex:
                 fallback_title=md_path.stem,
             )
             if page_id and page_id.isdigit():
-                # Higher score wins: explicit frontmatter url (2) + explicit frontmatter title (1)
-                quality = (2 if meta.get("url") else 0) + (1 if meta.get("title") else 0)
+                # Higher score wins: explicit frontmatter url (4) + id (2) + title (1)
+                quality = (
+                    (4 if meta.get("url") else 0)
+                    + (2 if meta.get("id") else 0)
+                    + (1 if meta.get("title") else 0)
+                )
                 prev = selected_by_id.get(page_id)
                 if prev is None:
                     selected_by_id[page_id] = (quality, md_path, text)

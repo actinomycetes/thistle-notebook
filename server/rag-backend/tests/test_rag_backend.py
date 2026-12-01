@@ -869,18 +869,63 @@ class SyncReconciliationAndPersistenceTests(unittest.TestCase):
                     encoding="utf-8",
                 )
 
+                # 4. Two-file control: explicit frontmatter titles starting with <digits>_ and no id/url
+                #    must NOT collide on the title prefix; both survive with original titles and filename page IDs.
+                (export_dir / "42_calendar.md").write_text(
+                    '---\ntitle: "2026_Calendar42"\n---\n\nSpring lab rota schedule.\n',
+                    encoding="utf-8",
+                )
+                (export_dir / "43_calendar.md").write_text(
+                    '---\ntitle: "2026_Calendar43"\n---\n\nAutumn lab rota schedule.\n',
+                    encoding="utf-8",
+                )
+
+                # 5. Explicit frontmatter id overrides filename prefix; non-numeric filename with <digits>_ title stays clean
+                t_explicit, u_explicit, id_explicit = rag_server.resolve_source_metadata(
+                    title="2026_Calendar42",
+                    url="",
+                    page_id="99",
+                    fallback_title="42_calendar",
+                    wiki_base_url="https://www.wiki.ed.ac.uk",
+                )
+                self.assertEqual(t_explicit, "2026_Calendar42")
+                self.assertEqual(id_explicit, "99")
+                self.assertEqual(u_explicit, "https://www.wiki.ed.ac.uk/pages/viewpage.action?pageId=99")
+
+                t_plain, u_plain, id_plain = rag_server.resolve_source_metadata(
+                    title="2026_Calendar42",
+                    url="",
+                    page_id="",
+                    fallback_title="calendar_2026",
+                    wiki_base_url="https://www.wiki.ed.ac.uk",
+                )
+                self.assertEqual(t_plain, "2026_Calendar42")
+                self.assertEqual(id_plain, "")
+                self.assertEqual(u_plain, "")
+
                 async def embed_2d(texts: list[str]) -> list[list[float]]:
                     return [[1.0, 0.0] for _ in texts]
 
                 idx = rag_server.HybridIndex(index_dir=index_dir, export_dir=export_dir)
-                self.assertEqual(await idx.build(embed_fn=embed_2d), 1)
-                self.assertEqual(idx._state.chunks[0]["title"], "HHV6 Meeting")
+                self.assertEqual(await idx.build(embed_fn=embed_2d), 3)
+                by_title = {ch["title"]: ch for ch in idx._state.chunks}
+                self.assertEqual(set(by_title.keys()), {"HHV6 Meeting", "2026_Calendar42", "2026_Calendar43"})
                 self.assertEqual(
-                    idx._state.chunks[0]["url"],
+                    by_title["HHV6 Meeting"]["url"],
                     "https://www.wiki.ed.ac.uk/pages/viewpage.action?pageId=694069972",
                 )
+                self.assertEqual(
+                    by_title["2026_Calendar42"]["url"],
+                    f"{rag_server.WIKI_BASE_URL}/pages/viewpage.action?pageId=42",
+                )
+                self.assertIn("Spring lab rota schedule.", by_title["2026_Calendar42"]["text"])
+                self.assertEqual(
+                    by_title["2026_Calendar43"]["url"],
+                    f"{rag_server.WIKI_BASE_URL}/pages/viewpage.action?pageId=43",
+                )
+                self.assertIn("Autumn lab rota schedule.", by_title["2026_Calendar43"]["text"])
 
-                # 4. Already-persisted legacy index with empty url gets enriched immediately on load()
+                # 6. Already-persisted legacy index with empty url (no filename provenance) gets enriched on load()
                 legacy_index_dir = Path(tmp) / "legacy_idx"
                 legacy_index_dir.mkdir()
                 (legacy_index_dir / "index_meta.json").write_text(
