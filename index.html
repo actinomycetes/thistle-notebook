@@ -129,6 +129,11 @@
     </div>
   </div>
 
+  <div class="wiki-rag-toolbar">
+    <label for="wikiRagQuickModel">Model</label>
+    <select id="wikiRagQuickModel" aria-label="Lab Wiki AI model" title="Switch model on the fly (e.g. 7b for quick lookups, 14b for complex tables)"></select>
+  </div>
+
   <div id="wikiRagPrivacy" class="wiki-rag-privacy" hidden></div>
 
   <section id="wikiRagSettings" class="wiki-rag-settings" hidden>
@@ -152,8 +157,9 @@
         </select>
       </div>
       <div class="wiki-rag-field">
-        <label for="ragCfgModel">Model override (optional)</label>
-        <input id="ragCfgModel" type="text" placeholder="Leave blank for server default" autocomplete="off">
+        <label for="ragCfgModelSelect">Model</label>
+        <select id="ragCfgModelSelect" aria-label="Lab Wiki AI model setting"></select>
+        <input id="ragCfgModel" class="wiki-rag-custom-model" type="text" placeholder="Custom model ID (e.g. qwen2.5:14b)" autocomplete="off" hidden>
       </div>
     </div>
     <div id="ragCfgElmNote" class="hint" hidden></div>

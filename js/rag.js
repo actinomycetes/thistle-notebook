@@ -146,8 +146,87 @@ function readPageSelection(drawerEl) {
   return '';
 }
 
+export const CUSTOM_MODEL_VALUE = '__custom__';
+
+const LOCAL_MODEL_DESCRIPTIONS = {
+  'qwen2.5:7b': 'Faster — daily bench lookups',
+  'qwen2.5:14b': 'Higher accuracy — complex tables & synthesis',
+  'qwen2.5:3b': 'Ultra-fast — quick checks',
+};
+
+export const CURATED_ELM_MODELS = [
+  'Qwen/Qwen3.5-397B-A17B-FP8',
+  'meta-llama/Llama-3.3-70B-Instruct',
+  'gpt-4o',
+  'gpt-4o-mini',
+];
+
+export function formatLocalModelLabel(modelId, defaultLocalModel = '') {
+  const id = String(modelId || '').trim();
+  const baseKey = id.toLowerCase().replace(/:latest$/, '');
+  const desc = LOCAL_MODEL_DESCRIPTIONS[id.toLowerCase()] || LOCAL_MODEL_DESCRIPTIONS[baseKey] || 'Local Ollama';
+  const isDefault = !!defaultLocalModel && id === defaultLocalModel;
+  return isDefault ? `${id} (${desc} · Server default)` : `${id} (${desc})`;
+}
+
+export function formatElmModelLabel(modelId, defaultElmModel = '', classifyModel = null) {
+  const id = String(modelId || '').trim();
+  const isLocal = typeof classifyModel === 'function' ? !!classifyModel(id)?.local : id.includes('/');
+  const residency = isLocal
+    ? 'University-hosted — allowed on-campus only'
+    : 'External cloud — blocked in on-campus mode';
+  const isDefault = !!defaultElmModel && id === defaultElmModel;
+  return isDefault ? `${id} (${residency} · Server default)` : `${id} (${residency})`;
+}
+
+export function buildModelOptions({
+  provider = 'local',
+  localModels = [],
+  elmModels = [],
+  defaultLocalModel = 'qwen2.5:7b',
+  defaultElmModel = 'gpt-4o',
+  onCampusOnly = false,
+  classifyModel = null,
+} = {}) {
+  const options = [];
+  const seen = new Set();
+
+  if (provider === 'elm') {
+    const raw = [...(Array.isArray(elmModels) && elmModels.length ? elmModels : CURATED_ELM_MODELS)];
+    if (defaultElmModel && !raw.includes(defaultElmModel)) raw.push(defaultElmModel);
+    const isLocalFn = id => (typeof classifyModel === 'function' ? !!classifyModel(id)?.local : id.includes('/'));
+    const sorted = raw
+      .map(id => String(id || '').trim())
+      .filter(id => id && !seen.has(id) && seen.add(id))
+      .sort((a, b) => Number(isLocalFn(b)) - Number(isLocalFn(a)));
+    for (const id of sorted) {
+      const local = isLocalFn(id);
+      options.push({
+        value: id,
+        label: formatElmModelLabel(id, defaultElmModel, classifyModel),
+        disabled: !!onCampusOnly && !local,
+      });
+    }
+  } else {
+    const raw = [...(Array.isArray(localModels) ? localModels : [])];
+    if (defaultLocalModel && !raw.includes(defaultLocalModel)) raw.unshift(defaultLocalModel);
+    for (const id of raw.map(x => String(x || '').trim())) {
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      options.push({
+        value: id,
+        label: formatLocalModelLabel(id, defaultLocalModel),
+        disabled: false,
+      });
+    }
+  }
+
+  options.push({ value: CUSTOM_MODEL_VALUE, label: 'Custom model ID…', disabled: false });
+  return options;
+}
+
 export function createWikiRag(ctx) {
-  const { $, h, toast, renderMarkdown, labAddMenu, hasActiveEditor, insertIntoActiveEditor, onCampusOnly, elmApiKey, elmKeyHint, classifyModel } = ctx;
+  const { $, h, toast, renderMarkdown, labAddMenu, hasActiveEditor, insertIntoActiveEditor, onCampusOnly, elmApiKey, elmKeyHint, elmChatModels, classifyModel } = ctx;
 
   const drawer = $('#wikiRagDrawer');
   const triggerBtn = $('#btnWikiRag');
@@ -167,7 +246,9 @@ export function createWikiRag(ctx) {
   const cfgToken = $('#ragCfgToken');
   const cfgRemember = $('#ragCfgRemember');
   const cfgProvider = $('#ragCfgProvider');
+  const cfgModelSelect = $('#ragCfgModelSelect');
   const cfgModel = $('#ragCfgModel');
+  const quickModelSelect = $('#wikiRagQuickModel');
   const cfgElmNote = $('#ragCfgElmNote');
   const cfgSaveBtn = $('#ragCfgSave');
 
@@ -176,6 +257,11 @@ export function createWikiRag(ctx) {
   }
 
   let cfg = loadConfig();
+  let serverModels = {
+    defaultLocal: 'qwen2.5:7b',
+    defaultElm: 'gpt-4o',
+    localModels: ['qwen2.5:7b', 'qwen2.5:14b'],
+  };
   let history = [];
   let abortCtrl = null;
   let busy = false;
@@ -192,6 +278,77 @@ export function createWikiRag(ctx) {
         ' or directly at the cursor in an open section editor.',
       ),
     );
+  }
+
+  function currentElmModels() {
+    const live = elmChatModels?.();
+    return Array.isArray(live) ? live : [];
+  }
+
+  function populateSelectEl(selectEl, options, desiredModel, provider) {
+    if (!selectEl) return { isCustom: false, selected: '' };
+    selectEl.replaceChildren(
+      ...options.map(opt => h('option', { value: opt.value, disabled: !!opt.disabled }, opt.label)),
+    );
+    const trimmed = String(desiredModel || '').trim();
+    const concrete = options.filter(o => o.value !== CUSTOM_MODEL_VALUE);
+    if (!trimmed) {
+      const def = provider === 'elm' ? serverModels.defaultElm : serverModels.defaultLocal;
+      const pick = concrete.find(o => o.value === def && !o.disabled)
+        || concrete.find(o => !o.disabled)
+        || concrete[0];
+      if (pick) selectEl.value = pick.value;
+      return { isCustom: false, selected: selectEl.value };
+    }
+    const match = concrete.find(o => o.value === trimmed);
+    if (match) {
+      selectEl.value = match.value;
+      return { isCustom: false, selected: match.value };
+    }
+    selectEl.value = CUSTOM_MODEL_VALUE;
+    return { isCustom: true, selected: trimmed };
+  }
+
+  function renderSettingsModelSelect(providerOverride = null, modelOverride = null) {
+    const prov = providerOverride || (cfgProvider.value === 'elm' ? 'elm' : 'local');
+    const desired = modelOverride !== null ? modelOverride : cfg.model;
+    const opts = buildModelOptions({
+      provider: prov,
+      localModels: serverModels.localModels,
+      elmModels: currentElmModels(),
+      defaultLocalModel: serverModels.defaultLocal,
+      defaultElmModel: serverModels.defaultElm,
+      onCampusOnly: !!onCampusOnly?.(),
+      classifyModel,
+    });
+    const res = populateSelectEl(cfgModelSelect, opts, desired, prov);
+    cfgModel.hidden = !res.isCustom;
+    if (res.isCustom) cfgModel.value = desired || '';
+    else cfgModel.value = '';
+  }
+
+  function renderQuickModelSelect() {
+    if (!quickModelSelect) return;
+    const prov = cfg.provider === 'elm' ? 'elm' : 'local';
+    const opts = buildModelOptions({
+      provider: prov,
+      localModels: serverModels.localModels,
+      elmModels: currentElmModels(),
+      defaultLocalModel: serverModels.defaultLocal,
+      defaultElmModel: serverModels.defaultElm,
+      onCampusOnly: !!onCampusOnly?.(),
+      classifyModel,
+    });
+    const res = populateSelectEl(quickModelSelect, opts, cfg.model, prov);
+    if (res.isCustom && cfg.model) {
+      const customOpt = quickModelSelect.querySelector(`option[value="${CUSTOM_MODEL_VALUE}"]`);
+      if (customOpt) customOpt.textContent = `Custom: ${cfg.model}`;
+    }
+  }
+
+  function syncAllModelSelects() {
+    renderSettingsModelSelect();
+    renderQuickModelSelect();
   }
 
   function updateElmNote() {
@@ -214,6 +371,7 @@ export function createWikiRag(ctx) {
       privacyEl.textContent = '🏛 On-campus only notebook: Local LLM (Ollama) or University-hosted ELM models (org/name) only; cloud ELM models are blocked.';
     }
     updateElmNote();
+    syncAllModelSelects();
   }
 
   function populateSettings() {
@@ -221,8 +379,8 @@ export function createWikiRag(ctx) {
     cfgToken.value = cfg.token;
     cfgRemember.checked = !!cfg.rememberToken;
     cfgProvider.value = cfg.provider === 'elm' ? 'elm' : 'local';
-    cfgModel.value = cfg.model || '';
     updateElmNote();
+    syncAllModelSelects();
   }
 
   function setStatus(text, state = '') {
@@ -235,6 +393,25 @@ export function createWikiRag(ctx) {
     submitBtn.disabled = active;
     stopBtn.hidden = !active;
     inputEl.disabled = active;
+    if (quickModelSelect) quickModelSelect.disabled = active;
+  }
+
+  async function fetchServerModels(url, headers) {
+    try {
+      const res = await fetch(`${url}/api/models`, { method: 'GET', headers });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (typeof data?.default_local_model === 'string' && data.default_local_model.trim()) {
+        serverModels.defaultLocal = data.default_local_model.trim();
+      }
+      if (typeof data?.default_elm_model === 'string' && data.default_elm_model.trim()) {
+        serverModels.defaultElm = data.default_elm_model.trim();
+      }
+      if (Array.isArray(data?.local_models) && data.local_models.length) {
+        serverModels.localModels = data.local_models.map(m => String(m || '').trim()).filter(Boolean);
+      }
+      syncAllModelSelects();
+    } catch { /* older servers without /api/models fall back gracefully */ }
   }
 
   async function checkHealth(quiet = false) {
@@ -254,8 +431,16 @@ export function createWikiRag(ctx) {
         return false;
       }
       const data = await res.json();
+      if (typeof data?.default_local_model === 'string' && data.default_local_model.trim()) {
+        serverModels.defaultLocal = data.default_local_model.trim();
+      }
+      if (typeof data?.default_elm_model === 'string' && data.default_elm_model.trim()) {
+        serverModels.defaultElm = data.default_elm_model.trim();
+      }
       const chunks = Number(data?.indexed_chunks);
       setStatus(Number.isFinite(chunks) ? `Connected (${chunks.toLocaleString()} chunks)` : 'Connected', 'ok');
+      syncAllModelSelects();
+      await fetchServerModels(norm.url, headers);
       return true;
     } catch {
       setStatus('Offline', 'err');
@@ -530,21 +715,51 @@ export function createWikiRag(ctx) {
   closeBtn.addEventListener('click', close);
   settingsToggleBtn.addEventListener('click', () => {
     settingsPanel.hidden = !settingsPanel.hidden;
-    if (!settingsPanel.hidden) updateElmNote();
+    if (!settingsPanel.hidden) {
+      updateElmNote();
+      renderSettingsModelSelect();
+    }
   });
-  cfgProvider.addEventListener('change', updateElmNote);
+  cfgProvider.addEventListener('change', () => {
+    updateElmNote();
+    renderSettingsModelSelect(cfgProvider.value === 'elm' ? 'elm' : 'local', '');
+  });
+  cfgModelSelect?.addEventListener('change', () => {
+    const isCustom = cfgModelSelect.value === CUSTOM_MODEL_VALUE;
+    cfgModel.hidden = !isCustom;
+    if (isCustom) cfgModel.focus();
+  });
+  quickModelSelect?.addEventListener('change', () => {
+    if (quickModelSelect.value === CUSTOM_MODEL_VALUE) {
+      settingsPanel.hidden = false;
+      updateElmNote();
+      if (cfgModelSelect) cfgModelSelect.value = CUSTOM_MODEL_VALUE;
+      cfgModel.hidden = false;
+      cfgModel.value = cfg.model || '';
+      cfgModel.focus();
+      return;
+    }
+    cfg = { ...cfg, model: quickModelSelect.value };
+    saveConfig(cfg);
+    renderSettingsModelSelect();
+    renderQuickModelSelect();
+  });
 
   cfgSaveBtn.addEventListener('click', async () => {
     const norm = normalizeServerUrl(cfgUrl.value);
     if (!norm.ok) { toast(norm.error, true); return; }
+    const chosenModel = cfgModelSelect && cfgModelSelect.value !== CUSTOM_MODEL_VALUE
+      ? cfgModelSelect.value
+      : cfgModel.value.trim();
     cfg = {
       serverUrl: norm.url,
       token: cfgToken.value.trim(),
       rememberToken: !!cfgRemember.checked,
       provider: cfgProvider.value === 'elm' ? 'elm' : 'local',
-      model: cfgModel.value.trim(),
+      model: chosenModel,
     };
     saveConfig(cfg);
+    syncAllModelSelects();
     const ok = await checkHealth(false);
     if (ok) {
       settingsPanel.hidden = true;

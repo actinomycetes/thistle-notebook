@@ -131,6 +131,7 @@ function renderModelSelect() {
   const want = [prev, 'Qwen/Qwen3.5-397B-A17B-FP8'].find(id => id && ms.some(m => m.id === id && allowed(m)));
   sel.value = want || ms.find(allowed)?.id || '';
   updateReasonSelect();
+  S.rag?.refreshPrivacy?.();
 }
 function updateReasonSelect() {
   const info = S.elm?.info(currentModel()) || { reasoning: [] };
@@ -1402,6 +1403,7 @@ async function init() {
     onCampusOnly: () => onCampus(),
     elmApiKey: () => S.settings.apiKey,
     elmKeyHint: () => { const k = users.activeKey(S.users); return k ? `${k.label} · …${k.last4}` : ''; },
+    elmChatModels: () => chatModels().map(m => m.id),
     classifyModel: classify,
   });
   let rt = 'lab'; try { rt = localStorage.getItem('tn.rightTab') || 'lab'; } catch { }

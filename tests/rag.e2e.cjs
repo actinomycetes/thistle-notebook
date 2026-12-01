@@ -47,7 +47,10 @@ const ok = (c, m) => { log.push((c ? 'PASS ' : 'FAIL ') + m); if (!c) process.ex
       return r.fulfill({ status: 401, json: { detail: 'Invalid lab access token.' }, headers: cors });
     }
     if (url.pathname === '/api/health') {
-      return r.fulfill({ json: { status: 'ok', indexed_chunks: 10797 }, headers: cors });
+      return r.fulfill({ json: { status: 'ok', indexed_chunks: 10797, default_local_model: 'qwen2.5:7b', default_elm_model: 'gpt-4o' }, headers: cors });
+    }
+    if (url.pathname === '/api/models') {
+      return r.fulfill({ json: { default_local_model: 'qwen2.5:7b', default_elm_model: 'gpt-4o', local_models: ['qwen2.5:7b', 'qwen2.5:14b'] }, headers: cors });
     }
     if (url.pathname === '/api/chat') {
       const body = JSON.parse(req.postData() || '{}');
@@ -76,7 +79,7 @@ const ok = (c, m) => { log.push((c ? 'PASS ' : 'FAIL ') + m); if (!c) process.ex
   await page.goto(BASE);
   await page.waitForSelector('#btnWikiRag');
 
-  // 1. Open drawer via topbar button, configure settings, verify health + token session-only default
+  // 1. Open drawer via topbar button, configure settings, verify health + /api/models dropdown + token session-only default
   await page.click('#btnWikiRag');
   await page.waitForSelector('#wikiRagDrawer.open');
   ok(await page.isVisible('#wikiRagSettings'), 'settings open automatically when no lab token is set');
@@ -85,14 +88,19 @@ const ok = (c, m) => { log.push((c ? 'PASS ' : 'FAIL ') + m); if (!c) process.ex
   await page.click('#ragCfgSave');
   await page.waitForSelector('#wikiRagStatus.ok');
   ok((await page.textContent('#wikiRagStatus')).includes('10,797'), 'health check connects over CSP-allowed RAG origin and shows chunk count');
+  const quickOpts = await page.$$eval('#wikiRagQuickModel option', els => els.map(o => ({ value: o.value, text: o.textContent })));
+  ok(quickOpts.some(o => o.value === 'qwen2.5:7b' && o.text.includes('Faster') && o.text.includes('Server default')), 'quick model dropdown displays plain-English 7b description and Server default');
+  ok(quickOpts.some(o => o.value === 'qwen2.5:14b' && o.text.includes('Higher accuracy')), 'quick model dropdown displays plain-English 14b description');
+  await page.selectOption('#wikiRagQuickModel', 'qwen2.5:14b');
   const storedInLocal = await page.evaluate(() => localStorage.getItem('tn.wikiRagToken'));
   const storedInSession = await page.evaluate(() => sessionStorage.getItem('tn.wikiRagToken'));
   ok(storedInLocal === null && storedInSession === 'lab-test-token-42', 'lab access token defaults to sessionStorage only (not localStorage)');
 
-  // 2. Stream a RAG query, verify Markdown renders properly (not [object HTMLDivElement]) and XSS URL is stripped
+  // 2. Stream a RAG query, verify selected 14b model sent, Markdown renders properly, and XSS URL is stripped
   await page.fill('#wikiRagInput', 'Where is HEK293T-KO stored?');
   await page.click('#wikiRagSubmit');
   await page.waitForSelector('.wiki-rag-msg.assistant .wiki-rag-actions:not([hidden])');
+  ok(ragRequests.at(-1)?.model === 'qwen2.5:14b', 'quick model selector passes chosen model ID (qwen2.5:14b) in /api/chat');
   const bodyHtml = await page.innerHTML('.wiki-rag-msg.assistant .wiki-rag-body');
   const bodyText = await page.textContent('.wiki-rag-msg.assistant .wiki-rag-body');
   ok(!bodyText.includes('[object HTMLDivElement]') && bodyHtml.includes('<strong>HEK293T-KO</strong>') && bodyHtml.includes('<table>'), 'SSE answer renders formatted Markdown and tables via js/md.js');
@@ -137,6 +145,7 @@ const ok = (c, m) => { log.push((c ? 'PASS ' : 'FAIL ') + m); if (!c) process.ex
 
   await page.click('#wikiRagSettingsToggle');
   await page.selectOption('#ragCfgProvider', 'elm');
+  await page.selectOption('#ragCfgModelSelect', '__custom__');
   await page.fill('#ragCfgModel', 'gpt-4o');
   await page.click('#ragCfgSave');
   const countBefore = ragRequests.length;
@@ -145,7 +154,7 @@ const ok = (c, m) => { log.push((c ? 'PASS ' : 'FAIL ') + m); if (!c) process.ex
   await page.waitForTimeout(150);
   ok(ragRequests.length === countBefore, 'cloud ELM model is blocked when notebook is On-campus only');
 
-  await page.fill('#ragCfgModel', 'Qwen/Qwen3.5-397B-A17B-FP8');
+  await page.selectOption('#ragCfgModelSelect', 'Qwen/Qwen3.5-397B-A17B-FP8');
   await page.click('#ragCfgSave');
   await page.fill('#wikiRagInput', 'Try university-hosted ELM model');
   await page.click('#wikiRagSubmit');

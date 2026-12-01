@@ -429,5 +429,86 @@ class IncrementalReindexAndKeepaliveTests(unittest.TestCase):
         asyncio.run(run())
 
 
+class ModelsEndpointTests(unittest.TestCase):
+    def test_filters_embedding_models_and_places_default_first(self) -> None:
+        tags = {
+            "models": [
+                {"name": "bge-m3:latest"},
+                {"name": "nomic-embed-text:latest"},
+                {"name": "qwen2.5:14b"},
+                {"name": "qwen2.5:7b"},
+                {"name": "llama3.2:3b"},
+            ]
+        }
+        out = rag_server.extract_local_chat_models(tags, default_model="qwen2.5:7b", embed_model="bge-m3")
+        self.assertEqual(out, ["qwen2.5:7b", "qwen2.5:14b", "llama3.2:3b"])
+        self.assertTrue(rag_server.is_embedding_model_name("bge-m3"))
+        self.assertTrue(rag_server.is_embedding_model_name("bge-m3:latest"))
+        self.assertTrue(rag_server.is_embedding_model_name("mxbai-embed-large:latest"))
+        self.assertFalse(rag_server.is_embedding_model_name("qwen2.5:7b"))
+
+    def test_fetch_local_models_falls_back_on_timeout(self) -> None:
+        class _FailingClient:
+            def __init__(self, timeout: float = 3.0) -> None:
+                self.timeout = timeout
+
+            async def __aenter__(self) -> "_FailingClient":
+                return self
+
+            async def __aexit__(self, *args: Any) -> None:
+                return None
+
+            async def get(self, _url: str) -> Any:
+                raise TimeoutError("Ollama /api/tags timed out")
+
+        class _FakeHttpx:
+            AsyncClient = _FailingClient
+
+        async def run() -> None:
+            prev_httpx = rag_server.httpx
+            rag_server.httpx = _FakeHttpx
+            try:
+                out = await rag_server.fetch_local_models(default_model="qwen2.5:7b", timeout=0.1)
+                self.assertEqual(out, ["qwen2.5:7b"])
+            finally:
+                rag_server.httpx = prev_httpx
+
+        asyncio.run(run())
+
+    def test_models_endpoint_requires_valid_bearer_token(self) -> None:
+        import os
+
+        # Verify FastAPI route registers verify_token dependency and rejects invalid/missing auth
+        route = next(r for r in rag_server.app.routes if getattr(r, "path", None) == "/api/models")
+        dep_calls = [d.call for d in route.dependant.dependencies]
+        self.assertIn(rag_server.verify_token, dep_calls)
+
+        prev = os.environ.get("LAB_ACCESS_TOKEN")
+        os.environ["LAB_ACCESS_TOKEN"] = "models-secret-token"
+        try:
+            with self.assertRaises(HTTPException) as unauth:
+                rag_server.verify_token(None)
+            self.assertEqual(unauth.exception.status_code, 401)
+
+            with self.assertRaises(HTTPException) as wrong:
+                rag_server.verify_token("Bearer wrong-token")
+            self.assertEqual(wrong.exception.status_code, 401)
+
+            rag_server.verify_token("Bearer models-secret-token")
+
+            async def call_models() -> dict[str, Any]:
+                return await rag_server.models(_auth=None)
+
+            payload = asyncio.run(call_models())
+            self.assertEqual(payload["default_local_model"], rag_server.DEFAULT_LOCAL_MODEL)
+            self.assertEqual(payload["default_elm_model"], rag_server.DEFAULT_ELM_MODEL)
+            self.assertIn(rag_server.DEFAULT_LOCAL_MODEL, payload["local_models"])
+        finally:
+            if prev is None:
+                os.environ.pop("LAB_ACCESS_TOKEN", None)
+            else:
+                os.environ["LAB_ACCESS_TOKEN"] = prev
+
+
 if __name__ == "__main__":
     unittest.main()

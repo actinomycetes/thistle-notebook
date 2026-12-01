@@ -74,7 +74,7 @@ LAB_TOKEN_FILE = Path(os.getenv("LAB_TOKEN_FILE", str(BASE_DIR / "lab_token.txt"
 
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
 EMBED_MODEL = os.getenv("EMBED_MODEL", "bge-m3")
-DEFAULT_LOCAL_MODEL = os.getenv("DEFAULT_LOCAL_MODEL", "qwen2.5:14b")
+DEFAULT_LOCAL_MODEL = os.getenv("DEFAULT_LOCAL_MODEL", "qwen2.5:7b")
 try:
     MAX_CONCURRENT_LOCAL_CHATS = max(1, int(os.getenv("MAX_CONCURRENT_LOCAL_CHATS", "2")))
 except ValueError:
@@ -711,6 +711,63 @@ def _sse(payload: dict[str, Any]) -> str:
     return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 
+def is_embedding_model_name(name: str, embed_model: str = EMBED_MODEL) -> bool:
+    """Return True for embedding-only Ollama models (bge-m3, *embed*, or configured EMBED_MODEL)."""
+    low = (name or "").strip().lower()
+    if not low:
+        return True
+    base = low.split(":", 1)[0]
+    embed_low = (embed_model or "").strip().lower()
+    embed_base = embed_low.split(":", 1)[0] if embed_low else ""
+    if embed_low and (low == embed_low or base == embed_base):
+        return True
+    return "embed" in low or base.startswith("bge-") or base == "bge"
+
+
+def extract_local_chat_models(
+    tags_payload: dict[str, Any],
+    default_model: str = DEFAULT_LOCAL_MODEL,
+    embed_model: str = EMBED_MODEL,
+) -> list[str]:
+    """Filter Ollama /api/tags payload down to non-embedding chat models, default first."""
+    seen: set[str] = set()
+    models: list[str] = []
+    for item in tags_payload.get("models") or []:
+        raw_name = str((item or {}).get("name") or (item or {}).get("model") or "").strip()
+        if not raw_name or is_embedding_model_name(raw_name, embed_model=embed_model):
+            continue
+        if raw_name not in seen:
+            seen.add(raw_name)
+            models.append(raw_name)
+    if not models:
+        return [default_model] if default_model else []
+    if default_model in seen:
+        models = [default_model] + [m for m in models if m != default_model]
+    return models
+
+
+async def fetch_local_models(
+    default_model: str = DEFAULT_LOCAL_MODEL,
+    embed_model: str = EMBED_MODEL,
+    timeout: float = 3.0,
+) -> list[str]:
+    """Query Ollama /api/tags with a short timeout, falling back to [default_model] if unreachable."""
+    fallback = [default_model] if default_model else []
+    if httpx is None:
+        return fallback
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            res = await client.get(f"{OLLAMA_BASE_URL}/api/tags")
+            res.raise_for_status()
+            payload = res.json()
+        if not isinstance(payload, dict):
+            return fallback
+        return extract_local_chat_models(payload, default_model=default_model, embed_model=embed_model)
+    except Exception as exc:
+        logger.warning("Could not fetch installed Ollama models from /api/tags: %s", exc)
+        return fallback
+
+
 @app.get("/api/health")
 async def health(_auth: None = Depends(verify_token)) -> dict[str, Any]:
     return {
@@ -719,6 +776,16 @@ async def health(_auth: None = Depends(verify_token)) -> dict[str, Any]:
         "default_local_model": DEFAULT_LOCAL_MODEL,
         "default_elm_model": DEFAULT_ELM_MODEL,
         "max_concurrent_local_chats": MAX_CONCURRENT_LOCAL_CHATS,
+    }
+
+
+@app.get("/api/models")
+async def models(_auth: None = Depends(verify_token)) -> dict[str, Any]:
+    local_models = await fetch_local_models(default_model=DEFAULT_LOCAL_MODEL, embed_model=EMBED_MODEL)
+    return {
+        "default_local_model": DEFAULT_LOCAL_MODEL,
+        "default_elm_model": DEFAULT_ELM_MODEL,
+        "local_models": local_models,
     }
 
 
