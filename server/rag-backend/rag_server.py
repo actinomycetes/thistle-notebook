@@ -71,6 +71,7 @@ def resolve_env_file(base_dir: Path = BASE_DIR) -> Path:
 
 _load_dotenv_file(resolve_env_file())
 
+WIKI_BASE_URL = os.getenv("WIKI_BASE_URL", "https://www.wiki.ed.ac.uk").rstrip("/")
 WIKI_EXPORT_DIR = Path(os.getenv("WIKI_EXPORT_DIR", str(BASE_DIR / "wiki_export")))
 RAG_INDEX_DIR = Path(os.getenv("RAG_INDEX_DIR", str(BASE_DIR / "rag_index")))
 LAB_TOKEN_FILE = Path(os.getenv("LAB_TOKEN_FILE", str(BASE_DIR / "lab_token.txt")))
@@ -237,19 +238,64 @@ def _split_long_block(block: str, max_chars: int) -> list[str]:
     return parts
 
 
+_LEGACY_ID_PREFIX_RE = re.compile(r"^(\d+)_(.+)$")
+
+
+def resolve_source_metadata(
+    title: str,
+    url: str,
+    page_id: str = "",
+    fallback_title: str = "",
+    wiki_base_url: str | None = None,
+) -> tuple[str, str, str]:
+    """Normalize display title and synthesize a Confluence viewpage.action URL from numeric page IDs.
+
+    Handles both current exports (frontmatter `id`/`url`) and legacy exports lacking YAML frontmatter
+    whose filenames follow `<page_id>_<Title>.md`.
+    """
+    base = (WIKI_BASE_URL if wiki_base_url is None else wiki_base_url).rstrip("/")
+    clean_title = (title or "").strip()
+    clean_url = (url or "").strip()
+    clean_id = (page_id or "").strip()
+
+    if not clean_title:
+        clean_title = (fallback_title or "Untitled Wiki Page").strip() or "Untitled Wiki Page"
+
+    m = _LEGACY_ID_PREFIX_RE.match(clean_title)
+    if m and not clean_url:
+        if not clean_id:
+            clean_id = m.group(1)
+        clean_title = m.group(2).strip() or clean_title
+    elif not clean_id and fallback_title:
+        fm = _LEGACY_ID_PREFIX_RE.match(fallback_title.strip())
+        if fm:
+            clean_id = fm.group(1)
+
+    if not clean_url and clean_id.isdigit() and base:
+        clean_url = f"{base}/pages/viewpage.action?pageId={clean_id}"
+
+    return clean_title, clean_url, clean_id
+
+
 def parse_and_chunk_markdown(
     md_text: str,
     fallback_title: str = "Untitled Wiki Page",
     max_chars: int = 1400,
     overlap_chars: int = 200,
+    wiki_base_url: str | None = None,
 ) -> list[dict[str, str]]:
     """Parse frontmatter + headings and split into bounded, progress-safe chunks."""
     if max_chars < 100:
         raise ValueError("max_chars must be >= 100")
     safe_overlap = max(0, min(overlap_chars, max_chars // 2))
     meta, body = parse_frontmatter(md_text)
-    title = meta.get("title") or fallback_title
-    url = meta.get("url", "")
+    title, url, _page_id = resolve_source_metadata(
+        title=meta.get("title", ""),
+        url=meta.get("url", ""),
+        page_id=meta.get("id", ""),
+        fallback_title=fallback_title,
+        wiki_base_url=wiki_base_url,
+    )
 
     sections: list[tuple[str, list[str]]] = []
     current_section = "Overview"
@@ -580,6 +626,20 @@ class HybridIndex:
             self._state = IndexState(chunks=[], embeddings=None, bm25=None)
             return 0
 
+        # Enrich legacy chunks that lack a URL (e.g. pre-frontmatter <page_id>_<Title> exports)
+        enriched_chunks: list[dict[str, str]] = []
+        for ch in chunks:
+            if not (ch.get("url") or "").strip():
+                fixed_title, fixed_url, _ = resolve_source_metadata(
+                    title=ch.get("title", ""),
+                    url=ch.get("url", ""),
+                    page_id=ch.get("id", ""),
+                )
+                if fixed_url or fixed_title != ch.get("title", ""):
+                    ch = {**ch, "title": fixed_title, "url": fixed_url}
+            enriched_chunks.append(ch)
+        chunks = enriched_chunks
+
         tokenized = [tokenize_for_bm25(c.get("text", "")) for c in chunks]
         bm25 = BM25Okapi(tokenized) if BM25Okapi is not None and chunks else None
         self._state = IndexState(
@@ -599,6 +659,50 @@ class HybridIndex:
         )
         return len(chunks)
 
+    def _collect_export_chunks(self) -> list[dict[str, str]]:
+        """Read and chunk export_dir markdown files, preferring frontmatter files when a page ID duplicates."""
+        if not self.export_dir.is_dir():
+            return []
+
+        selected_by_id: dict[str, tuple[int, Path, str]] = {}
+        passthrough: list[tuple[Path, str]] = []
+        skipped_dups = 0
+
+        for md_path in sorted(self.export_dir.rglob("*.md")):
+            text = md_path.read_text(encoding="utf-8-sig")
+            meta, _body = parse_frontmatter(text)
+            _title, _url, page_id = resolve_source_metadata(
+                title=meta.get("title", ""),
+                url=meta.get("url", ""),
+                page_id=meta.get("id", ""),
+                fallback_title=md_path.stem,
+            )
+            if page_id and page_id.isdigit():
+                # Higher score wins: explicit frontmatter url (2) + explicit frontmatter title (1)
+                quality = (2 if meta.get("url") else 0) + (1 if meta.get("title") else 0)
+                prev = selected_by_id.get(page_id)
+                if prev is None:
+                    selected_by_id[page_id] = (quality, md_path, text)
+                elif quality > prev[0]:
+                    selected_by_id[page_id] = (quality, md_path, text)
+                    skipped_dups += 1
+                else:
+                    skipped_dups += 1
+            else:
+                passthrough.append((md_path, text))
+
+        if skipped_dups:
+            logger.info("Skipped %d duplicate legacy export file(s) superseded by frontmatter pages.", skipped_dups)
+
+        ordered_files = sorted(
+            [(p, t) for (_q, p, t) in selected_by_id.values()] + passthrough,
+            key=lambda pair: str(pair[0]),
+        )
+        chunks: list[dict[str, str]] = []
+        for md_path, text in ordered_files:
+            chunks.extend(parse_and_chunk_markdown(text, fallback_title=md_path.stem))
+        return chunks
+
     async def build(
         self,
         embed_fn: Callable[[Sequence[str]], Any] = get_embeddings,
@@ -606,11 +710,7 @@ class HybridIndex:
     ) -> int:
         async with self._lock:
             target_model = self._active_embed_model(embed_model)
-            chunks: list[dict[str, str]] = []
-            if self.export_dir.is_dir():
-                for md_path in sorted(self.export_dir.rglob("*.md")):
-                    text = md_path.read_text(encoding="utf-8-sig")
-                    chunks.extend(parse_and_chunk_markdown(text, fallback_title=md_path.stem))
+            chunks = self._collect_export_chunks()
 
             self.index_dir.mkdir(parents=True, exist_ok=True)
 

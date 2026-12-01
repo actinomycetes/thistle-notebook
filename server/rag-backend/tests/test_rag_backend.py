@@ -836,6 +836,79 @@ class SyncReconciliationAndPersistenceTests(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_fallback_pageid_urls_and_legacy_duplicate_deduplication(self) -> None:
+        async def run() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                export_dir = Path(tmp) / "export"
+                index_dir = Path(tmp) / "index"
+
+                # 1. sync_wiki synthesizes viewpage.action?pageId= when Confluence omits _links.webui
+                sync_wiki.reconcile_export_dir(
+                    export_dir,
+                    [{"id": "694069972", "title": "HHV6 Meeting", "body_html": "<p>Notes</p>"}],
+                    base_url="https://www.wiki.ed.ac.uk",
+                )
+                written = (export_dir / "694069972_HHV6_Meeting.md").read_text(encoding="utf-8")
+                self.assertIn('url: "https://www.wiki.ed.ac.uk/pages/viewpage.action?pageId=694069972"', written)
+
+                # 2. Legacy frontmatter-less <page_id>_<Title>.md gets clean title + viewpage.action URL
+                legacy_chunks = rag_server.parse_and_chunk_markdown(
+                    "## Discussion items\n\nLegacy content without frontmatter.\n",
+                    fallback_title="766422617_2026-02-27 TM",
+                    wiki_base_url="https://www.wiki.ed.ac.uk",
+                )
+                self.assertEqual(legacy_chunks[0]["title"], "2026-02-27 TM")
+                self.assertEqual(
+                    legacy_chunks[0]["url"],
+                    "https://www.wiki.ed.ac.uk/pages/viewpage.action?pageId=766422617",
+                )
+
+                # 3. Legacy duplicate file alongside frontmatter file for same numeric page ID -> keeps only frontmatter file
+                (export_dir / "694069972_HHV6 Meeting.md").write_text(
+                    "## Discussion items\n\nOld duplicate without frontmatter.\n",
+                    encoding="utf-8",
+                )
+
+                async def embed_2d(texts: list[str]) -> list[list[float]]:
+                    return [[1.0, 0.0] for _ in texts]
+
+                idx = rag_server.HybridIndex(index_dir=index_dir, export_dir=export_dir)
+                self.assertEqual(await idx.build(embed_fn=embed_2d), 1)
+                self.assertEqual(idx._state.chunks[0]["title"], "HHV6 Meeting")
+                self.assertEqual(
+                    idx._state.chunks[0]["url"],
+                    "https://www.wiki.ed.ac.uk/pages/viewpage.action?pageId=694069972",
+                )
+
+                # 4. Already-persisted legacy index with empty url gets enriched immediately on load()
+                legacy_index_dir = Path(tmp) / "legacy_idx"
+                legacy_index_dir.mkdir()
+                (legacy_index_dir / "index_meta.json").write_text(
+                    json.dumps([
+                        {
+                            "title": "706550286_TT2S1A8 Confirmation",
+                            "url": "",
+                            "section": "Study",
+                            "text": "Legacy body",
+                        }
+                    ]),
+                    encoding="utf-8",
+                )
+                if rag_server.np is not None:
+                    rag_server.np.save(legacy_index_dir / "embeddings.npy", rag_server.np.asarray([[1.0, 0.0]], dtype=rag_server.np.float32))
+                else:
+                    (legacy_index_dir / "embeddings.json").write_text(json.dumps([[1.0, 0.0]]), encoding="utf-8")
+
+                loaded_idx = rag_server.HybridIndex(index_dir=legacy_index_dir, export_dir=export_dir)
+                self.assertEqual(loaded_idx.load(), 1)
+                self.assertEqual(loaded_idx._state.chunks[0]["title"], "TT2S1A8 Confirmation")
+                self.assertEqual(
+                    loaded_idx._state.chunks[0]["url"],
+                    f"{rag_server.WIKI_BASE_URL}/pages/viewpage.action?pageId=706550286",
+                )
+
+        asyncio.run(run())
+
 
 if __name__ == "__main__":
     unittest.main()
