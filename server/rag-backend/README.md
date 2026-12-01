@@ -33,6 +33,20 @@ python -c "import secrets; print(secrets.token_urlsafe(32))"
 3. **Connect from Thistle Notebook**:
    - Click **📘 Wiki AI** (or press `Alt+W`), open **⚙ Settings**, enter your server URL (`http://localhost:8000` locally or your Cloudflare Tunnel URL) and `LAB_ACCESS_TOKEN`, then click **Save & test connection**.
 
+## Searchable wiki attachments
+
+Each sync lists attachments on every page, follows pagination, and extracts supported files locally. The index stores the attachment filename, parent page, wiki preview link, and page, worksheet, or slide heading. Both Ollama and ELM search this same index. The model receives retrieved text excerpts. The export directory contains extracted Markdown and should receive the same access controls as the wiki content.
+
+| File type | Searchable content |
+| --- | --- |
+| PDF | Embedded text by page. Install Tesseract on the sync host for local OCR of pages without a text layer. |
+| Word (.docx) | Body paragraphs and table cells in document order. |
+| Excel (.xlsx, .xlsm, .xls) | All worksheets with sheet names, row numbers, column positions and first-row labels. Formulas use cached values when available. |
+| PowerPoint (.pptx) | Slide text, grouped shapes and tables, with slide numbers. |
+| Older Word (.doc) and PowerPoint (.ppt) | Install `antiword` and `catppt` respectively on the sync host's PATH for plain-text extraction. |
+
+Downloads use the existing authenticated wiki session and same-origin links. A failed listing, download or supported-file parse stops sync before reconciliation so the previous export remains available. Unsupported extensions are ignored. Image-only pages without OCR output are logged. Files over 64 MiB and Office packages over 256 MiB expanded exceed the extractor limits. A completed sync removes text for deleted attachments and replaces earlier versions.
+
 ## Security Notes
 
 - **Fail-closed authentication:** `rag_server.py` refuses requests with HTTP `503` if `LAB_ACCESS_TOKEN` / `lab_token.txt` is missing or still a placeholder, and compares Bearer tokens using `hmac.compare_digest`.
