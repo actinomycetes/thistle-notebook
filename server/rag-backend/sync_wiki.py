@@ -365,6 +365,8 @@ def reconcile_export_dir(
         if not page_url:
             webui = (item.get("_links") or {}).get("webui", "")
             page_url = urljoin(base_url.rstrip("/") + "/", webui.lstrip("/")) if webui else ""
+        if not page_url and page_id.isdigit() and base_url:
+            page_url = f"{base_url.rstrip('/')}/pages/viewpage.action?pageId={page_id}"
         body_html = str(
             item.get("body_html")
             if "body_html" in item
