@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
@@ -287,6 +288,145 @@ class ConfigAndNormalizationTests(unittest.TestCase):
                     os.environ.pop("TEST_RAG_EXISTING", None)
                 else:
                     os.environ["TEST_RAG_EXISTING"] = prev_existing
+
+    def test_token_file_utf8_bom_stripped_in_both_modules(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tok_file = Path(tmp) / "lab_token.txt"
+            tok_file.write_bytes(b"\xef\xbb\xbflab-secret-bom-123\r\n")
+            tok_rag = rag_server.load_expected_token(env_token="", token_file=tok_file)
+            tok_sync = sync_wiki.load_lab_token(env_token="", token_file=tok_file)
+            self.assertEqual(tok_rag, "lab-secret-bom-123")
+            self.assertEqual(tok_sync, "lab-secret-bom-123")
+            tok_rag.encode("ascii")  # must be valid ASCII for HTTP Authorization header
+
+
+class IncrementalReindexAndKeepaliveTests(unittest.TestCase):
+    def test_incremental_reindex_reuses_unchanged_embeddings(self) -> None:
+        async def run() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                export_dir = Path(tmp) / "export"
+                index_dir = Path(tmp) / "index"
+                export_dir.mkdir()
+                (export_dir / "a.md").write_text("---\ntitle: \"A\"\n---\n\nAlpha content.\n", encoding="utf-8")
+                (export_dir / "b.md").write_text("---\ntitle: \"B\"\n---\n\nBeta content.\n", encoding="utf-8")
+
+                idx = rag_server.HybridIndex(index_dir=index_dir, export_dir=export_dir)
+                calls: list[list[str]] = []
+
+                async def fake_embed(texts: list[str]) -> list[list[float]]:
+                    calls.append(list(texts))
+                    return [[1.0, 0.0] if "Alpha" in t else [0.0, 1.0] for t in texts]
+
+                # 1. Initial build embeds both chunks
+                self.assertEqual(await idx.build(embed_fn=fake_embed), 2)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(len(calls[0]), 2)
+                self.assertEqual(idx.last_build_stats, {"total": 2, "reused": 0, "embedded": 2})
+
+                # 2. Rebuild with zero changes must NOT call embed_fn at all
+                self.assertEqual(await idx.build(embed_fn=fake_embed), 2)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(idx.last_build_stats, {"total": 2, "reused": 2, "embedded": 0})
+
+                # 3. Modify b.md and add c.md -> reuse a.md, embed only the 2 changed/new chunks
+                (export_dir / "b.md").write_text("---\ntitle: \"B\"\n---\n\nBeta updated.\n", encoding="utf-8")
+                (export_dir / "c.md").write_text("---\ntitle: \"C\"\n---\n\nGamma content.\n", encoding="utf-8")
+                self.assertEqual(await idx.build(embed_fn=fake_embed), 3)
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(len(calls[1]), 2)
+                self.assertTrue(all("Alpha" not in t for t in calls[1]))
+                self.assertEqual(idx.last_build_stats, {"total": 3, "reused": 1, "embedded": 2})
+
+        asyncio.run(run())
+
+    def test_keepalive_emits_heartbeats_without_cancelling_slow_stream(self) -> None:
+        async def run() -> None:
+            async def slow_stream():
+                await asyncio.sleep(0.06)
+                yield "hello "
+                await asyncio.sleep(0.01)
+                yield "world"
+
+            emitted: list[str | None] = []
+            async for item in rag_server.iter_with_keepalive(slow_stream(), interval=0.02):
+                emitted.append(item)
+            self.assertIn(None, emitted)
+            self.assertEqual([x for x in emitted if x is not None], ["hello ", "world"])
+
+        asyncio.run(run())
+
+    def test_keepalive_propagates_errors_and_cleans_up_on_early_close(self) -> None:
+        async def run() -> None:
+            async def failing_stream():
+                yield "ok"
+                raise RuntimeError("upstream failed")
+
+            seen: list[str | None] = []
+            with self.assertRaises(RuntimeError):
+                async for item in rag_server.iter_with_keepalive(failing_stream(), interval=0.5):
+                    seen.append(item)
+            self.assertEqual(seen, ["ok"])
+
+            cancelled = False
+
+            async def hanging_stream():
+                nonlocal cancelled
+                try:
+                    yield "first"
+                    await asyncio.sleep(10)
+                except asyncio.CancelledError:
+                    cancelled = True
+                    raise
+
+            gen = rag_server.iter_with_keepalive(hanging_stream(), interval=0.5)
+            self.assertEqual(await gen.__anext__(), "first")
+            await gen.aclose()
+            self.assertTrue(cancelled)
+
+        asyncio.run(run())
+
+    def test_search_coerces_lists_when_numpy_present(self) -> None:
+        class _FakeArray:
+            def __init__(self, data: list[Any]) -> None:
+                self.data = data
+
+            def __matmul__(self, other: "_FakeArray") -> list[float]:
+                return [sum(a * b for a, b in zip(row, other.data)) for row in self.data]
+
+        class _FakeNumpy:
+            float32 = float
+
+            @staticmethod
+            def asarray(val: Any, dtype: Any = None) -> _FakeArray:
+                return val if isinstance(val, _FakeArray) else _FakeArray(val)
+
+            @staticmethod
+            def argsort(scores: list[float]) -> list[int]:
+                return sorted(range(len(scores)), key=lambda i: scores[i])
+
+        async def run() -> None:
+            idx = rag_server.HybridIndex()
+            idx._state = rag_server.IndexState(
+                chunks=[
+                    {"title": "A", "url": "", "section": "Overview", "text": "alpha"},
+                    {"title": "B", "url": "", "section": "Overview", "text": "beta"},
+                ],
+                embeddings=[[1.0, 0.0], [0.0, 1.0]],  # plain Python lists
+                bm25=None,
+            )
+
+            async def list_embed(_texts: list[str]) -> list[list[float]]:
+                return [[0.0, 1.0]]
+
+            prev_np = rag_server.np
+            rag_server.np = _FakeNumpy
+            try:
+                hits = await idx.search("beta", top_k=2, embed_fn=list_embed)
+                self.assertEqual([h["title"] for h in hits], ["B", "A"])
+            finally:
+                rag_server.np = prev_np
+
+        asyncio.run(run())
 
 
 if __name__ == "__main__":

@@ -9,6 +9,7 @@ Exposes:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import hmac
 import json
 import logging
@@ -80,6 +81,11 @@ except ValueError:
     MAX_CONCURRENT_LOCAL_CHATS = 2
 local_chat_semaphore = asyncio.Semaphore(MAX_CONCURRENT_LOCAL_CHATS)
 
+try:
+    SSE_KEEPALIVE_SECONDS = max(1.0, float(os.getenv("SSE_KEEPALIVE_SECONDS", "15")))
+except ValueError:
+    SSE_KEEPALIVE_SECONDS = 15.0
+
 ELM_BASE_URL = os.getenv("ELM_BASE_URL", "https://elm.edina.ac.uk/api/v1").rstrip("/")
 DEFAULT_ELM_MODEL = os.getenv("DEFAULT_ELM_MODEL", "gpt-4o")
 
@@ -130,11 +136,11 @@ def load_expected_token(
     env_token: str | None = None,
     token_file: Path | None = None,
 ) -> str:
-    candidate = (os.getenv("LAB_ACCESS_TOKEN", "") if env_token is None else env_token).strip()
+    candidate = (os.getenv("LAB_ACCESS_TOKEN", "") if env_token is None else env_token).lstrip("\ufeff").strip()
     if not candidate:
         path = LAB_TOKEN_FILE if token_file is None else token_file
         if path.is_file():
-            candidate = path.read_text(encoding="utf-8").strip()
+            candidate = path.read_text(encoding="utf-8-sig").strip()
     if is_placeholder_token(candidate):
         return ""
     return candidate
@@ -382,14 +388,19 @@ class IndexState:
     bm25: Any
 
 
+def _chunk_text_hash(text: str) -> str:
+    return hashlib.sha256((text or "").encode("utf-8")).hexdigest()
+
+
 class HybridIndex:
-    """In-memory hybrid dense + BM25 index with atomic swap on load/rebuild."""
+    """In-memory hybrid dense + BM25 index with atomic swap and incremental embedding reuse."""
 
     def __init__(self, index_dir: Path = RAG_INDEX_DIR, export_dir: Path = WIKI_EXPORT_DIR) -> None:
         self.index_dir = Path(index_dir)
         self.export_dir = Path(export_dir)
         self._state = IndexState(chunks=[], embeddings=None, bm25=None)
         self._lock = asyncio.Lock()
+        self.last_build_stats: dict[str, int] = {"total": 0, "reused": 0, "embedded": 0}
 
     @property
     def chunk_count(self) -> int:
@@ -423,14 +434,43 @@ class HybridIndex:
             chunks: list[dict[str, str]] = []
             if self.export_dir.is_dir():
                 for md_path in sorted(self.export_dir.rglob("*.md")):
-                    text = md_path.read_text(encoding="utf-8")
+                    text = md_path.read_text(encoding="utf-8-sig")
                     chunks.extend(parse_and_chunk_markdown(text, fallback_title=md_path.stem))
 
             if not chunks:
                 self._state = IndexState(chunks=[], embeddings=None, bm25=None)
+                self.last_build_stats = {"total": 0, "reused": 0, "embedded": 0}
                 return 0
 
-            embeddings = await embed_fn([c["text"] for c in chunks])
+            # Build SHA-256 lookup from the currently loaded state so unchanged chunks reuse cached vectors
+            prev = self._state
+            cached_by_hash: dict[str, Any] = {}
+            if prev.embeddings is not None and len(prev.chunks) == len(prev.embeddings):
+                for prev_chunk, prev_vec in zip(prev.chunks, prev.embeddings):
+                    h = _chunk_text_hash(prev_chunk.get("text", ""))
+                    if h not in cached_by_hash:
+                        cached_by_hash[h] = prev_vec
+
+            chunk_hashes = [_chunk_text_hash(c["text"]) for c in chunks]
+            missing_hashes: list[str] = []
+            missing_texts: list[str] = []
+            seen_missing: set[str] = set()
+            reused_count = 0
+            for ch, h in zip(chunks, chunk_hashes):
+                if h in cached_by_hash:
+                    reused_count += 1
+                elif h not in seen_missing:
+                    seen_missing.add(h)
+                    missing_hashes.append(h)
+                    missing_texts.append(ch["text"])
+
+            if missing_texts:
+                fresh_embs = normalize_embeddings(await embed_fn(missing_texts))
+                for h, vec in zip(missing_hashes, fresh_embs):
+                    cached_by_hash[h] = vec
+
+            ordered_rows = [cached_by_hash[h] for h in chunk_hashes]
+            embeddings = normalize_embeddings(ordered_rows)
             tokenized = [tokenize_for_bm25(c["text"]) for c in chunks]
             bm25 = BM25Okapi(tokenized) if BM25Okapi is not None else None
 
@@ -445,7 +485,17 @@ class HybridIndex:
 
             # Single atomic swap so concurrent search() calls never see mismatched arrays
             self._state = IndexState(chunks=chunks, embeddings=embeddings, bm25=bm25)
-            logger.info("Indexed %d wiki chunks.", len(chunks))
+            self.last_build_stats = {
+                "total": len(chunks),
+                "reused": reused_count,
+                "embedded": len(missing_texts),
+            }
+            logger.info(
+                "Indexed %d wiki chunks (%d reused, %d newly embedded).",
+                len(chunks),
+                reused_count,
+                len(missing_texts),
+            )
             return len(chunks)
 
     async def search(
@@ -467,8 +517,9 @@ class HybridIndex:
         if state.embeddings is not None:
             q_embs = await embed_fn([query])
             if np is not None:
-                q_vec = q_embs[0]
-                scores = state.embeddings @ q_vec
+                emb_matrix = np.asarray(state.embeddings, dtype=np.float32)
+                q_vec = np.asarray(q_embs[0], dtype=np.float32)
+                scores = emb_matrix @ q_vec
                 dense_order = [int(i) for i in np.argsort(scores)[::-1][:pool]]
             else:
                 q_vec = q_embs[0]
@@ -505,10 +556,50 @@ async def stream_with_semaphore(
             yield token
 
 
+async def iter_with_keepalive(
+    stream: AsyncIterator[str],
+    interval: float = SSE_KEEPALIVE_SECONDS,
+) -> AsyncIterator[str | None]:
+    """Yield tokens from `stream`, emitting `None` every `interval` seconds while upstream is silent.
+
+    Uses a background producer task + asyncio.Queue so heartbeat timeouts never cancel the upstream
+    HTTP stream; closing/cancelling the consumer cleanly cancels the producer and releases resources.
+    """
+    queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+
+    async def _produce() -> None:
+        try:
+            async for token in stream:
+                await queue.put(("token", token))
+        except Exception as exc:
+            await queue.put(("error", exc))
+        finally:
+            await queue.put(("done", None))
+
+    producer = asyncio.create_task(_produce())
+    try:
+        while True:
+            try:
+                kind, payload = await asyncio.wait_for(queue.get(), timeout=interval)
+            except asyncio.TimeoutError:
+                yield None
+                continue
+            if kind == "token":
+                yield payload
+            elif kind == "error":
+                raise payload
+            else:
+                break
+    finally:
+        if not producer.done():
+            producer.cancel()
+            await asyncio.gather(producer, return_exceptions=True)
+
+
 async def _stream_ollama_raw(messages: list[dict[str, str]], model: str) -> AsyncIterator[str]:
     if httpx is None:
         raise RuntimeError("httpx is required for Ollama streaming.")
-    async with httpx.AsyncClient(timeout=httpx.Timeout(180.0, connect=10.0)) as client:
+    async with httpx.AsyncClient(timeout=httpx.Timeout(300.0, connect=10.0)) as client:
         async with client.stream(
             "POST",
             f"{OLLAMA_BASE_URL}/api/chat",
@@ -634,7 +725,12 @@ async def health(_auth: None = Depends(verify_token)) -> dict[str, Any]:
 @app.post("/api/reindex")
 async def reindex(_auth: None = Depends(verify_token)) -> dict[str, Any]:
     count = await rag_index.build()
-    return {"status": "ok", "indexed_chunks": count}
+    return {
+        "status": "ok",
+        "indexed_chunks": count,
+        "reused_chunks": rag_index.last_build_stats.get("reused", 0),
+        "embedded_chunks": rag_index.last_build_stats.get("embedded", 0),
+    }
 
 
 @app.post("/api/chat")
@@ -666,8 +762,11 @@ async def chat(req: ChatRequest, _auth: None = Depends(verify_token)) -> Streami
                 model = (req.model or "").strip() or DEFAULT_LOCAL_MODEL
                 stream = stream_ollama(messages, model=model)
 
-            async for token in stream:
-                yield _sse({"type": "token", "content": token})
+            async for token in iter_with_keepalive(stream, interval=SSE_KEEPALIVE_SECONDS):
+                if token is None:
+                    yield ": keepalive\n\n"
+                else:
+                    yield _sse({"type": "token", "content": token})
         except Exception as exc:
             logger.exception("Chat streaming error")
             yield _sse({"type": "error", "message": str(exc) or "Internal RAG server error."})

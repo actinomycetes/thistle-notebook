@@ -80,11 +80,11 @@ PLACEHOLDER_TOKENS = {
 
 
 def load_lab_token(env_token: str | None = None, token_file: Path | None = None) -> str:
-    candidate = (os.getenv("LAB_ACCESS_TOKEN", "") if env_token is None else env_token).strip()
+    candidate = (os.getenv("LAB_ACCESS_TOKEN", "") if env_token is None else env_token).lstrip("\ufeff").strip()
     if not candidate:
         path = LAB_TOKEN_FILE if token_file is None else token_file
         if path.is_file():
-            candidate = path.read_text(encoding="utf-8").strip()
+            candidate = path.read_text(encoding="utf-8-sig").strip()
     if candidate.strip().lower() in PLACEHOLDER_TOKENS:
         return ""
     return candidate
