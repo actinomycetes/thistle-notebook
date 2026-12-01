@@ -161,7 +161,29 @@ const ok = (c, m) => { log.push((c ? 'PASS ' : 'FAIL ') + m); if (!c) process.ex
   await page.waitForFunction((n) => document.querySelectorAll('.wiki-rag-msg.assistant').length >= n, 2);
   ok(ragRequests.length === countBefore + 1 && ragRequests.at(-1).provider === 'elm' && ragRequests.at(-1).elm_api_key === 'elm-test-key', 'on-campus ELM model succeeds and reuses active TN ELM key');
 
-  // 6. CSP still blocks arbitrary third-party origins
+  // 6. Chat history persists across page refresh, supports New chat + per-query deletion + Clear chat
+  await page.click('#wikiRagNewChat');
+  const threadCountBeforeReload = await page.$$eval('#wikiRagSessionSelect option', els => els.length);
+  ok(threadCountBeforeReload === 2 && (await page.$$('.wiki-rag-msg')).length === 0, '＋ New starts an empty chat while keeping the earlier chat saved');
+  const savedFirstId = await page.$$eval('#wikiRagSessionSelect option', els => els[1].value);
+  await page.selectOption('#wikiRagSessionSelect', savedFirstId);
+  ok((await page.$$('.wiki-rag-msg.user')).length === 2, 'switching back to an earlier thread restores its messages');
+
+  await page.reload();
+  await page.waitForSelector('#btnWikiRag');
+  await page.click('#btnWikiRag');
+  await page.waitForSelector('#wikiRagDrawer.open');
+  ok((await page.$$('.wiki-rag-msg.user')).length === 2 && (await page.$$('#wikiRagSessionSelect option')).length === 2, 'chat messages and saved threads persist across browser refresh');
+
+  // Delete a specific query (and its paired answer) while keeping the other turn
+  await page.click('.wiki-rag-msg.user >> nth=1 >> .wiki-rag-msg-del');
+  ok((await page.$$('.wiki-rag-msg.user')).length === 1 && (await page.$$('.wiki-rag-msg.assistant')).length === 1, 'deleting a specific question removes that question and its answer while keeping earlier turns');
+
+  // Clear current chat keeps other saved chats in the dropdown
+  await page.click('#wikiRagClear');
+  ok((await page.$$('.wiki-rag-msg')).length === 0 && (await page.$$('#wikiRagSessionSelect option')).length === 2, 'Clear chat empties only the active chat while keeping other saved chats');
+
+  // 7. CSP still blocks arbitrary third-party origins
   const blocked = await page.evaluate(async () => {
     try { await fetch('https://example.com/blocked'); return false; } catch { return true; }
   });

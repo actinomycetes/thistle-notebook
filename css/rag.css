@@ -203,6 +203,30 @@
   align-items: stretch;
 }
 
+.wiki-rag-msg-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 10.5px;
+  color: var(--muted);
+}
+
+.wiki-rag-msg-del {
+  border: none;
+  background: none;
+  color: var(--muted);
+  cursor: pointer;
+  padding: 0 3px;
+  font-size: 11px;
+  line-height: 1;
+  border-radius: 3px;
+}
+
+.wiki-rag-msg-del:hover {
+  color: var(--danger);
+  background: var(--panel-2);
+}
+
 .wiki-rag-bubble {
   border-radius: 8px;
   padding: 8px 11px;
