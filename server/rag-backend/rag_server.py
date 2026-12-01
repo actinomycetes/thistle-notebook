@@ -15,6 +15,9 @@ import json
 import logging
 import os
 import re
+import shutil
+import time
+import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -439,14 +442,87 @@ class HybridIndex:
         tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
         tmp.replace(path)
 
+    def _resolve_active_dir(self) -> Path | None:
+        pointer_path = self.index_dir / "current.json"
+        if pointer_path.is_file():
+            try:
+                pointer = json.loads(pointer_path.read_text(encoding="utf-8"))
+                rel = str((pointer or {}).get("path") or "").strip()
+                if not rel:
+                    return None
+                root = self.index_dir.resolve()
+                target = (self.index_dir / rel).resolve()
+                if not target.is_relative_to(root) or not target.is_dir():
+                    logger.warning("Index pointer %s targets missing/invalid directory %s.", pointer_path, rel)
+                    return None
+                return target
+            except Exception as exc:
+                logger.warning("Corrupt index pointer %s: %s", pointer_path, exc)
+                return None
+        # Legacy flat-layout fallback (before first versioned rebuild)
+        return self.index_dir if (self.index_dir / "index_meta.json").is_file() else None
+
+    def _publish_generation(
+        self,
+        chunks: list[dict[str, str]],
+        embeddings: Any,
+        embed_model: str,
+        embedding_dim: int,
+    ) -> str:
+        """Write all artifacts into an immutable generation dir and switch current.json atomically last."""
+        gen_id = f"gen_{time.time_ns()}_{uuid.uuid4().hex[:8]}"
+        gens_root = self.index_dir / "generations"
+        gen_dir = gens_root / gen_id
+        gen_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            self._write_json_atomic(gen_dir / "index_meta.json", chunks)
+            emb_filename = ""
+            if chunks:
+                if np is not None:
+                    np.save(gen_dir / "embeddings.npy", embeddings)
+                    emb_filename = "embeddings.npy"
+                else:
+                    self._write_json_atomic(gen_dir / "embeddings.json", embeddings)
+                    emb_filename = "embeddings.json"
+            self._write_json_atomic(
+                gen_dir / "index_info.json",
+                {
+                    "generation": gen_id,
+                    "embed_model": embed_model,
+                    "embedding_dim": embedding_dim,
+                    "chunk_count": len(chunks),
+                    "embeddings_file": emb_filename,
+                },
+            )
+            # Switch generation pointer ONLY after all files in gen_dir succeed
+            self._write_json_atomic(
+                self.index_dir / "current.json",
+                {"generation": gen_id, "path": f"generations/{gen_id}"},
+            )
+        except Exception:
+            shutil.rmtree(gen_dir, ignore_errors=True)
+            raise
+
+        # Best-effort cleanup of superseded generation directories
+        for sibling in gens_root.iterdir():
+            if sibling.is_dir() and sibling.name != gen_id:
+                shutil.rmtree(sibling, ignore_errors=True)
+        return gen_id
+
     def load(self) -> int:
-        meta_path = self.index_dir / "index_meta.json"
-        info_path = self.index_dir / "index_info.json"
-        emb_npy = self.index_dir / "embeddings.npy"
-        emb_json = self.index_dir / "embeddings.json"
+        active_dir = self._resolve_active_dir()
+        if active_dir is None:
+            logger.info("No prebuilt index found in %s; starting empty.", self.index_dir)
+            self._state = IndexState(chunks=[], embeddings=None, bm25=None)
+            return 0
+
+        meta_path = active_dir / "index_meta.json"
+        info_path = active_dir / "index_info.json"
+        emb_npy = active_dir / "embeddings.npy"
+        emb_json = active_dir / "embeddings.json"
 
         if not meta_path.is_file():
-            logger.info("No prebuilt index found in %s; starting empty.", self.index_dir)
+            logger.info("No index_meta.json in %s; starting empty.", active_dir)
             self._state = IndexState(chunks=[], embeddings=None, bm25=None)
             return 0
 
@@ -472,7 +548,7 @@ class HybridIndex:
                 embedding_dim=0,
                 from_disk=True,
             )
-            logger.info("Loaded empty wiki index generation from %s.", self.index_dir)
+            logger.info("Loaded empty wiki index generation from %s.", active_dir)
             return 0
 
         embeddings: Any = None
@@ -481,7 +557,7 @@ class HybridIndex:
         elif emb_json.is_file():
             embeddings = normalize_embeddings(json.loads(emb_json.read_text(encoding="utf-8")))
         else:
-            logger.info("No compatible embeddings file found in %s; starting empty.", self.index_dir)
+            logger.info("No compatible embeddings file found in %s; starting empty.", active_dir)
             self._state = IndexState(chunks=[], embeddings=None, bm25=None)
             return 0
 
@@ -515,8 +591,9 @@ class HybridIndex:
             from_disk=True,
         )
         logger.info(
-            "Loaded %d indexed wiki chunks (embed_model=%s, dim=%d).",
+            "Loaded %d indexed wiki chunks from %s (embed_model=%s, dim=%d).",
             len(chunks),
+            active_dir,
             persisted_model or "unknown",
             actual_dim,
         )
@@ -536,21 +613,10 @@ class HybridIndex:
                     chunks.extend(parse_and_chunk_markdown(text, fallback_title=md_path.stem))
 
             self.index_dir.mkdir(parents=True, exist_ok=True)
-            meta_path = self.index_dir / "index_meta.json"
-            info_path = self.index_dir / "index_info.json"
-            emb_npy = self.index_dir / "embeddings.npy"
-            emb_json = self.index_dir / "embeddings.json"
 
             if not chunks:
-                # Persist the empty index generation so a restart cannot resurrect previous chunks
-                self._write_json_atomic(meta_path, [])
-                self._write_json_atomic(
-                    info_path,
-                    {"embed_model": target_model, "embedding_dim": 0, "chunk_count": 0},
-                )
-                for stale in (emb_npy, emb_json):
-                    if stale.exists():
-                        stale.unlink()
+                # Publish empty generation atomically so a restart cannot resurrect previous chunks
+                self._publish_generation(chunks=[], embeddings=None, embed_model=target_model, embedding_dim=0)
                 self._state = IndexState(
                     chunks=[],
                     embeddings=None,
@@ -560,7 +626,7 @@ class HybridIndex:
                     from_disk=False,
                 )
                 self.last_build_stats = {"total": 0, "reused": 0, "embedded": 0}
-                logger.info("Indexed 0 wiki chunks (empty generation persisted).")
+                logger.info("Indexed 0 wiki chunks (empty generation published).")
                 return 0
 
             # Build SHA-256 lookup from the currently loaded state only when embed_model and dim match
@@ -653,20 +719,11 @@ class HybridIndex:
             tokenized = [tokenize_for_bm25(c["text"]) for c in chunks]
             bm25 = BM25Okapi(tokenized) if BM25Okapi is not None else None
 
-            self._write_json_atomic(meta_path, chunks)
-            if np is not None:
-                emb_tmp = self.index_dir / "embeddings.tmp.npy"
-                np.save(emb_tmp, embeddings)
-                emb_tmp.replace(emb_npy)
-                if emb_json.exists():
-                    emb_json.unlink()
-            else:
-                self._write_json_atomic(emb_json, embeddings)
-                if emb_npy.exists():
-                    emb_npy.unlink()
-            self._write_json_atomic(
-                info_path,
-                {"embed_model": target_model, "embedding_dim": final_dim, "chunk_count": len(chunks)},
+            self._publish_generation(
+                chunks=chunks,
+                embeddings=embeddings,
+                embed_model=target_model,
+                embedding_dim=final_dim,
             )
 
             # Single atomic swap so concurrent search() calls never see mismatched arrays

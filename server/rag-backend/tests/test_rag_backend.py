@@ -205,9 +205,11 @@ class SyncWikiTests(unittest.TestCase):
     def test_resolve_next_page_url_blocks_cross_origin_and_self_loop(self) -> None:
         cur = "https://www.wiki.ed.ac.uk/rest/api/content?start=0"
         evil = {"results": [], "_links": {"next": "https://evil.example/steal-cookies"}}
-        self.assertIsNone(sync_wiki.resolve_next_page_url("https://www.wiki.ed.ac.uk", evil, cur))
+        with self.assertRaises(ValueError):
+            sync_wiki.resolve_next_page_url("https://www.wiki.ed.ac.uk", evil, cur)
         loop = {"results": [], "_links": {"next": cur}}
-        self.assertIsNone(sync_wiki.resolve_next_page_url("https://www.wiki.ed.ac.uk", loop, cur))
+        with self.assertRaises(ValueError):
+            sync_wiki.resolve_next_page_url("https://www.wiki.ed.ac.uk", loop, cur)
 
 
 class SemaphoreConcurrencyTests(unittest.TestCase):
@@ -650,9 +652,187 @@ class SyncReconciliationAndPersistenceTests(unittest.TestCase):
                 self.assertEqual(await idx3.build(embed_fn=embed_3d), 1)
                 self.assertEqual(idx3.last_build_stats["reused"], 0)
                 self.assertEqual(idx3.last_build_stats["embedded"], 1)
-                info = json.loads((index_dir / "index_info.json").read_text(encoding="utf-8"))
+                active_dir = idx3._resolve_active_dir()
+                self.assertIsNotNone(active_dir)
+                info = json.loads((active_dir / "index_info.json").read_text(encoding="utf-8"))
                 self.assertEqual(info["embed_model"], "embed-v2")
                 self.assertEqual(info["embedding_dim"], 3)
+
+        asyncio.run(run())
+
+    def test_sync_space_pagination_loop_and_invalid_payload_preserve_prior_export(self) -> None:
+        class _Resp:
+            def __init__(self, status: int, body: Any) -> None:
+                self.status = status
+                self.ok = 200 <= status < 300
+                self._body = body
+
+            def json(self) -> Any:
+                return self._body
+
+        base = "https://www.wiki.ed.ac.uk"
+        page1 = {"id": "1", "title": "Monday Calendar", "body": {"view": {"value": "<p>Mon</p>"}}}
+        page2 = {"id": "2", "title": "Tuesday Calendar", "body": {"view": {"value": "<p>Tue</p>"}}}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            export_dir = Path(tmp) / "export"
+            # Seed initial valid two-page export
+            sync_wiki.sync_space(
+                export_dir=export_dir,
+                get_page_fn=lambda _url: _Resp(200, {"results": [page1, page2], "_links": {"base": base}}),
+                reindex_fn=lambda: True,
+                base_url=base,
+            )
+            initial_files = sorted(p.name for p in export_dir.glob("*.md"))
+            self.assertEqual(initial_files, ["1_Monday_Calendar.md", "2_Tuesday_Calendar.md"])
+
+            reindex_calls = 0
+
+            def track_reindex() -> bool:
+                nonlocal reindex_calls
+                reindex_calls += 1
+                return True
+
+            # 1. HTTP 502 preserves both files and skips reindex
+            with self.assertRaises(RuntimeError):
+                sync_wiki.sync_space(
+                    export_dir=export_dir,
+                    get_page_fn=lambda _url: _Resp(502, {}),
+                    reindex_fn=track_reindex,
+                    base_url=base,
+                )
+            self.assertEqual(sorted(p.name for p in export_dir.glob("*.md")), initial_files)
+            self.assertEqual(reindex_calls, 0)
+
+            # 2. Self-looping _links.next must fail and preserve both files
+            with self.assertRaises(RuntimeError):
+                sync_wiki.sync_space(
+                    export_dir=export_dir,
+                    get_page_fn=lambda url: _Resp(200, {"results": [page1], "_links": {"base": base, "next": url}}),
+                    reindex_fn=track_reindex,
+                    base_url=base,
+                )
+            self.assertEqual(sorted(p.name for p in export_dir.glob("*.md")), initial_files)
+            self.assertEqual(reindex_calls, 0)
+
+            # 3. Multi-hop loop (start=0 -> start=1 -> start=0) must fail and preserve both files
+            def multi_hop(url: str) -> _Resp:
+                if "start=0" in url:
+                    return _Resp(200, {"results": [page1], "_links": {"base": base, "next": "/rest/api/content?spaceKey=TAG&type=page&expand=body.view&start=1&limit=50"}})
+                return _Resp(200, {"results": [page2], "_links": {"base": base, "next": "/rest/api/content?spaceKey=TAG&type=page&expand=body.view&start=0&limit=50"}})
+
+            with self.assertRaises(RuntimeError):
+                sync_wiki.sync_space(
+                    export_dir=export_dir,
+                    get_page_fn=multi_hop,
+                    reindex_fn=track_reindex,
+                    base_url=base,
+                )
+            self.assertEqual(sorted(p.name for p in export_dir.glob("*.md")), initial_files)
+            self.assertEqual(reindex_calls, 0)
+
+            # 4. Cross-origin _links.next must fail and preserve both files
+            with self.assertRaises(RuntimeError):
+                sync_wiki.sync_space(
+                    export_dir=export_dir,
+                    get_page_fn=lambda _url: _Resp(200, {"results": [page1], "_links": {"base": base, "next": "https://evil.example/next"}}),
+                    reindex_fn=track_reindex,
+                    base_url=base,
+                )
+            self.assertEqual(sorted(p.name for p in export_dir.glob("*.md")), initial_files)
+            self.assertEqual(reindex_calls, 0)
+
+            # 5. HTTP 200 JSON missing 'results' (or results=None) must fail and preserve both files
+            for bad_payload in ({}, {"results": None}, {"results": "not-a-list"}):
+                with self.assertRaises(RuntimeError):
+                    sync_wiki.sync_space(
+                        export_dir=export_dir,
+                        get_page_fn=lambda _url, p=bad_payload: _Resp(200, p),
+                        reindex_fn=track_reindex,
+                        base_url=base,
+                    )
+                self.assertEqual(sorted(p.name for p in export_dir.glob("*.md")), initial_files)
+                self.assertEqual(reindex_calls, 0)
+
+            # 6. Control: genuine complete 1-page crawl removes page 2 and calls reindex once
+            exported = sync_wiki.sync_space(
+                export_dir=export_dir,
+                get_page_fn=lambda _url: _Resp(200, {"results": [page1], "_links": {"base": base}}),
+                reindex_fn=track_reindex,
+                base_url=base,
+            )
+            self.assertEqual(exported, 1)
+            self.assertEqual([p.name for p in export_dir.glob("*.md")], ["1_Monday_Calendar.md"])
+            self.assertEqual(reindex_calls, 1)
+
+    def test_failed_index_write_preserves_consistent_previous_generation_on_restart(self) -> None:
+        async def run() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                export_dir = Path(tmp) / "export"
+                index_dir = Path(tmp) / "index"
+                export_dir.mkdir()
+                doc = export_dir / "1_agenda.md"
+                doc.write_text("---\ntitle: \"Agenda\"\n---\n\nMonday agenda\n", encoding="utf-8")
+
+                async def embed_monday(texts: list[str]) -> list[list[float]]:
+                    return [[1.0, 0.0] for _ in texts]
+
+                async def embed_friday(texts: list[str]) -> list[list[float]]:
+                    return [[0.0, 1.0] for _ in texts]
+
+                idx = rag_server.HybridIndex(index_dir=index_dir, export_dir=export_dir)
+                self.assertEqual(await idx.build(embed_fn=embed_monday), 1)
+
+                # Update document to Friday agenda with [0, 1], then simulate disk write failure during embedding save
+                doc.write_text("---\ntitle: \"Agenda\"\n---\n\nFriday agenda\n", encoding="utf-8")
+
+                if rag_server.np is not None:
+                    orig_save = rag_server.np.save
+
+                    def fail_save(*_args: Any, **_kwargs: Any) -> None:
+                        raise OSError("Simulated disk full at np.save")
+
+                    rag_server.np.save = fail_save
+                    try:
+                        with self.assertRaises(OSError):
+                            await idx.build(embed_fn=embed_friday)
+                    finally:
+                        rag_server.np.save = orig_save
+                else:
+                    orig_write = idx._write_json_atomic
+
+                    def fail_on_embeddings(path: Path, data: Any) -> None:
+                        if path.name == "embeddings.json":
+                            raise OSError("Simulated disk full at embeddings.json")
+                        orig_write(path, data)
+
+                    idx._write_json_atomic = fail_on_embeddings  # type: ignore[method-assign]
+                    try:
+                        with self.assertRaises(OSError):
+                            await idx.build(embed_fn=embed_friday)
+                    finally:
+                        idx._write_json_atomic = orig_write  # type: ignore[method-assign]
+
+                # Immediate restart MUST load Monday's text paired with Monday's [1, 0] vector — never mixed!
+                restarted = rag_server.HybridIndex(index_dir=index_dir, export_dir=export_dir)
+                self.assertEqual(restarted.load(), 1)
+                self.assertIn("Monday agenda", restarted._state.chunks[0]["text"])
+                vec0 = [float(x) for x in restarted._state.embeddings[0]]
+                self.assertAlmostEqual(vec0[0], 1.0, places=5)
+                self.assertAlmostEqual(vec0[1], 0.0, places=5)
+
+                # Only the single active generation directory should remain on disk
+                gens = [d for d in (index_dir / "generations").iterdir() if d.is_dir()]
+                self.assertEqual(len(gens), 1)
+
+                # Control: subsequent normal rebuild succeeds and restart returns Friday + [0, 1]
+                self.assertEqual(await restarted.build(embed_fn=embed_friday), 1)
+                restarted2 = rag_server.HybridIndex(index_dir=index_dir, export_dir=export_dir)
+                self.assertEqual(restarted2.load(), 1)
+                self.assertIn("Friday agenda", restarted2._state.chunks[0]["text"])
+                vec1 = [float(x) for x in restarted2._state.embeddings[0]]
+                self.assertAlmostEqual(vec1[0], 0.0, places=5)
+                self.assertAlmostEqual(vec1[1], 1.0, places=5)
 
         asyncio.run(run())
 

@@ -298,17 +298,20 @@ def resolve_next_page_url(
 ) -> str | None:
     """Resolve the next Confluence REST API page URL via _links.next (same-origin only).
 
-    Confluence Server/Data Center/Cloud returns `_links.next` whenever another page exists — even
-    when the server caps page size below the requested `limit`. Only falls back to offset pagination
-    when `_links` is completely absent.
+    Returns None ONLY on a genuine end of pagination. Raises ValueError if `_links.next` is
+    cross-origin, malformed, or points back to `current_url` so partial crawls can never be
+    mistaken for a complete space export.
     """
     links = payload.get("_links")
     base_parsed = urlparse(base_url)
 
     if isinstance(links, dict) and links:
-        next_rel = str(links.get("next") or "").strip()
-        if not next_rel:
+        raw_next = links.get("next")
+        if raw_next is None or (isinstance(raw_next, str) and not raw_next.strip()):
             return None
+        if not isinstance(raw_next, str):
+            raise ValueError("Invalid non-string Confluence _links.next value.")
+        next_rel = raw_next.strip()
         if next_rel.startswith(("http://", "https://")):
             candidate = next_rel
         else:
@@ -320,11 +323,14 @@ def resolve_next_page_url(
                 candidate = f"{link_base}/{next_rel.lstrip('/')}"
         cand_parsed = urlparse(candidate)
         if (cand_parsed.scheme, cand_parsed.netloc) != (base_parsed.scheme, base_parsed.netloc):
-            logger.warning("Refusing cross-origin Confluence pagination link: %s", candidate)
-            return None
-        return None if candidate == current_url else candidate
+            raise ValueError(f"Refusing cross-origin Confluence pagination link: {candidate}")
+        if candidate == current_url:
+            raise ValueError(f"Confluence pagination loop detected (next link equals current URL): {candidate}")
+        return candidate
 
-    results = payload.get("results") or []
+    results = payload.get("results")
+    if not isinstance(results, list):
+        raise ValueError("Confluence response payload is missing a valid 'results' list.")
     if len(results) < fallback_limit:
         return None
     next_start = fallback_start + len(results)
@@ -380,6 +386,60 @@ def reconcile_export_dir(
     return len(rendered_by_id)
 
 
+def crawl_confluence_pages(
+    get_page_fn: Callable[[str], Any],
+    base_url: str = WIKI_BASE_URL,
+    space_key: str = WIKI_SPACE_KEY,
+    limit: int = 50,
+) -> list[dict[str, Any]]:
+    """Follow Confluence REST API pagination until genuine end-of-results.
+
+    Raises RuntimeError on HTTP error, missing/non-list `results`, cross-origin `_links.next`,
+    or any repeated pagination URL so incomplete crawls never delete valid exported pages.
+    """
+    all_pages: list[dict[str, Any]] = []
+    start = 0
+    endpoint: str | None = (
+        f"{base_url.rstrip('/')}/rest/api/content"
+        f"?spaceKey={space_key}&type=page&expand=body.view&start={start}&limit={limit}"
+    )
+    seen_endpoints: set[str] = set()
+    while endpoint:
+        if endpoint in seen_endpoints:
+            raise RuntimeError(f"Confluence pagination loop detected on repeated URL: {endpoint}")
+        seen_endpoints.add(endpoint)
+
+        resp = get_page_fn(endpoint)
+        status = getattr(resp, "status", None)
+        if status in (401, 403):
+            notify_windows("Lab Wiki Sync", "Session expired — run sync_wiki.py --login")
+            raise RuntimeError("Confluence session expired (HTTP 401/403). Re-run with --login.")
+        if not getattr(resp, "ok", False):
+            raise RuntimeError(f"Confluence API returned HTTP {status}")
+
+        payload = resp.json()
+        if not isinstance(payload, dict) or not isinstance(payload.get("results"), list):
+            raise RuntimeError("Confluence API response missing a valid 'results' list; aborting sync.")
+        results = payload["results"]
+        if any(not isinstance(item, dict) for item in results):
+            raise RuntimeError("Confluence API 'results' contains a non-object entry; aborting sync.")
+        all_pages.extend(results)
+
+        try:
+            endpoint = resolve_next_page_url(
+                base_url,
+                payload,
+                current_url=endpoint,
+                fallback_limit=limit,
+                fallback_start=start,
+                space_key=space_key,
+            )
+        except ValueError as exc:
+            raise RuntimeError(str(exc)) from exc
+        start += len(results)
+    return all_pages
+
+
 def _fetch_all_confluence_pages(
     auth_state_file: Path = AUTH_STATE_FILE,
     base_url: str = WIKI_BASE_URL,
@@ -393,58 +453,46 @@ def _fetch_all_confluence_pages(
             f"Missing {auth_state_file}. Run `python sync_wiki.py --login` first to authenticate."
         )
 
-    all_pages: list[dict[str, Any]] = []
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         try:
             context = browser.new_context(storage_state=str(auth_state_file))
-            api = context.request
-            start = 0
-            endpoint: str | None = (
-                f"{base_url.rstrip('/')}/rest/api/content"
-                f"?spaceKey={space_key}&type=page&expand=body.view&start={start}&limit={limit}"
+            return crawl_confluence_pages(
+                context.request.get,
+                base_url=base_url,
+                space_key=space_key,
+                limit=limit,
             )
-            seen_endpoints: set[str] = set()
-            while endpoint:
-                if endpoint in seen_endpoints:
-                    logger.warning("Stopping Confluence pagination on repeated URL: %s", endpoint)
-                    break
-                seen_endpoints.add(endpoint)
-
-                resp = api.get(endpoint)
-                if resp.status in (401, 403):
-                    notify_windows("Lab Wiki Sync", "Session expired — run sync_wiki.py --login")
-                    raise RuntimeError("Confluence session expired (HTTP 401/403). Re-run with --login.")
-                if not resp.ok:
-                    raise RuntimeError(f"Confluence API returned HTTP {resp.status}")
-                payload: dict[str, Any] = resp.json()
-                results = payload.get("results") or []
-                all_pages.extend(results)
-                endpoint = resolve_next_page_url(
-                    base_url,
-                    payload,
-                    current_url=endpoint,
-                    fallback_limit=limit,
-                    fallback_start=start,
-                    space_key=space_key,
-                )
-                start += len(results)
         finally:
             browser.close()
-    return all_pages
 
 
 def sync_space(
     export_dir: Path | None = None,
     fetch_pages_fn: Callable[[], Sequence[dict[str, Any]]] | None = None,
+    get_page_fn: Callable[[str], Any] | None = None,
     reindex_fn: Callable[[], bool] | None = None,
     run_reindex: bool = True,
+    base_url: str = WIKI_BASE_URL,
+    space_key: str = WIKI_SPACE_KEY,
+    limit: int = 50,
 ) -> int:
     """Crawl Confluence completely before reconciling export_dir, then propagate reindex failures."""
     target_dir = WIKI_EXPORT_DIR if export_dir is None else Path(export_dir)
-    pages = (fetch_pages_fn or _fetch_all_confluence_pages)()
-    exported = reconcile_export_dir(target_dir, pages)
-    logger.info("Exported %d pages from space %s into %s", exported, WIKI_SPACE_KEY, target_dir)
+    if get_page_fn is not None:
+        pages: Sequence[dict[str, Any]] = crawl_confluence_pages(
+            get_page_fn,
+            base_url=base_url,
+            space_key=space_key,
+            limit=limit,
+        )
+    elif fetch_pages_fn is not None:
+        pages = fetch_pages_fn()
+    else:
+        pages = _fetch_all_confluence_pages(base_url=base_url, space_key=space_key, limit=limit)
+
+    exported = reconcile_export_dir(target_dir, pages, base_url=base_url)
+    logger.info("Exported %d pages from space %s into %s", exported, space_key, target_dir)
     if run_reindex:
         ok = (reindex_fn or trigger_reindex)()
         if not ok:
