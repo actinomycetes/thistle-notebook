@@ -470,6 +470,17 @@ def _wiki_url(base_url: str, link: str) -> str:
     return target
 
 
+class AttachmentTooLarge(ValueError):
+    pass
+
+
+def _over_limit(size):
+    try:
+        return int(size) > MAX_BYTES
+    except (TypeError, ValueError):
+        return False
+
+
 def _download_attachment(api, url: str, base_url: str) -> bytes:
     for _ in range(6):
         response = api.get(url, max_redirects=0)
@@ -478,13 +489,23 @@ def _download_attachment(api, url: str, base_url: str) -> bytes:
                 location = response.headers.get("location")
                 if not location:
                     raise RuntimeError("Attachment redirect has no destination")
-                url = _wiki_url(base_url, urljoin(url, location))
+                try:
+                    url = _wiki_url(base_url, urljoin(url, location))
+                except ValueError as exc:
+                    raise RuntimeError("External attachment redirect; check the saved wiki login.") from exc
                 continue
+            if response.status in (401, 403):
+                notify_windows("Lab Wiki Sync", "Attachment access denied — check access and saved login")
             if not response.ok:
                 raise RuntimeError(f"Attachment download returned HTTP {response.status}")
-            if int(response.headers.get("content-length", 0)) > MAX_BYTES:
-                raise ValueError("Attachment exceeds the download limit")
-            return response.body()
+            if "text/html" in response.headers.get("content-type", "").lower():
+                raise RuntimeError("Expected a document but received HTML; check the saved wiki login.")
+            if _over_limit(response.headers.get("content-length")):
+                raise AttachmentTooLarge()
+            body = response.body()
+            if len(body) > MAX_BYTES:
+                raise AttachmentTooLarge()
+            return body
         finally:
             response.dispose()
     raise RuntimeError("Too many attachment redirects")
@@ -509,13 +530,19 @@ def crawl_with_attachments(api, base_url: str, space_key: str, limit: int):
             if not re.fullmatch(r"[A-Za-z0-9_-]+", attachment_id):
                 raise ValueError("Invalid Confluence attachment ID")
             size = (item.get("extensions") or {}).get("fileSize")
-            if size is not None and int(size) > MAX_BYTES:
-                raise ValueError(f"Attachment {attachment_id} exceeds the download limit")
             link = _wiki_url(base_url, item["_links"]["download"])
             try:
-                text = extract_sections(filename, _download_attachment(api, link, base_url))
+                if _over_limit(size):
+                    raise AttachmentTooLarge()
+                content = _download_attachment(api, link, base_url)
+            except AttachmentTooLarge:
+                logger.warning("Skipping oversized attachment %s (%s)", attachment_id, filename)
+                continue
+            try:
+                text = extract_sections(filename, content)
             except Exception as exc:
-                raise RuntimeError(f"Could not index attachment {attachment_id} ({filename})") from exc
+                logger.warning("Skipping unreadable attachment %s (%s): %s", attachment_id, filename, type(exc).__name__)
+                continue
             if text:
                 # Use the stable wiki page/preview link, never a signed download URL.
                 preview = urlencode({"pageId": page_id, "preview": f"/{page_id}/{attachment_id}/{filename}"})

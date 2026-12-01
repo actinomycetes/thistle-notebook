@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import shutil
 import subprocess
 from io import BytesIO
@@ -26,6 +27,7 @@ def _row(values, headers=()):
         column = get_column_letter(i + 1)
         if i < len(headers) and headers[i]:
             column += f" ({headers[i]})"
+        value = " ".join(str(value).splitlines())
         cells.append(f"{column}: {value}")
     return " | ".join(cells)
 
@@ -37,10 +39,25 @@ def _word(data):
     lines = []
     for block in Document(data).iter_inner_content():
         if isinstance(block, Table):
-            lines.extend(_row(cell.text for cell in row.cells) for row in block.rows)
+            lines.extend(_table_lines([cell.text for cell in row.cells] for row in block.rows))
         else:
             lines.append(block.text)
     yield "Document", "\n".join(lines)
+
+
+def _xls_row(sheet, row_index, datemode):
+    import xlrd
+
+    row = []
+    for cell in sheet.row(row_index):
+        value = cell.value
+        if cell.ctype == xlrd.XL_CELL_DATE:
+            when = xlrd.xldate_as_datetime(value, datemode)
+            value = when.date().isoformat() if when.time().isoformat() == "00:00:00" else when.isoformat(" ")
+        elif cell.ctype == xlrd.XL_CELL_NUMBER and value.is_integer():
+            value = int(value)
+        row.append(value)
+    return row
 
 
 def _sheets(data, suffix):
@@ -50,7 +67,7 @@ def _sheets(data, suffix):
         book = xlrd.open_workbook(file_contents=data.getvalue(), on_demand=True)
         try:
             for sheet in book.sheets():
-                yield sheet.name, (sheet.row_values(i) for i in range(sheet.nrows))
+                yield sheet.name, (_xls_row(sheet, i, book.datemode) for i in range(sheet.nrows))
         finally:
             book.release_resources()
     else:
@@ -65,16 +82,21 @@ def _sheets(data, suffix):
             book.close()
 
 
-def _sheet_text(rows):
+def _table_lines(rows, numbered=False):
     headers = ()
-    lines = []
+    single_header = ()
     for i, row in enumerate(rows, 1):
-        line = _row(row, headers)
-        if line:
-            lines.append(f"Row {i} | {line}")
-            if len(lines) == 1:
-                headers = tuple(v if isinstance(v, str) else "" for v in row)
-    return "\n".join(lines)
+        occupied = sum(v is not None and bool(str(v).strip()) for v in row)
+        line = _row(row, headers or (single_header if occupied == 1 else ()))
+        if not line:
+            continue
+        yield f"Row {i} | {line}" if numbered else line
+        if not headers:
+            labels = tuple("" if v is None else " ".join(str(v).split()) for v in row)
+            if occupied >= 2:
+                headers = labels
+            elif not single_header:
+                single_header = labels
 
 
 def _slides(data):
@@ -86,8 +108,7 @@ def _slides(data):
             if shape.shape_type == MSO_SHAPE_TYPE.GROUP:
                 yield from text(shape.shapes)
             elif shape.has_table:
-                for row in shape.table.rows:
-                    yield _row(cell.text for cell in row.cells)
+                yield from _table_lines([cell.text for cell in row.cells] for row in shape.table.rows)
             elif shape.has_text_frame:
                 yield shape.text
 
@@ -111,7 +132,7 @@ def _pdf_pages(data):
                 image_page = renderer[i]
                 try:
                     # Bound the rendered image even for large-format page sizes.
-                    scale = min(3, 3200 / max(image_page.get_size()))
+                    scale = min(3, 3200 / max(1, *image_page.get_size()))
                     bitmap = image_page.render(scale=scale)
                     try:
                         with BytesIO() as png:
@@ -120,7 +141,7 @@ def _pdf_pages(data):
                                 ["tesseract", "stdin", "stdout"], input=png.getvalue(),
                                 capture_output=True, timeout=90, check=True,
                             )
-                        text = result.stdout.decode("utf-8")
+                        text = result.stdout.decode("utf-8", errors="replace")
                     finally:
                         bitmap.close()
                 finally:
@@ -154,7 +175,7 @@ def extract_sections(filename, content):
         sections = _slides(data)
     elif suffix in {".xls", ".xlsx", ".xlsm"}:
         sections = (
-            (f"Worksheet {name}", _sheet_text(rows))
+            (f"Worksheet {name}", "\n".join(_table_lines(rows, numbered=True)))
             for name, rows in _sheets(data, suffix)
         )
     else:
@@ -167,7 +188,12 @@ def extract_sections(filename, content):
             path.write_bytes(content)
             result = subprocess.run([executable, str(path)], capture_output=True, timeout=90, check=True)
             sections = [("Document", result.stdout.decode("utf-8", errors="replace"))]
-    parts = [f"## {name}\n\n{body.strip()}" for name, body in sections if body.strip()]
+    parts = []
+    for name, body in sections:
+        if body.strip():
+            # Section headings come from the converter; preserve heading-like source lines as text.
+            content = re.sub(r"(?m)^(?=#{1,6}\s)", lambda _: "\\", "\n".join(body.strip().splitlines()))
+            parts.append(f"## {' '.join(name.split())}\n\n{content}")
     if not parts:
         logging.getLogger(__name__).warning("Attachment has no extractable text: %s", filename)
     return "\n\n".join(parts)

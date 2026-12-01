@@ -8,12 +8,16 @@ import unittest
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlparse
 
-from docx import Document
-from openpyxl import Workbook
-from pptx import Presentation
-from pptx.util import Inches
-from pypdf import PdfWriter
-from pypdf.generic import DictionaryObject, DecodedStreamObject, NameObject
+try:
+    from docx import Document
+    from openpyxl import Workbook
+    from pptx import Presentation
+    from pptx.util import Inches
+    from pypdf import PdfWriter
+    from pypdf.generic import DictionaryObject, DecodedStreamObject, NameObject
+    readers_installed = True
+except ImportError:
+    readers_installed = False
 
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -80,6 +84,7 @@ class Wiki:
         raise AssertionError(url)
 
 
+@unittest.skipUnless(readers_installed, "Install the backend document readers to test attachments")
 class AttachmentTests(unittest.TestCase):
     def test_word_and_powerpoint_text_and_tables(self):
         doc = Document()
@@ -94,6 +99,32 @@ class AttachmentTests(unittest.TestCase):
         text = extract_sections("Schedule.pptx", saved(slides))
         self.assertIn("## Slide 2\n\nBreakout", text)
         self.assertIn("A: Room B", text)
+
+    def test_banner_numeric_headers_and_multiline_cells(self):
+        book = Workbook()
+        sheet = book.active
+        sheet.append(["Office calendar"])
+        sheet.append(["Room", 0, 24])
+        sheet.append(["A", 0, "Evening\nmeeting"])
+        text = extract_sections("hours.xlsx", saved(book))
+        self.assertIn("A (Room): A | B (0): 0 | C (24): Evening meeting", text)
+
+    def test_attachment_heading_and_repeated_word_table_headers(self):
+        doc = Document()
+        doc.add_paragraph("## Notes")
+        table = doc.add_table(rows=2, cols=2)
+        for row, values in zip(table.rows, [("Day", "Room"), ("Monday", "West")]):
+            for cell, value in zip(row.cells, values):
+                cell.text = value
+        chunks = rag.parse_and_chunk_markdown(extract_sections("Calendar.docx", saved(doc)))
+        self.assertEqual([chunk["section"] for chunk in chunks], ["Document"])
+        self.assertIn("B (Room): West", chunks[0]["text"])
+
+    def test_unreadable_attachment_allows_page_sync(self):
+        wiki = Wiki()
+        wiki.files["Schedule.xlsx"] = b"invalid office file"
+        docs = sync.crawl_with_attachments(wiki, wiki.base, "CAL", 1)
+        self.assertEqual([item["id"] for item in docs], ["1"])
 
     def test_pdf_pages(self):
         pdf = PdfWriter()

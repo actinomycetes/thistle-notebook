@@ -45,7 +45,7 @@ Each sync lists attachments on every page, follows pagination, and extracts supp
 | PowerPoint (.pptx) | Slide text, grouped shapes and tables, with slide numbers. |
 | Older Word (.doc) and PowerPoint (.ppt) | Install `antiword` and `catppt` respectively on the sync host's PATH for plain-text extraction. |
 
-Downloads use the existing authenticated wiki session and same-origin links. A failed listing, download or supported-file parse stops sync before reconciliation so the previous export remains available. Unsupported extensions are ignored. Image-only pages without OCR output are logged. Files over 64 MiB and Office packages over 256 MiB expanded exceed the extractor limits. A completed sync removes text for deleted attachments and replaces earlier versions.
+Downloads use the existing authenticated wiki session and same-origin links. A failed listing or network download stops sync before reconciliation, preserving the previous export. An oversized or unreadable attachment is logged and omitted from the refreshed index. Other pages and files still sync. Unsupported extensions are ignored. Image-only pages without OCR output are logged. Files over 64 MiB and Office packages over 256 MiB expanded exceed the extractor limits. A completed sync removes text for deleted attachments and replaces earlier versions.
 
 ## Security Notes
 
