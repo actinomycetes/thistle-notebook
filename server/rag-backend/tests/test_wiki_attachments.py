@@ -1,0 +1,182 @@
+"""Generated office documents and a fake Confluence session exercise the attachment sync path."""
+
+import asyncio
+from io import BytesIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+from urllib.parse import parse_qs, urlparse
+
+try:
+    from docx import Document
+    from openpyxl import Workbook
+    from pptx import Presentation
+    from pptx.util import Inches
+    from pypdf import PdfWriter
+    from pypdf.generic import DictionaryObject, DecodedStreamObject, NameObject
+    readers_installed = True
+except ImportError:
+    readers_installed = False
+
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import rag_server as rag
+import sync_wiki as sync
+from wiki_attachments import extract_sections
+
+
+def saved(document):
+    data = BytesIO()
+    document.save(data)
+    return data.getvalue()
+
+
+def workbook():
+    book = Workbook()
+    book.active.title = "Summary"
+    book.active.append(["Schedule"])
+    sheet = book.create_sheet("Week two")
+    sheet.append(["Day", "Room"])
+    sheet.append(["Friday", "Marigold"])
+    return saved(book)
+
+
+class Response:
+    def __init__(self, payload, status=200):
+        self.payload = payload
+        self.status = status
+        self.ok = status == 200
+        self.headers = {}
+
+    def json(self):
+        return self.payload
+
+    def body(self):
+        return self.payload
+
+    def dispose(self):
+        pass
+
+
+class Wiki:
+    base = "https://example.invalid/wiki"
+
+    def __init__(self):
+        self.files = {"Schedule.xlsx": workbook()}
+        self.fail_download = False
+        self.visited = []
+
+    def get(self, url, *, max_redirects):
+        self.visited.append(url)
+        parsed = urlparse(url)
+        if parsed.path.endswith("/rest/api/content"):
+            return Response({"results": [{"id": "1", "title": "Office calendar", "body_html": "Meetings"}], "_links": {"self": url}})
+        if parsed.path.endswith("/child/attachment"):
+            start = int(parse_qs(parsed.query)["start"][0])
+            files = list(self.files)
+            # No _links metadata: the second request must stay on the attachment endpoint.
+            rows = [{"id": "21", "title": name, "_links": {"download": "/wiki/download/21"}}
+                    for name in files[start:start+1]]
+            return Response({"results": rows})
+        if parsed.path.endswith("/download/21"):
+            return Response(self.files["Schedule.xlsx"], 503 if self.fail_download else 200)
+        raise AssertionError(url)
+
+
+@unittest.skipUnless(readers_installed, "Install the backend document readers to test attachments")
+class AttachmentTests(unittest.TestCase):
+    def test_word_and_powerpoint_text_and_tables(self):
+        doc = Document()
+        doc.add_paragraph("Quarterly calendar")
+        doc.add_table(rows=1, cols=1).cell(0, 0).text = "Monday"
+        self.assertIn("A: Monday", extract_sections("Schedule.DOCX", saved(doc)))
+        slides = Presentation()
+        for title in ["Summary", "Breakout"]:
+            slide = slides.slides.add_slide(slides.slide_layouts[5])
+            slide.shapes.title.text = title
+        slide.shapes.add_table(1, 1, Inches(1), Inches(1), Inches(1), Inches(1)).table.cell(0, 0).text = "Room B"
+        text = extract_sections("Schedule.pptx", saved(slides))
+        self.assertIn("## Slide 2\n\nBreakout", text)
+        self.assertIn("A: Room B", text)
+
+    def test_banner_numeric_headers_and_multiline_cells(self):
+        book = Workbook()
+        sheet = book.active
+        sheet.append(["Office calendar"])
+        sheet.append(["Room", 0, 24])
+        sheet.append(["A", 0, "Evening\nmeeting"])
+        text = extract_sections("hours.xlsx", saved(book))
+        self.assertIn("A (Room): A | B (0): 0 | C (24): Evening meeting", text)
+
+    def test_attachment_heading_and_repeated_word_table_headers(self):
+        doc = Document()
+        doc.add_paragraph("## Notes")
+        table = doc.add_table(rows=2, cols=2)
+        for row, values in zip(table.rows, [("Day", "Room"), ("Monday", "West")]):
+            for cell, value in zip(row.cells, values):
+                cell.text = value
+        chunks = rag.parse_and_chunk_markdown(extract_sections("Calendar.docx", saved(doc)))
+        self.assertEqual([chunk["section"] for chunk in chunks], ["Document"])
+        self.assertIn("B (Room): West", chunks[0]["text"])
+
+    def test_unreadable_attachment_allows_page_sync(self):
+        wiki = Wiki()
+        wiki.files["Schedule.xlsx"] = b"invalid office file"
+        docs = sync.crawl_with_attachments(wiki, wiki.base, "CAL", 1)
+        self.assertEqual([item["id"] for item in docs], ["1"])
+
+    def test_pdf_pages(self):
+        pdf = PdfWriter()
+        font = DictionaryObject({NameObject("/Type"): NameObject("/Font"), NameObject("/Subtype"): NameObject("/Type1"),
+                                 NameObject("/BaseFont"): NameObject("/Helvetica")})
+        for label in ("Monday", "Friday"):
+            page = pdf.add_blank_page(200, 200)
+            page[NameObject("/Resources")] = DictionaryObject({NameObject("/Font"): DictionaryObject({NameObject("/F1"): font})})
+            stream = DecodedStreamObject()
+            stream.set_data(f"BT /F1 12 Tf 12 100 Td ({label}) Tj ET".encode())
+            page[NameObject("/Contents")] = stream
+        data = BytesIO()
+        pdf.write(data)
+        self.assertIn("## Page 2\n\nFriday", extract_sections("Week.pdf", data.getvalue()))
+
+    def test_sync_retrieval_and_both_chat_providers(self):
+        wiki = Wiki()
+
+        async def embed(texts):
+            return [[1., 0.] if "Marigold" in text else [0., 1.] for text in texts]
+
+        async def run(index):
+            await index.build(embed_fn=embed)
+            async def search(query, top_k):
+                return await index.search(query, top_k=top_k, embed_fn=embed)
+
+            async def model(messages, **options):
+                self.assertIn("B (Room): Marigold", messages[0]["content"])
+                yield "Room confirmed"
+
+            for provider in ("local", "elm"):
+                req = rag.ChatRequest(query="Marigold", top_k=1, provider=provider, elm_api_key="test-only")
+                with patch.object(rag.rag_index, "search", search), patch.object(rag, "stream_" + ("ollama" if provider == "local" else "elm"), model):
+                    response = await rag.chat(req)
+                    events = "".join([part async for part in response.body_iterator])
+                    self.assertIn("Worksheet Week two", events)
+                    self.assertIn("Schedule.xlsx", events)
+                    self.assertIn("preview=", events)
+                    self.assertIn("Room confirmed", events)
+
+        with TemporaryDirectory() as tmp:
+            export = Path(tmp) / "export"
+            def sync_now():
+                return sync.sync_space(export, lambda: sync.crawl_with_attachments(wiki, wiki.base, "CAL", 1),
+                                       run_reindex=False, base_url=wiki.base)
+            self.assertEqual(sync_now(), 2)
+            asyncio.run(run(rag.HybridIndex(Path(tmp) / "index", export)))
+            before = {f.name: f.read_bytes() for f in export.iterdir()}
+            wiki.fail_download = True
+            with self.assertRaises(RuntimeError):
+                sync_now()
+            self.assertEqual(before, {f.name: f.read_bytes() for f in export.iterdir()})
+            wiki.files.clear()
+            self.assertEqual(sync_now(), 1)
+            self.assertFalse(list(export.glob("attachment-*.md")))

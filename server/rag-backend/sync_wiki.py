@@ -17,7 +17,9 @@ import sys
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Callable, Sequence
-from urllib.parse import urljoin, urlparse
+from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlparse
+
+from wiki_attachments import MAX_BYTES, SUPPORTED, extract_sections
 
 try:
     from bs4 import BeautifulSoup
@@ -206,8 +208,11 @@ def linearize_html_tables(html: str) -> str:
 
 
 def render_page_markdown(title: str, page_id: str, url: str, body_html: str) -> str:
+    return render_markdown(title, page_id, url, linearize_html_tables(body_html))
+
+
+def render_markdown(title: str, page_id: str, url: str, body_md: str) -> str:
     clean_title = (title or "Untitled").replace('"', "'").replace("\n", " ").strip()
-    body_md = linearize_html_tables(body_html)
     return (
         "---\n"
         f'title: "{clean_title}"\n'
@@ -312,7 +317,9 @@ def resolve_next_page_url(
         if not isinstance(raw_next, str):
             raise ValueError("Invalid non-string Confluence _links.next value.")
         next_rel = raw_next.strip()
-        if next_rel.startswith(("http://", "https://")):
+        if next_rel.startswith("?"):
+            candidate = urljoin(current_url, next_rel)
+        elif next_rel.startswith(("http://", "https://")):
             candidate = next_rel
         else:
             link_base = str(links.get("base") or base_url).rstrip("/")
@@ -334,10 +341,10 @@ def resolve_next_page_url(
     if len(results) < fallback_limit:
         return None
     next_start = fallback_start + len(results)
-    return (
-        f"{base_url.rstrip('/')}/rest/api/content"
-        f"?spaceKey={space_key}&type=page&expand=body.view&start={next_start}&limit={fallback_limit}"
-    )
+    current = urlparse(current_url)
+    query = dict(parse_qsl(current.query))
+    query.update(start=str(next_start), limit=str(fallback_limit))
+    return current._replace(query=urlencode(query)).geturl()
 
 
 def reconcile_export_dir(
@@ -364,7 +371,10 @@ def reconcile_export_dir(
             else (((item.get("body") or {}).get("view") or {}).get("value", ""))
         )
         fname = safe_filename(title, page_id)
-        md_content = render_page_markdown(title, page_id, page_url, body_html)
+        if "attachment_text" in item:
+            md_content = render_markdown(title, page_id, page_url, item["attachment_text"])
+        else:
+            md_content = render_page_markdown(title, page_id, page_url, body_html)
         key = page_id or fname
         rendered_by_id[key] = (fname, md_content)
 
@@ -391,6 +401,7 @@ def crawl_confluence_pages(
     base_url: str = WIKI_BASE_URL,
     space_key: str = WIKI_SPACE_KEY,
     limit: int = 50,
+    collection_url: str | None = None,
 ) -> list[dict[str, Any]]:
     """Follow Confluence REST API pagination until genuine end-of-results.
 
@@ -399,7 +410,7 @@ def crawl_confluence_pages(
     """
     all_pages: list[dict[str, Any]] = []
     start = 0
-    endpoint: str | None = (
+    endpoint: str | None = collection_url or (
         f"{base_url.rstrip('/')}/rest/api/content"
         f"?spaceKey={space_key}&type=page&expand=body.view&start={start}&limit={limit}"
     )
@@ -417,7 +428,12 @@ def crawl_confluence_pages(
         if not getattr(resp, "ok", False):
             raise RuntimeError(f"Confluence API returned HTTP {status}")
 
-        payload = resp.json()
+        try:
+            payload = resp.json()
+        finally:
+            dispose = getattr(resp, "dispose", None)
+            if dispose:
+                dispose()
         if not isinstance(payload, dict) or not isinstance(payload.get("results"), list):
             raise RuntimeError("Confluence API response missing a valid 'results' list; aborting sync.")
         results = payload["results"]
@@ -440,6 +456,105 @@ def crawl_confluence_pages(
     return all_pages
 
 
+def _wiki_url(base_url: str, link: str) -> str:
+    if not link:
+        raise ValueError("Missing attachment download link")
+    base = urlparse(base_url)
+    if base.path.rstrip("/") and link.startswith(base.path.rstrip("/") + "/"):
+        target = urljoin(base_url, link)
+    else:
+        target = urljoin(base_url.rstrip("/") + "/", link if link.startswith("//") else link.lstrip("/"))
+    parsed = urlparse(target)
+    if (parsed.scheme, parsed.netloc) != (base.scheme, base.netloc):
+        raise ValueError("Attachment link leaves the configured wiki origin")
+    return target
+
+
+class AttachmentTooLarge(ValueError):
+    pass
+
+
+def _over_limit(size):
+    try:
+        return int(size) > MAX_BYTES
+    except (TypeError, ValueError):
+        return False
+
+
+def _download_attachment(api, url: str, base_url: str) -> bytes:
+    for _ in range(6):
+        response = api.get(url, max_redirects=0)
+        try:
+            if response.status in (301, 302, 303, 307, 308):
+                location = response.headers.get("location")
+                if not location:
+                    raise RuntimeError("Attachment redirect has no destination")
+                try:
+                    url = _wiki_url(base_url, urljoin(url, location))
+                except ValueError as exc:
+                    raise RuntimeError("External attachment redirect; check the saved wiki login.") from exc
+                continue
+            if response.status in (401, 403):
+                notify_windows("Lab Wiki Sync", "Attachment access denied — check access and saved login")
+            if not response.ok:
+                raise RuntimeError(f"Attachment download returned HTTP {response.status}")
+            if "text/html" in response.headers.get("content-type", "").lower():
+                raise RuntimeError("Expected a document but received HTML; check the saved wiki login.")
+            if _over_limit(response.headers.get("content-length")):
+                raise AttachmentTooLarge()
+            body = response.body()
+            if len(body) > MAX_BYTES:
+                raise AttachmentTooLarge()
+            return body
+        finally:
+            response.dispose()
+    raise RuntimeError("Too many attachment redirects")
+
+
+def crawl_with_attachments(api, base_url: str, space_key: str, limit: int):
+    def get_listing(url):
+        return api.get(url, max_redirects=0)
+
+    pages = crawl_confluence_pages(get_listing, base_url, space_key, limit)
+    documents = list(pages)
+    for page in pages:
+        page_id = str(page["id"])
+        parent = f"{base_url.rstrip('/')}/rest/api/content/{quote(page_id, safe='')}"
+        listing = f"{parent}/child/attachment?start=0&limit={limit}"
+        attachments = crawl_confluence_pages(get_listing, base_url, space_key, limit, listing)
+        for item in attachments:
+            filename = item["title"]
+            if Path(filename).suffix.lower() not in SUPPORTED:
+                continue
+            attachment_id = str(item["id"])
+            if not re.fullmatch(r"[A-Za-z0-9_-]+", attachment_id):
+                raise ValueError("Invalid Confluence attachment ID")
+            size = (item.get("extensions") or {}).get("fileSize")
+            link = _wiki_url(base_url, item["_links"]["download"])
+            try:
+                if _over_limit(size):
+                    raise AttachmentTooLarge()
+                content = _download_attachment(api, link, base_url)
+            except AttachmentTooLarge:
+                logger.warning("Skipping oversized attachment %s (%s)", attachment_id, filename)
+                continue
+            try:
+                text = extract_sections(filename, content)
+            except Exception as exc:
+                logger.warning("Skipping unreadable attachment %s (%s): %s", attachment_id, filename, type(exc).__name__)
+                continue
+            if text:
+                # Use the stable wiki page/preview link, never a signed download URL.
+                preview = urlencode({"pageId": page_id, "preview": f"/{page_id}/{attachment_id}/{filename}"})
+                documents.append({
+                    "id": f"attachment-{attachment_id}",
+                    "title": f"{page['title']} — {filename}",
+                    "url": f"{base_url.rstrip('/')}/pages/viewpage.action?{preview}",
+                    "attachment_text": text,
+                })
+    return documents
+
+
 def _fetch_all_confluence_pages(
     auth_state_file: Path = AUTH_STATE_FILE,
     base_url: str = WIKI_BASE_URL,
@@ -457,8 +572,8 @@ def _fetch_all_confluence_pages(
         browser = p.chromium.launch(headless=True)
         try:
             context = browser.new_context(storage_state=str(auth_state_file))
-            return crawl_confluence_pages(
-                context.request.get,
+            return crawl_with_attachments(
+                context.request,
                 base_url=base_url,
                 space_key=space_key,
                 limit=limit,
@@ -492,7 +607,7 @@ def sync_space(
         pages = _fetch_all_confluence_pages(base_url=base_url, space_key=space_key, limit=limit)
 
     exported = reconcile_export_dir(target_dir, pages, base_url=base_url)
-    logger.info("Exported %d pages from space %s into %s", exported, space_key, target_dir)
+    logger.info("Exported %d documents from space %s into %s", exported, space_key, target_dir)
     if run_reindex:
         ok = (reindex_fn or trigger_reindex)()
         if not ok:
