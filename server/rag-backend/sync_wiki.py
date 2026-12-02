@@ -19,8 +19,6 @@ from pathlib import Path
 from typing import Any, Callable, Sequence
 from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlparse
 
-from wiki_attachments import MAX_BYTES, SUPPORTED, extract_sections
-
 try:
     from bs4 import BeautifulSoup
 except ImportError:  # pragma: no cover - fallback parser used in stdlib-only unit tests
@@ -62,6 +60,9 @@ def resolve_env_file(base_dir: Path = BASE_DIR) -> Path:
 
 
 _load_dotenv_file(resolve_env_file())
+
+# The extractor reads its worksheet and document limits at import time.
+from wiki_attachments import MAX_BYTES, SUPPORTED, extract_sections
 
 WIKI_BASE_URL = os.getenv("WIKI_BASE_URL", "https://www.wiki.ed.ac.uk").rstrip("/")
 WIKI_SPACE_KEY = os.getenv("WIKI_SPACE_KEY", "TAG")
