@@ -111,7 +111,7 @@ function Wait-ReindexIdle {
     $unreachable = 0
     while ($true) {
         $resp = Get-ServerHealth -Url $Url -Token $Token
-        if ($resp) {
+        if ($resp -and $resp.status -eq "ok" -and $resp.reindexing -is [bool]) {
             $unreachable = 0
             if (-not $resp.reindexing) {
                 return $resp
@@ -121,8 +121,7 @@ function Wait-ReindexIdle {
             $unreachable++
             Write-SyncLog "WARN: Health check unreachable while waiting for reindex ($unreachable/$MaxUnreachablePolls)..."
             if ($unreachable -ge $MaxUnreachablePolls) {
-                Write-SyncLog "WARN: Proceeding after $MaxUnreachablePolls consecutive unreachable health checks."
-                return $null
+                throw "Reindex state unknown after $MaxUnreachablePolls health checks. Deferring sync."
             }
         }
         Start-Sleep -Seconds $PollSeconds
@@ -207,12 +206,8 @@ try {
         [void](Wait-ReindexIdle -Url $HealthUrl -Token $token -PollSeconds 30)
         Write-SyncLog "Previous indexing finished; proceeding directly to sync_wiki.py for newly added/updated files."
     } else {
-        $beforeRes = Invoke-Git -GitArgs @("rev-parse", "HEAD")
-        if ($beforeRes.ExitCode -ne 0) {
-            throw "git rev-parse HEAD failed: $($beforeRes.Output)"
-        }
-        $beforeHead = $beforeRes.Output
-
+        $markerPath = Join-Path $DataDir "deployed-revision.txt"
+        $deployedHead = if (Test-Path $markerPath) { [IO.File]::ReadAllText($markerPath).Trim() } else { "" }
         $updateOk = $true
         foreach ($gitCmd in @(
             @("fetch", "origin", "main"),
@@ -228,10 +223,14 @@ try {
         }
 
         $afterRes = Invoke-Git -GitArgs @("rev-parse", "HEAD")
-        $afterHead = if ($afterRes.ExitCode -eq 0) { $afterRes.Output } else { $beforeHead }
+        if ($afterRes.ExitCode -ne 0) { throw "Cannot identify checked-out revision." }
+        $afterHead = $afterRes.Output
+        if (-not $updateOk -and $afterHead -ne $deployedHead) {
+            throw "Update failed and the checked-out revision has no verified deployment. Deferring sync."
+        }
 
-        if ($updateOk -and ($beforeHead -ne $afterHead)) {
-            Write-SyncLog "Repo updated: $beforeHead -> $afterHead. Installing dependencies and restarting $ServerTaskName..."
+        if ($deployedHead -ne $afterHead) {
+            Write-SyncLog "Deploying $afterHead. Installing dependencies and restarting $ServerTaskName..."
 
             $reqFile = Join-Path $BackendDir "requirements.txt"
             $prevPref = $ErrorActionPreference
@@ -265,6 +264,7 @@ try {
                 $token = Read-LabToken -Path $tokenPath
             }
             $health = Wait-ServerHealth -Url $HealthUrl -Token $token -TimeoutSeconds $HealthTimeoutSeconds
+            [IO.File]::WriteAllText($markerPath, $afterHead)
             Write-SyncLog "Server healthy after update (indexed_chunks=$($health.indexed_chunks))."
         } elseif ($updateOk) {
             Write-SyncLog "Repo already up to date at $afterHead; skipping server restart."
