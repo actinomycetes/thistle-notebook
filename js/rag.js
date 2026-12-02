@@ -587,23 +587,29 @@ export function createWikiRag(ctx) {
     } catch { /* older servers without /api/models fall back gracefully */ }
   }
 
-  async function checkHealth(quiet = false) {
+  let healthTimer;
+  let healthRequest = 0;
+  async function checkHealth(quiet = false, poll = false) {
+    clearTimeout(healthTimer);
+    const request = ++healthRequest;
     const norm = normalizeServerUrl(cfg.serverUrl);
     if (!norm.ok) {
       setStatus('Not configured', 'err');
       return false;
     }
-    setStatus('Checking…');
+    if (!poll) setStatus('Checking…');
     try {
       const headers = {};
       if (cfg.token) headers.Authorization = `Bearer ${cfg.token}`;
       const res = await fetch(`${norm.url}/api/health`, { method: 'GET', headers });
+      if (request !== healthRequest) return false;
       if (!res.ok) {
         setStatus(res.status === 401 ? 'Unauthorized' : `Error ${res.status}`, 'err');
         if (!quiet) toast(`Lab Wiki RAG server returned HTTP ${res.status}`, true);
         return false;
       }
       const data = await res.json();
+      if (request !== healthRequest) return false;
       if (typeof data?.default_local_model === 'string' && data.default_local_model.trim()) {
         serverModels.defaultLocal = data.default_local_model.trim();
       }
@@ -620,9 +626,11 @@ export function createWikiRag(ctx) {
         'ok'
       );
       syncAllModelSelects();
-      await fetchServerModels(norm.url, headers);
+      if (reindexing && isOpen()) healthTimer = setTimeout(() => checkHealth(true, true), 15000);
+      if (!poll) await fetchServerModels(norm.url, headers);
       return true;
     } catch {
+      if (request !== healthRequest) return false;
       setStatus('Offline', 'err');
       if (!quiet) toast('Could not reach the Lab Wiki RAG server. Check the URL and network.', true);
       return false;
@@ -640,6 +648,8 @@ export function createWikiRag(ctx) {
   }
 
   function close() {
+    clearTimeout(healthTimer);
+    healthRequest++;
     drawer.classList.remove('open');
     drawer.setAttribute('aria-hidden', 'true');
     triggerBtn?.setAttribute('aria-expanded', 'false');
