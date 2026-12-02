@@ -268,6 +268,8 @@ function readPageSelection(drawerEl) {
 
 export const CUSTOM_MODEL_VALUE = '__custom__';
 
+// Plain-English labels for local Ollama chat models. Lookup normalizes a trailing ":latest"
+// tag to its base entry while buildModelOptions() keeps the raw Ollama tag as <option value>.
 const LOCAL_MODEL_DESCRIPTIONS = {
   'qwen2.5:7b': 'Faster — daily bench lookups',
   'qwen2.5:14b': 'Higher accuracy — complex tables & synthesis',
@@ -609,7 +611,14 @@ export function createWikiRag(ctx) {
         serverModels.defaultElm = data.default_elm_model.trim();
       }
       const chunks = Number(data?.indexed_chunks);
-      setStatus(Number.isFinite(chunks) ? `Connected (${chunks.toLocaleString()} chunks)` : 'Connected', 'ok');
+      const reindexing = data?.reindexing === true;
+      const reindexSuffix = reindexing ? ' · Reindexing…' : '';
+      setStatus(
+        Number.isFinite(chunks)
+          ? `Connected (${chunks.toLocaleString()} chunks${reindexSuffix})`
+          : (reindexing ? 'Connected (Reindexing…)' : 'Connected'),
+        'ok'
+      );
       syncAllModelSelects();
       await fetchServerModels(norm.url, headers);
       return true;

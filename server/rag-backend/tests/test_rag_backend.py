@@ -164,10 +164,30 @@ class SyncWikiTests(unittest.TestCase):
         self.assertEqual(escaped, "O''Brien''s $(calc)")
 
     def test_trigger_reindex_fails_closed_without_token(self) -> None:
-        self.assertFalse(sync_wiki.trigger_reindex(server_url="http://127.0.0.1:8000", token=""))
-        self.assertFalse(
-            sync_wiki.trigger_reindex(server_url="http://127.0.0.1:8000", token="replace-with-strong-lab-secret")
-        )
+        from unittest.mock import patch
+
+        with patch.object(sync_wiki, "LAB_TOKEN_FILE", Path("nonexistent_lab_token_file_for_test.txt")):
+            self.assertFalse(sync_wiki.trigger_reindex(server_url="http://127.0.0.1:8000", token=""))
+            self.assertFalse(
+                sync_wiki.trigger_reindex(server_url="http://127.0.0.1:8000", token="replace-with-strong-lab-secret")
+            )
+
+    def test_trigger_reindex_accepts_read_timeout_when_server_confirms_reindexing(self) -> None:
+        from unittest.mock import MagicMock, patch
+
+        if sync_wiki.httpx is None:
+            self.skipTest("httpx not installed")
+
+        health_reindexing = MagicMock()
+        health_reindexing.json.return_value = {"status": "ok", "reindexing": True}
+        health_idle = MagicMock()
+        health_idle.json.return_value = {"status": "ok", "reindexing": False}
+
+        with patch.object(sync_wiki.httpx, "post", side_effect=sync_wiki.httpx.ReadTimeout("timed out")):
+            with patch.object(sync_wiki.httpx, "get", return_value=health_reindexing):
+                self.assertTrue(sync_wiki.trigger_reindex(server_url="http://127.0.0.1:8000", token="valid-token"))
+            with patch.object(sync_wiki.httpx, "get", return_value=health_idle):
+                self.assertFalse(sync_wiki.trigger_reindex(server_url="http://127.0.0.1:8000", token="valid-token"))
 
     def test_resolve_next_page_url_follows_links_next_even_when_server_caps_limit(self) -> None:
         cur = "https://www.wiki.ed.ac.uk/rest/api/content?spaceKey=TAG&start=0&limit=50"

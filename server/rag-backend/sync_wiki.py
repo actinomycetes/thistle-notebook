@@ -272,6 +272,11 @@ def interactive_login() -> None:
 
 
 def trigger_reindex(server_url: str = RAG_SERVER_URL, token: str | None = None) -> bool:
+    """Trigger POST /api/reindex on the RAG server.
+
+    If the client hits ReadTimeout during a long attachment index build, verify via GET /api/health
+    whether the server is actively reindexing (`reindexing: true`) before treating it as a failure.
+    """
     lab_token = load_lab_token(env_token=token)
     if not lab_token:
         logger.warning("Skipping /api/reindex: LAB_ACCESS_TOKEN (or lab_token.txt) is not configured.")
@@ -279,15 +284,33 @@ def trigger_reindex(server_url: str = RAG_SERVER_URL, token: str | None = None) 
     if httpx is None:
         logger.warning("Skipping /api/reindex: httpx is not installed.")
         return False
+    base = server_url.rstrip("/")
+    headers = {"Authorization": f"Bearer {lab_token}"}
     try:
         res = httpx.post(
-            f"{server_url.rstrip('/')}/api/reindex",
-            headers={"Authorization": f"Bearer {lab_token}"},
+            f"{base}/api/reindex",
+            headers=headers,
             timeout=300.0,
         )
         res.raise_for_status()
         logger.info("Reindex succeeded: %s", res.json())
         return True
+    except httpx.ReadTimeout:
+        # A large initial or attachment reindex can legitimately exceed 300s while continuing
+        # cleanly on the server; confirm via /api/health rather than failing the sync task.
+        try:
+            health_res = httpx.get(f"{base}/api/health", headers=headers, timeout=10.0)
+            health_res.raise_for_status()
+            health_payload = health_res.json()
+            if isinstance(health_payload, dict) and health_payload.get("reindexing") is True:
+                logger.info(
+                    "POST /api/reindex exceeded 300s read timeout, but server confirmed reindexing is actively in progress."
+                )
+                return True
+        except Exception as health_exc:
+            logger.error("Failed to verify /api/health after /api/reindex timeout: %s", health_exc)
+        logger.error("Failed to trigger /api/reindex: timed out and server did not confirm active reindexing.")
+        return False
     except Exception as exc:
         logger.error("Failed to trigger /api/reindex: %s", exc)
         return False

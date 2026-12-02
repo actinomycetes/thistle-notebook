@@ -103,14 +103,28 @@ function Wait-ReindexIdle {
     param(
         [string]$Url,
         [string]$Token,
-        [int]$PollSeconds = 30
+        [int]$PollSeconds = 30,
+        [int]$MaxUnreachablePolls = 5
     )
+    # Require an explicit reindexing == false response before proceeding so a single transient
+    # 5s health-check hiccup while the server saves embeddings cannot prematurely end the wait.
+    $unreachable = 0
     while ($true) {
         $resp = Get-ServerHealth -Url $Url -Token $Token
-        if (-not $resp -or -not $resp.reindexing) {
-            return $resp
+        if ($resp) {
+            $unreachable = 0
+            if (-not $resp.reindexing) {
+                return $resp
+            }
+            Write-SyncLog "Indexing still in progress on $ServerTaskName (indexed_chunks=$($resp.indexed_chunks)); waiting ${PollSeconds}s..."
+        } else {
+            $unreachable++
+            Write-SyncLog "WARN: Health check unreachable while waiting for reindex ($unreachable/$MaxUnreachablePolls)..."
+            if ($unreachable -ge $MaxUnreachablePolls) {
+                Write-SyncLog "WARN: Proceeding after $MaxUnreachablePolls consecutive unreachable health checks."
+                return $null
+            }
         }
-        Write-SyncLog "Indexing still in progress on $ServerTaskName (indexed_chunks=$($resp.indexed_chunks)); waiting ${PollSeconds}s..."
         Start-Sleep -Seconds $PollSeconds
     }
 }
