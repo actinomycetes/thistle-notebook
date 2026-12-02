@@ -33,6 +33,7 @@ const ok = (c, m) => { log.push((c ? 'PASS ' : 'FAIL ') + m); if (!c) process.ex
     r.fulfill({ status: 404, json: {}, headers: cors });
   });
 
+  let reindexing = true;
   const ragRequests = [];
   let releaseDelayedChat = null;
   await ctx.route(`${RAG_ORIGIN}/**`, async r => {
@@ -49,7 +50,7 @@ const ok = (c, m) => { log.push((c ? 'PASS ' : 'FAIL ') + m); if (!c) process.ex
       return r.fulfill({ status: 401, json: { detail: 'Invalid lab access token.' }, headers: cors });
     }
     if (url.pathname === '/api/health') {
-      return r.fulfill({ json: { status: 'ok', indexed_chunks: 10797, default_local_model: 'qwen2.5:7b', default_elm_model: 'gpt-4o' }, headers: cors });
+      return r.fulfill({ json: { status: 'ok', reindexing, indexed_chunks: 10797, default_local_model: 'qwen2.5:7b', default_elm_model: 'gpt-4o' }, headers: cors });
     }
     if (url.pathname === '/api/models') {
       return r.fulfill({ json: { default_local_model: 'qwen2.5:7b', default_elm_model: 'gpt-4o', local_models: ['qwen2.5:7b', 'qwen2.5:14b', 'gemma4:12b', 'gemma4:26b', 'phi4:14b', 'phi4:latest', 'gemma4:latest'] }, headers: cors });
@@ -116,6 +117,10 @@ const ok = (c, m) => { log.push((c ? 'PASS ' : 'FAIL ') + m); if (!c) process.ex
   await page.click('#ragCfgSave');
   await page.waitForSelector('#wikiRagStatus.ok');
   ok((await page.textContent('#wikiRagStatus')).includes('10,797'), 'health check connects over CSP-allowed RAG origin and shows chunk count');
+  ok((await page.textContent('#wikiRagStatus')).includes('Reindexing'), 'active build appears in the drawer');
+  reindexing = false;
+  await page.waitForFunction(() => document.querySelector('#wikiRagStatus')?.textContent === 'Connected (10,797 chunks)');
+  ok(true, 'an open drawer refreshes the badge when the build finishes');
   const quickOpts = await page.$$eval('#wikiRagQuickModel option', els => els.map(o => ({ value: o.value, text: o.textContent })));
   ok(quickOpts.some(o => o.value === 'qwen2.5:7b' && o.text.includes('Faster') && o.text.includes('Server default')), 'quick model dropdown displays plain-English 7b description and Server default');
   ok(quickOpts.some(o => o.value === 'qwen2.5:14b' && o.text.includes('Higher accuracy')), 'quick model dropdown displays plain-English 14b description');

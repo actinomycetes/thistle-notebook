@@ -144,6 +144,9 @@ def _stream_chat_turn(
             elif etype == "done":
                 done_seen = True
 
+    if not done_seen and error_msg is None:
+        error_msg = "Stream ended before the completion event."
+
     total_s = time.perf_counter() - t0
     answer = "".join(tokens).strip()
     gen_s = max(0.001, total_s - (ttft if ttft is not None else total_s))

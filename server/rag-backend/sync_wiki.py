@@ -19,8 +19,6 @@ from pathlib import Path
 from typing import Any, Callable, Sequence
 from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlparse
 
-from wiki_attachments import MAX_BYTES, SUPPORTED, extract_sections
-
 try:
     from bs4 import BeautifulSoup
 except ImportError:  # pragma: no cover - fallback parser used in stdlib-only unit tests
@@ -62,6 +60,9 @@ def resolve_env_file(base_dir: Path = BASE_DIR) -> Path:
 
 
 _load_dotenv_file(resolve_env_file())
+
+# The extractor reads its worksheet and document limits at import time.
+from wiki_attachments import MAX_BYTES, SUPPORTED, extract_sections
 
 WIKI_BASE_URL = os.getenv("WIKI_BASE_URL", "https://www.wiki.ed.ac.uk").rstrip("/")
 WIKI_SPACE_KEY = os.getenv("WIKI_SPACE_KEY", "TAG")
@@ -272,11 +273,7 @@ def interactive_login() -> None:
 
 
 def trigger_reindex(server_url: str = RAG_SERVER_URL, token: str | None = None) -> bool:
-    """Trigger POST /api/reindex on the RAG server.
-
-    If the client hits ReadTimeout during a long attachment index build, verify via GET /api/health
-    whether the server is actively reindexing (`reindexing: true`) before treating it as a failure.
-    """
+    """Wait for the requested index build to finish and publish its result."""
     lab_token = load_lab_token(env_token=token)
     if not lab_token:
         logger.warning("Skipping /api/reindex: LAB_ACCESS_TOKEN (or lab_token.txt) is not configured.")
@@ -290,27 +287,15 @@ def trigger_reindex(server_url: str = RAG_SERVER_URL, token: str | None = None) 
         res = httpx.post(
             f"{base}/api/reindex",
             headers=headers,
-            timeout=300.0,
+            timeout=httpx.Timeout(30.0, read=12 * 60 * 60),
         )
         res.raise_for_status()
-        logger.info("Reindex succeeded: %s", res.json())
+        result = res.json()
+        if res.status_code != 200 or result.get("status") != "ok":
+            logger.error("Reindex did not return a completed build result.")
+            return False
+        logger.info("Reindex succeeded: %s", result)
         return True
-    except httpx.ReadTimeout:
-        # A large initial or attachment reindex can legitimately exceed 300s while continuing
-        # cleanly on the server; confirm via /api/health rather than failing the sync task.
-        try:
-            health_res = httpx.get(f"{base}/api/health", headers=headers, timeout=10.0)
-            health_res.raise_for_status()
-            health_payload = health_res.json()
-            if isinstance(health_payload, dict) and health_payload.get("reindexing") is True:
-                logger.info(
-                    "POST /api/reindex exceeded 300s read timeout, but server confirmed reindexing is actively in progress."
-                )
-                return True
-        except Exception as health_exc:
-            logger.error("Failed to verify /api/health after /api/reindex timeout: %s", health_exc)
-        logger.error("Failed to trigger /api/reindex: timed out and server did not confirm active reindexing.")
-        return False
     except Exception as exc:
         logger.error("Failed to trigger /api/reindex: %s", exc)
         return False
