@@ -172,22 +172,19 @@ class SyncWikiTests(unittest.TestCase):
                 sync_wiki.trigger_reindex(server_url="http://127.0.0.1:8000", token="replace-with-strong-lab-secret")
             )
 
-    def test_trigger_reindex_accepts_read_timeout_when_server_confirms_reindexing(self) -> None:
-        from unittest.mock import MagicMock, patch
+    def test_reindex_requires_completion_of_requested_build(self) -> None:
+        from unittest.mock import patch
 
-        if sync_wiki.httpx is None:
+        http = sync_wiki.httpx
+        if http is None:
             self.skipTest("httpx not installed")
-
-        health_reindexing = MagicMock()
-        health_reindexing.json.return_value = {"status": "ok", "reindexing": True}
-        health_idle = MagicMock()
-        health_idle.json.return_value = {"status": "ok", "reindexing": False}
-
-        with patch.object(sync_wiki.httpx, "post", side_effect=sync_wiki.httpx.ReadTimeout("timed out")):
-            with patch.object(sync_wiki.httpx, "get", return_value=health_reindexing):
-                self.assertTrue(sync_wiki.trigger_reindex(server_url="http://127.0.0.1:8000", token="valid-token"))
-            with patch.object(sync_wiki.httpx, "get", return_value=health_idle):
-                self.assertFalse(sync_wiki.trigger_reindex(server_url="http://127.0.0.1:8000", token="valid-token"))
+        url = "http://localhost:8000"
+        for status, expected in ((200, True), (202, False), (500, False)):
+            response = http.Response(status, json={"status": "ok"}, request=http.Request("POST", url))
+            with patch.object(http, "post", return_value=response):
+                self.assertEqual(sync_wiki.trigger_reindex(url, token="test-only"), expected)
+        with patch.object(http, "post", side_effect=http.ReadTimeout("fixture")):
+            self.assertFalse(sync_wiki.trigger_reindex(url, token="test-only"))
 
     def test_resolve_next_page_url_follows_links_next_even_when_server_caps_limit(self) -> None:
         cur = "https://www.wiki.ed.ac.uk/rest/api/content?spaceKey=TAG&start=0&limit=50"
