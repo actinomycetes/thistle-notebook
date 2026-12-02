@@ -954,6 +954,41 @@ class SyncReconciliationAndPersistenceTests(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_health_reports_reindexing_flag_during_build(self):
+        async def run():
+            with tempfile.TemporaryDirectory() as tmp:
+                export_dir = Path(tmp) / "export"
+                index_dir = Path(tmp) / "index"
+                export_dir.mkdir()
+                (export_dir / "1_Page.md").write_text("---\ntitle: Page\nid: 1\n---\nBody text.\n", encoding="utf-8")
+
+                idx = rag_server.HybridIndex(index_dir=index_dir, export_dir=export_dir)
+                started = asyncio.Event()
+                release = asyncio.Event()
+
+                async def slow_embed(texts: list[str]) -> list[list[float]]:
+                    started.set()
+                    await release.wait()
+                    return [[1.0, 0.0] for _ in texts]
+
+                from unittest.mock import patch
+
+                with patch.object(rag_server, "rag_index", idx):
+                    before = await rag_server.health(_auth=None)
+                    self.assertFalse(before["reindexing"])
+
+                    task = asyncio.create_task(idx.build(embed_fn=slow_embed))
+                    await started.wait()
+                    during = await rag_server.health(_auth=None)
+                    self.assertTrue(during["reindexing"])
+
+                    release.set()
+                    self.assertEqual(await task, 1)
+                    after = await rag_server.health(_auth=None)
+                    self.assertFalse(after["reindexing"])
+
+        asyncio.run(run())
+
 
 if __name__ == "__main__":
     unittest.main()

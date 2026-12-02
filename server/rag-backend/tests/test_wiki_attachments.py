@@ -180,3 +180,59 @@ class AttachmentTests(unittest.TestCase):
             wiki.files.clear()
             self.assertEqual(sync_now(), 1)
             self.assertFalse(list(export.glob("attachment-*.md")))
+
+    def test_large_omics_worksheet_is_summarized_while_small_sibling_stays_full(self):
+        import wiki_attachments as wa
+
+        book = Workbook()
+        summary = book.active
+        summary.title = "Cq Values"
+        summary.append(["Sample", "Target", "Cq"])
+        summary.append(["TT2_S3A2_7", "RPS13", 25.4])
+
+        omics = book.create_sheet("DEG Counts")
+        omics.append(["GeneID", "Log2FC", "Padj"])
+        for i in range(1, 35):
+            omics.append([f"GENE_{i:04d}", 1.5, 0.001])
+
+        wide = book.create_sheet("Amplification Values")
+        wide.append(["Cycle"] + [f"W{c}" for c in range(1, 12)])
+        for r in range(1, 16):
+            wide.append([r] + [12.345] * 11)
+
+        with patch.object(wa, "MAX_SHEET_ROWS", 15), \
+             patch.object(wa, "MAX_SHEET_COLS_FULL", 8), \
+             patch.object(wa, "MAX_SHEET_WIDE_ROWS", 10), \
+             patch.object(wa, "SUMMARY_PREVIEW_ROWS", 4):
+            text = extract_sections("HHV6B_DEG_and_qPCR.xlsx", saved(book))
+
+        # Small sibling sheet stays indexed in full.
+        self.assertIn("## Worksheet Cq Values", text)
+        self.assertIn("TT2_S3A2_7", text)
+        self.assertIn("25.4", text)
+
+        # Oversized omics sheet is condensed into a searchable dataset summary.
+        self.assertIn("## Worksheet DEG Counts", text)
+        self.assertIn("Dataset summary: large worksheet (35 non-empty rows", text)
+        self.assertIn("Columns: GeneID, Log2FC, Padj", text)
+        self.assertIn("GENE_0001", text)
+        self.assertNotIn("GENE_0030", text)
+        self.assertIn("remaining rows omitted", text)
+
+        # Wide numeric trace sheet is also condensed.
+        self.assertIn("## Worksheet Amplification Values", text)
+        self.assertIn("Dataset summary: large worksheet (16 non-empty rows, up to 12 populated columns", text)
+
+    def test_extracted_text_char_cap_truncates_cleanly(self):
+        import wiki_attachments as wa
+
+        doc = Document()
+        for i in range(40):
+            doc.add_paragraph(f"Paragraph {i}: " + ("A" * 80))
+
+        with patch.object(wa, "MAX_EXTRACTED_CHARS", 1200):
+            text = extract_sections("AbstractBook.docx", saved(doc))
+
+        self.assertIn("Paragraph 0:", text)
+        self.assertIn("Truncated at 1,200 characters", text)
+        self.assertLess(len(text), 1500)

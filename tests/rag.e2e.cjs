@@ -52,7 +52,7 @@ const ok = (c, m) => { log.push((c ? 'PASS ' : 'FAIL ') + m); if (!c) process.ex
       return r.fulfill({ json: { status: 'ok', indexed_chunks: 10797, default_local_model: 'qwen2.5:7b', default_elm_model: 'gpt-4o' }, headers: cors });
     }
     if (url.pathname === '/api/models') {
-      return r.fulfill({ json: { default_local_model: 'qwen2.5:7b', default_elm_model: 'gpt-4o', local_models: ['qwen2.5:7b', 'qwen2.5:14b'] }, headers: cors });
+      return r.fulfill({ json: { default_local_model: 'qwen2.5:7b', default_elm_model: 'gpt-4o', local_models: ['qwen2.5:7b', 'qwen2.5:14b', 'gemma4:12b', 'gemma4:26b', 'phi4:14b', 'phi4:latest', 'gemma4:latest'] }, headers: cors });
     }
     if (url.pathname === '/api/chat') {
       const body = JSON.parse(req.postData() || '{}');
@@ -119,6 +119,11 @@ const ok = (c, m) => { log.push((c ? 'PASS ' : 'FAIL ') + m); if (!c) process.ex
   const quickOpts = await page.$$eval('#wikiRagQuickModel option', els => els.map(o => ({ value: o.value, text: o.textContent })));
   ok(quickOpts.some(o => o.value === 'qwen2.5:7b' && o.text.includes('Faster') && o.text.includes('Server default')), 'quick model dropdown displays plain-English 7b description and Server default');
   ok(quickOpts.some(o => o.value === 'qwen2.5:14b' && o.text.includes('Higher accuracy')), 'quick model dropdown displays plain-English 14b description');
+  ok(quickOpts.some(o => o.value === 'gemma4:12b' && o.text === 'gemma4:12b (Balanced — strong structured extraction & long context)'), 'quick model dropdown displays gemma4:12b plain-English description');
+  ok(quickOpts.some(o => o.value === 'gemma4:26b' && o.text === 'gemma4:26b (MoE — 26B table accuracy at ~4B token speed)'), 'quick model dropdown displays gemma4:26b plain-English description');
+  ok(quickOpts.some(o => o.value === 'phi4:14b' && o.text === 'phi4:14b (STEM specialist — strict protocol & biology reasoning, 16K ctx)'), 'quick model dropdown displays phi4:14b plain-English description');
+  ok(quickOpts.some(o => o.value === 'phi4:latest' && o.text === 'phi4:latest (STEM specialist — strict protocol & biology reasoning, 16K ctx)'), 'quick model dropdown normalizes :latest suffix for phi4 while preserving raw option value');
+  ok(quickOpts.some(o => o.value === 'gemma4:latest' && o.text === 'gemma4:latest (Balanced — strong structured extraction & long context)'), 'quick model dropdown normalizes :latest suffix for gemma4 while preserving raw option value');
   await page.selectOption('#wikiRagQuickModel', 'qwen2.5:14b');
   const storedInLocal = await page.evaluate(() => localStorage.getItem('tn.wikiRagToken'));
   const storedInSession = await page.evaluate(() => sessionStorage.getItem('tn.wikiRagToken'));

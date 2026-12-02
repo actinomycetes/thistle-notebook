@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 import shutil
 import subprocess
@@ -14,6 +15,25 @@ from zipfile import ZipFile
 SUPPORTED = {".pdf", ".docx", ".xlsx", ".xlsm", ".xls", ".pptx", ".doc", ".ppt"}
 MAX_BYTES = 64 * 1024 * 1024
 MAX_EXPANDED = 256 * 1024 * 1024
+
+
+def _env_int(name: str, default: int, minimum: int = 1) -> int:
+    try:
+        return max(minimum, int(os.getenv(name, str(default))))
+    except ValueError:
+        return default
+
+
+# Large omics / instrument-trace worksheets are condensed into a searchable dataset summary
+# (sheet name, columns, row count, and sample rows) so users can still locate the file without
+# indexing hundreds of thousands of raw numeric rows.
+MAX_SHEET_ROWS = _env_int("MAX_ATTACHMENT_SHEET_ROWS", 2000)
+MAX_SHEET_CHARS = _env_int("MAX_ATTACHMENT_SHEET_CHARS", 600_000, minimum=1000)
+MAX_SHEET_COLS_FULL = _env_int("MAX_ATTACHMENT_SHEET_COLS_FULL", 40)
+MAX_SHEET_WIDE_ROWS = _env_int("MAX_ATTACHMENT_SHEET_WIDE_ROWS", 100)
+SUMMARY_PREVIEW_ROWS = 20
+SUMMARY_PREVIEW_LINE_CHARS = 500
+MAX_EXTRACTED_CHARS = _env_int("MAX_ATTACHMENT_CHARS", 600_000, minimum=1000)
 
 
 def _row(values, headers=()):
@@ -99,6 +119,97 @@ def _table_lines(rows, numbered=False):
                 single_header = labels
 
 
+def _sheet_markdown(
+    rows,
+    *,
+    max_rows: int | None = None,
+    max_chars: int | None = None,
+    wide_cols: int | None = None,
+    wide_rows: int | None = None,
+    preview_rows: int = SUMMARY_PREVIEW_ROWS,
+):
+    """Render a worksheet in full when bounded, or as a searchable dataset summary when oversized."""
+    row_cap = MAX_SHEET_ROWS if max_rows is None else max_rows
+    char_cap = MAX_SHEET_CHARS if max_chars is None else max_chars
+    col_cap = MAX_SHEET_COLS_FULL if wide_cols is None else wide_cols
+    wide_row_cap = MAX_SHEET_WIDE_ROWS if wide_rows is None else wide_rows
+
+    headers = ()
+    single_header = ()
+    lines = []
+    preview = []
+    total_chars = 0
+    non_empty_rows = 0
+    max_occupied_cols = 0
+    summarized = False
+
+    for i, row in enumerate(rows, 1):
+        occupied = sum(v is not None and bool(str(v).strip()) for v in row)
+        if not occupied:
+            continue
+        non_empty_rows += 1
+        if occupied > max_occupied_cols:
+            max_occupied_cols = occupied
+
+        active_headers = headers or (single_header if occupied == 1 else ())
+        if not headers:
+            labels = tuple("" if v is None else " ".join(str(v).split()) for v in row)
+            if occupied >= 2:
+                headers = labels
+            elif not single_header:
+                single_header = labels
+
+        if summarized:
+            continue
+
+        line_body = _row(row, active_headers)
+        if not line_body:
+            continue
+        formatted = f"Row {i} | {line_body}"
+        if len(preview) < preview_rows:
+            preview.append(
+                formatted[:SUMMARY_PREVIEW_LINE_CHARS] + " ..."
+                if len(formatted) > SUMMARY_PREVIEW_LINE_CHARS
+                else formatted
+            )
+
+        total_chars += len(formatted) + 1
+        if (
+            non_empty_rows > row_cap
+            or total_chars > char_cap
+            or (max_occupied_cols > col_cap and non_empty_rows > wide_row_cap)
+        ):
+            summarized = True
+            lines.clear()
+            continue
+
+        lines.append(formatted)
+
+    if not non_empty_rows:
+        return ""
+    if not summarized:
+        return "\n".join(lines)
+
+    header_labels = [h for h in (headers or single_header) if h]
+    summary = [
+        f"Dataset summary: large worksheet ({non_empty_rows} non-empty rows, up to {max_occupied_cols} populated columns; raw rows omitted from full-text index).",
+    ]
+    if header_labels:
+        cols_preview = ", ".join(header_labels[:50])
+        if len(header_labels) > 50:
+            cols_preview += f", ... (+{len(header_labels) - 50} more columns)"
+        summary.append(f"Columns: {cols_preview}")
+    if preview:
+        summary.append("Sample rows:")
+        summary.extend(preview)
+        omitted = max(0, non_empty_rows - len(preview))
+        if omitted:
+            summary.append(
+                f"[{omitted} remaining rows omitted — open the linked attachment on the wiki to view the full dataset.]"
+            )
+    return "\n".join(summary)
+
+
 def _slides(data):
     from pptx import Presentation
     from pptx.enum.shapes import MSO_SHAPE_TYPE
@@ -175,7 +286,7 @@ def extract_sections(filename, content):
         sections = _slides(data)
     elif suffix in {".xls", ".xlsx", ".xlsm"}:
         sections = (
-            (f"Worksheet {name}", "\n".join(_table_lines(rows, numbered=True)))
+            (f"Worksheet {name}", _sheet_markdown(rows))
             for name, rows in _sheets(data, suffix)
         )
     else:
@@ -189,11 +300,28 @@ def extract_sections(filename, content):
             result = subprocess.run([executable, str(path)], capture_output=True, timeout=90, check=True)
             sections = [("Document", result.stdout.decode("utf-8", errors="replace"))]
     parts = []
+    total_chars = 0
+    truncated = False
     for name, body in sections:
         if body.strip():
             # Section headings come from the converter; preserve heading-like source lines as text.
-            content = re.sub(r"(?m)^(?=#{1,6}\s)", lambda _: "\\", "\n".join(body.strip().splitlines()))
-            parts.append(f"## {' '.join(name.split())}\n\n{content}")
+            content_body = re.sub(r"(?m)^(?=#{1,6}\s)", lambda _: "\\", "\n".join(body.strip().splitlines()))
+            part = f"## {' '.join(name.split())}\n\n{content_body}"
+            remaining = MAX_EXTRACTED_CHARS - total_chars
+            if remaining <= 0:
+                truncated = True
+                break
+            if len(part) > remaining:
+                parts.append(part[:remaining].rstrip())
+                total_chars = MAX_EXTRACTED_CHARS
+                truncated = True
+                break
+            parts.append(part)
+            total_chars += len(part) + 2
+    if truncated:
+        parts.append(
+            f"[Truncated at {MAX_EXTRACTED_CHARS:,} characters — open the linked attachment on the wiki for the full document.]"
+        )
     if not parts:
         logging.getLogger(__name__).warning("Attachment has no extractable text: %s", filename)
     return "\n\n".join(parts)

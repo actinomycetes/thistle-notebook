@@ -272,6 +272,11 @@ const LOCAL_MODEL_DESCRIPTIONS = {
   'qwen2.5:7b': 'Faster — daily bench lookups',
   'qwen2.5:14b': 'Higher accuracy — complex tables & synthesis',
   'qwen2.5:3b': 'Ultra-fast — quick checks',
+  'gemma4': 'Balanced — strong structured extraction & long context',
+  'gemma4:12b': 'Balanced — strong structured extraction & long context',
+  'gemma4:26b': 'MoE — 26B table accuracy at ~4B token speed',
+  'phi4': 'STEM specialist — strict protocol & biology reasoning, 16K ctx',
+  'phi4:14b': 'STEM specialist — strict protocol & biology reasoning, 16K ctx',
 };
 
 export const CURATED_ELM_MODELS = [

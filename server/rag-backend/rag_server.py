@@ -478,6 +478,7 @@ class HybridIndex:
         self._embed_model_override = embed_model
         self._state = IndexState(chunks=[], embeddings=None, bm25=None)
         self._lock = asyncio.Lock()
+        self._building = False
         self.last_build_stats: dict[str, int] = {"total": 0, "reused": 0, "embedded": 0}
 
     def _active_embed_model(self, explicit: str | None = None) -> str:
@@ -490,6 +491,10 @@ class HybridIndex:
     @property
     def chunk_count(self) -> int:
         return len(self._state.chunks)
+
+    @property
+    def is_building(self) -> bool:
+        return self._building
 
     def _write_json_atomic(self, path: Path, data: Any) -> None:
         tmp = path.with_name(f".{path.name}.tmp")
@@ -715,12 +720,21 @@ class HybridIndex:
             chunks.extend(parse_and_chunk_markdown(text, fallback_title=md_path.stem))
         return chunks
 
+    @asynccontextmanager
+    async def _building_guard(self) -> AsyncIterator[None]:
+        async with self._lock:
+            self._building = True
+            try:
+                yield
+            finally:
+                self._building = False
+
     async def build(
         self,
         embed_fn: Callable[[Sequence[str]], Any] = get_embeddings,
         embed_model: str | None = None,
     ) -> int:
-        async with self._lock:
+        async with self._building_guard():
             target_model = self._active_embed_model(embed_model)
             chunks = self._collect_export_chunks()
 
@@ -1146,6 +1160,7 @@ async def health(_auth: None = Depends(verify_token)) -> dict[str, Any]:
     return {
         "status": "ok",
         "indexed_chunks": rag_index.chunk_count,
+        "reindexing": rag_index.is_building,
         "default_local_model": DEFAULT_LOCAL_MODEL,
         "default_elm_model": DEFAULT_ELM_MODEL,
         "max_concurrent_local_chats": MAX_CONCURRENT_LOCAL_CHATS,

@@ -45,7 +45,25 @@ Each sync lists attachments on every page, follows pagination, and extracts supp
 | PowerPoint (.pptx) | Slide text, grouped shapes and tables, with slide numbers. |
 | Older Word (.doc) and PowerPoint (.ppt) | Install `antiword` and `catppt` respectively on the sync host's PATH for plain-text extraction. |
 
-Downloads use the existing authenticated wiki session and same-origin links. A failed listing or network download stops sync before reconciliation, preserving the previous export. An oversized or unreadable attachment is logged and omitted from the refreshed index. Other pages and files still sync. Unsupported extensions are ignored. Image-only pages without OCR output are logged. Files over 64 MiB and Office packages over 256 MiB expanded exceed the extractor limits. A completed sync removes text for deleted attachments and replaces earlier versions.
+Downloads use the existing authenticated wiki session and same-origin links. A failed listing or network download stops sync before reconciliation, preserving the previous export. An oversized or unreadable attachment is logged and omitted from the refreshed index. Other pages and files still sync. Unsupported extensions are ignored. Image-only pages without OCR output are logged. Files over 64 MiB and Office packages over 256 MiB expanded exceed the extractor limits. Oversized worksheets (default > 2,000 rows, > 600 KB, or wide numeric traces > 40 columns × 100 rows — configurable via `MAX_ATTACHMENT_SHEET_ROWS`, `MAX_ATTACHMENT_SHEET_CHARS`, `MAX_ATTACHMENT_SHEET_COLS_FULL`, `MAX_ATTACHMENT_SHEET_WIDE_ROWS`) are automatically condensed into a searchable dataset summary (worksheet name, column headers, row count, sample rows, and link to the full attachment) so users can discover omics datasets without embedding hundreds of thousands of raw numeric rows. Extracted text per attachment is also capped at `MAX_ATTACHMENT_CHARS` (default 600,000 chars). A completed sync removes text for deleted attachments and replaces earlier versions.
+
+## Production Deployment & Nightly Auto-Update
+
+The production Windows host deploys directly from `origin/main` using the tracked scripts under `server/rag-backend/scripts/`, while keeping all secrets, auth state, exports, indexes, and logs outside Git in `C:\wiki-sync-data` (configurable via `RAG_DATA_DIR`):
+
+- **`scripts/run_server.ps1`** — Startup wrapper for `LabWikiRagServer`. Refreshes `PATH`/`ANTIWORDHOME`, auto-detects the Python venv (`RAG_VENV_DIR`, `C:\wiki-sync\venv`, or `server/rag-backend/.venv`), sets `RAG_ENV_FILE=<DataDir>\.env`, waits up to 20s for Ollama (`http://127.0.0.1:11434/api/tags`, launching `ollama serve` hidden if needed), and runs `uvicorn rag_server:app` logging to `<DataDir>\server.log`.
+- **`scripts/run_sync.ps1`** — Nightly **03:00 AM** runner for `LabWikiSync`. Refreshes Machine + User `PATH` and `ANTIWORDHOME` (so `git`, `tesseract`, `antiword`, and `catppt` resolve under Task Scheduler), acquires a PID- and stale-aware lockfile (`<DataDir>\sync.lock`, 4-hour expiry), and checks `GET /api/health` for `reindexing: true`. If a long indexing build is still in progress, it skips the repo update/server restart on that day, waits for the active indexing to finish, and then runs `sync_wiki.py` to reconcile and incrementally index newly added files. Otherwise it fast-forward pulls `origin/main`, and **only when `HEAD` changes** installs `requirements.txt`, restarts `LabWikiRagServer` (cleaning up any lingering `rag_server:app` processes), and polls `GET /api/health` with `<DataDir>\lab_token.txt` (stripping any UTF-8 BOM) until `status == "ok"` before running `sync_wiki.py`, logging to `<DataDir>\sync.log`.
+- **`scripts/register_windows_tasks.ps1`** — Idempotent Administrator installer that registers `LabWikiRagServer` (AtStartup, `S4U` logon) and `LabWikiSync` (Daily at `03:00`, `S4U` logon, 12-hour execution limit) pointing directly to the repository scripts.
+- **`scripts/benchmark_models.py`** — Multi-turn speed and answer-comparison harness for evaluating installed local Ollama models via `POST /api/chat` (TTFT, total latency, throughput, sources, and answers across initial + follow-up questions).
+
+### Contributor & Agent Guardrails
+
+Because the host automatically pulls `origin/main` daily at **03:00 AM** before running `sync_wiki.py`:
+
+- **Keep `main` always deployable:** Never merge broken imports, untested server changes, or half-finished migrations to `main`.
+- **Keep `requirements.txt` complete:** Every new third-party Python import in `rag_server.py`, `sync_wiki.py`, or `wiki_attachments.py` must be added to `server/rag-backend/requirements.txt`.
+- **Provide safe defaults for new `.env` settings:** Any newly introduced environment variable must fall back cleanly to a safe default (or include explicit migration notes) so unattended restarts never break on existing `.env` files.
+- **Keep runtime state outside Git:** Never commit secrets, tokens, SSO cookies, exports, indexes, or logs from `C:\wiki-sync-data` (`.env`, `lab_token.txt`, `auth_state.json`, `wiki_export/`, `rag_index/`, `*.log`, `sync.lock`).
 
 ## Security Notes
 
