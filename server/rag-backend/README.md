@@ -16,22 +16,26 @@ source .venv/bin/activate   # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 playwright install chromium
 
+umask 077
 cp .env.example .env
-# Generate and set LAB_ACCESS_TOKEN in .env (or lab_token.txt):
-python -c "import secrets; print(secrets.token_urlsafe(32))"
+python -c "import secrets; open('lab_token.txt', 'x').write(secrets.token_urlsafe(32) + '\n')"
 ```
 
-1. **Sync the wiki** (first run with `--login` opens a browser window for SSO):
+1. **Configure the backend.** In `.env`, set the wiki URL and space key. Keep `LAB_ACCESS_TOKEN` empty to use the
+   generated token file. Start Ollama locally with the configured embedding model and any local chat models you want
+   to use. The example uses `bge-m3` and `qwen2.5:7b`.
+2. **Start the RAG server** and leave it running:
+   ```bash
+   uvicorn rag_server:app --host 127.0.0.1 --port 8000
+   ```
+3. **Sync the wiki from a second terminal** with the same environment. Complete SSO in the browser before running
+   the sync. The sync uploads no files to the wiki and asks the local backend to index the export.
    ```bash
    python sync_wiki.py --login
    python sync_wiki.py
    ```
-2. **Start the RAG server**:
-   ```bash
-   uvicorn rag_server:app --host 127.0.0.1 --port 8000
-   ```
-3. **Connect from Thistle Notebook**:
-   - Click **📘 AI Assist** (or press `Alt+W`), open **⚙ Settings**, enter your server URL (`http://localhost:8000` locally or your Cloudflare Tunnel URL) and `LAB_ACCESS_TOKEN`, then click **Save & test connection**.
+4. **Connect from Thistle Notebook.** Click **📘 AI Assist** or press `Alt+W`. In **Settings**, enter the approved
+   backend URL (`http://localhost:8000` for a local setup) and the lab access token, then choose **Save & test connection**.
 
 ## Auto model selection
 

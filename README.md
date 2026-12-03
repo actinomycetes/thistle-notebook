@@ -3,12 +3,15 @@
 Part of the Thistle suite, together with [Thistle Plot](https://github.com/actinomycetes/thistle-plot) (TP) and
 [Thistle Flow](https://github.com/actinomycetes/thistle-flow) (TF).
 
-**Status:** beta (0.x; current v0.9.0). AI output can be wrong: check what matters, and treat suggested marks as suggestions.
+**Current beta release · v0.10.0.** Check important AI answers against their sources and review suggested marks before using them.
 
 A research notebook that answers from your own sources, similar in spirit to NotebookLM. It runs in your browser and uses
 the University of Edinburgh's **ELM API** for its models. Add papers, rubrics and answers, datasets, drafts, images or
 audio. Then ask questions with numbered citations, generate reports, and run statistics in **Thistle Plot** on your
 original data.
+
+**AI Assist** is a separate drawer for asking questions about an indexed lab wiki. It returns citations to the wiki
+page or attachment it retrieved. The optional wiki backend can use local Ollama or ELM.
 
 ## Where your data goes
 
@@ -16,17 +19,18 @@ original data.
 |---|---|
 | Your files | Read **in this browser** (PDF, Word, PowerPoint and Excel are parsed locally). Never uploaded as files. |
 | Notebooks (sources' text, chat, notes) | This browser's IndexedDB. **💾 Save** writes a `.tnote` file you control. |
-| Text needed for a question | **ELM only** (`https://elm.edina.ac.uk/api/v1`). 🏛 models run in University data centres; ☁ models are OpenAI under ELM's zero-data-retention terms. |
+| Text needed for a main notebook question | **ELM** (`https://elm.edina.ac.uk/api/v1`). 🏛 models run in University data centres and ☁ models are OpenAI under ELM's zero-data-retention terms. |
+| AI Assist questions and recent turns | Sent to the configured lab wiki backend. The backend retrieves indexed wiki excerpts and sends them with the question to the selected local Ollama or ELM model. AI Assist chat history is saved in the browser. |
 | Images, scanned PDF pages | ELM vision model (on-campus Qwen 3.5 / Mistral Small 4 by default). |
 | Audio | ELM transcription (`whisper-1`, an OpenAI model, so it is blocked in on-campus-only notebooks). |
 | Web search (optional) | Only your question, through ELM to an OpenAI model's web-search tool, **if ELM allows it for your key** (see below). Off in on-campus-only notebooks. |
 | Statistics | Thistle Plot, running in the same browser tab. |
 | 🔎 Suggested searches | Written by ELM, shown as links. A search site (PubMed, Europe PMC, Google Scholar, bioRxiv) receives **only the search words, only when you click** a link. The app never contacts these sites. |
 
-The page's Content-Security-Policy (`connect-src 'self' https://elm.edina.ac.uk`) makes the **browser itself** refuse any
-other connection, so a bug or a malicious file cannot send data anywhere else. Libraries are loaded from cdnjs with
-Subresource Integrity hashes. Your API key stays in this browser: by default it is forgotten when the tab closes, or
-kept on the device if you tick "Remember".
+The browser's Content Security Policy limits connections to this site, ELM, and the configured list of lab wiki origins,
+which includes loopback port 8000 for local use. Libraries are loaded from cdnjs with Subresource Integrity hashes.
+The browser forgets your ELM key when the tab closes unless you choose to remember it. If you select ELM in AI Assist,
+the browser passes that key to the lab wiki backend so it can make the ELM request.
 
 **On-campus-only notebooks** (tick it when creating the notebook, or use ✎ Notebook) can use only University-hosted
 models, and web search is disabled. Use this for exam scripts, dissertations, unpublished or personal data.
@@ -48,6 +52,19 @@ The app's **❓ Help** links to all of these:
 3. **＋ Add sources**, set each source's **role** (Paper, Dataset, Rubric, Question, Answer/submission, My draft…), and
    tick the sources to use.
 4. Pick a **Mode** and **Audience**, then ask, or use a **Studio** report.
+
+## AI Assist
+
+1. Open **📘 AI Assist** or press **Alt+W**. In **Settings**, enter the approved wiki backend URL and lab access token,
+   then choose **Save & test connection**.
+2. Select a local Ollama or ELM model, then ask a wiki question. Source links point to the indexed page or attachment,
+   with a page, worksheet or slide label when available.
+3. If your backend offers **Auto**, choose it in the local model picker. Routine questions use the server's default
+   model. A comparison, calculation or synthesis may use the alternate model. Each answer names the model that ran,
+   and the label stays with saved chat history.
+
+See the [backend guide](server/rag-backend/README.md) for local setup, Auto configuration, and nightly maintenance on
+macOS or Windows. The [synthetic benchmark guide](server/rag-backend/benchmark/README.md) covers model and host comparisons.
 
 ## Lab notebook (ELN) and Wikibench
 Thistle Notebook can write your electronic lab notebook as you work, in the shape of the University's
@@ -241,6 +258,9 @@ confidential details in a query, and on-campus-only notebooks remind you to chec
   merged on save, never deleted; Chrome / Edge keep them connected); 🔏 finalising entries with a SHA-256 seal, ✍
   witnessing by a second user, dated amendments with a reason, and a seal check; Word export of an entry with its
   figures embedded.
+- **v0.10.0:** 📘 AI Assist for cited lab wiki answers, optional Auto model selection and per-answer model labels.
+  The backend adds attachment indexing, Mac launchd jobs for nightly updates and incremental wiki sync, and a
+  synthetic cross-platform benchmark.
 - **Thistle Flow**: in 🔬 Thistle apps → Thistle Flow, load FCS files and gate as usual, then **⬇ Add TF statistics as
   source**. The population statistics become a dataset the assistant can analyse and send on to Thistle Plot. `.tflow`
   files can also be added as sources (gating hierarchy and samples).
@@ -275,7 +295,9 @@ exports (file structure checked),
 resizable panes and closing notebooks. `tests/layouts.e2e.cjs` runs each table layout through the real Thistle Plot; results agree with SciPy (paired t,
 Fisher, Pearson, ANOVA).
 
-## Known limitations of v0.9.0
+## Known limitations of v0.10.0
+- AI Assist needs a configured backend and a completed wiki index. Its coverage follows the latest successful sync.
+  Auto is available only when the backend advertises a configured alternate local model.
 - The wiki export has not yet been tried on wiki.ed.ac.uk (see `examples/wikibench/README.md`). Nothing can be
   published to the wiki directly: the wiki does not accept requests from browser apps hosted elsewhere, so the route is
   copy and paste.
