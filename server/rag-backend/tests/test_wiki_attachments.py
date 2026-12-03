@@ -123,8 +123,21 @@ class AttachmentTests(unittest.TestCase):
     def test_unreadable_attachment_allows_page_sync(self):
         wiki = Wiki()
         wiki.files["Schedule.xlsx"] = b"invalid office file"
-        docs = sync.crawl_with_attachments(wiki, wiki.base, "CAL", 1)
+        report = sync.AttachmentReport()
+        docs = sync.crawl_with_attachments(wiki, wiki.base, "CAL", 1, report=report)
         self.assertEqual([item["id"] for item in docs], ["1"])
+        report.record("Blank.png", "https://example.invalid/wiki/image", "No OCR text")
+        report.record("<Invalid>.png", "https://example.invalid/wiki/attachment", "Unreadable", "Check format.")
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "crawl.html"
+            report.write(path)
+            html = path.read_text()
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertIn("https://example.invalid/wiki/pages/viewpage.action?pageId=1&amp;preview=", html)
+            self.assertIn("BadZipFile", html)
+            self.assertIn("No OCR text", html)
+            self.assertNotIn("Blank.png", html)
+            self.assertIn("&lt;Invalid&gt;.png", html)
 
     def test_pdf_pages(self):
         pdf = PdfWriter()

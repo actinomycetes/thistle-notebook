@@ -14,8 +14,12 @@ import os
 import re
 import subprocess
 import sys
+from collections import Counter
+from datetime import datetime, timezone
+from html import escape
 from html.parser import HTMLParser
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any, Callable, Sequence
 from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlparse
 
@@ -62,7 +66,7 @@ def resolve_env_file(base_dir: Path = BASE_DIR) -> Path:
 _load_dotenv_file(resolve_env_file())
 
 # The extractor reads its worksheet and document limits at import time.
-from wiki_attachments import MAX_BYTES, SUPPORTED, extract_sections
+from wiki_attachments import IMAGE_SUFFIXES, MAX_BYTES, SUPPORTED, extract_sections
 
 WIKI_BASE_URL = os.getenv("WIKI_BASE_URL", "https://www.wiki.ed.ac.uk").rstrip("/")
 WIKI_SPACE_KEY = os.getenv("WIKI_SPACE_KEY", "TAG")
@@ -521,7 +525,52 @@ def _download_attachment(api, url: str, base_url: str) -> bytes:
     raise RuntimeError("Too many attachment redirects")
 
 
-def crawl_with_attachments(api, base_url: str, space_key: str, limit: int):
+class AttachmentReport:
+    def __init__(self):
+        self.counts = Counter()
+        self.review = []
+
+    def record(self, filename, url, outcome, finding=""):
+        self.counts[(Path(filename).suffix.lower(), outcome)] += 1
+        if finding:
+            self.review.append((filename, url, finding))
+
+    def write(self, path):
+        totals = "".join(
+            f"<tr><td>{escape(suffix)}</td><td>{escape(outcome)}</td><td>{count:,}</td></tr>"
+            for (suffix, outcome), count in sorted(self.counts.items())
+        )
+        review = "".join(
+            f'<tr><td><a href="{escape(url, quote=True)}">{escape(filename)}</a></td>'
+            f"<td>{escape(finding)}</td></tr>"
+            for filename, url, finding in sorted(self.review)
+        )
+        with NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as output:
+            pending = Path(output.name)
+            try:
+                output.write(
+                    '<!doctype html><html lang="en"><meta charset="utf-8">'
+                    '<meta name="referrer" content="no-referrer"><title>Wiki attachment sync</title>'
+                    '<h1>Wiki attachment sync</h1>'
+                    f'<p>Completed crawl at {datetime.now(timezone.utc):%Y-%m-%d %H:%M UTC}.</p>'
+                    '<table><thead><tr><th>Format</th><th>Outcome</th><th>Files</th></tr></thead>'
+                    f'<tbody>{totals}</tbody></table><h2>Files to review</h2>'
+                )
+                if review:
+                    output.write(
+                        '<table><thead><tr><th>Wiki attachment</th><th>Finding</th></tr></thead>'
+                        f'<tbody>{review}</tbody></table>'
+                    )
+                else:
+                    output.write("<p>None.</p>")
+                output.write("</html>\n")
+                output.close()
+                pending.replace(path)
+            finally:
+                pending.unlink(missing_ok=True)
+
+
+def crawl_with_attachments(api, base_url: str, space_key: str, limit: int, report=None):
     def get_listing(url):
         return api.get(url, max_redirects=0)
 
@@ -539,6 +588,8 @@ def crawl_with_attachments(api, base_url: str, space_key: str, limit: int):
             attachment_id = str(item["id"])
             if not re.fullmatch(r"[A-Za-z0-9_-]+", attachment_id):
                 raise ValueError("Invalid Confluence attachment ID")
+            preview = urlencode({"pageId": page_id, "preview": f"/{page_id}/{attachment_id}/{filename}"})
+            preview_url = _wiki_url(base_url, f"pages/viewpage.action?{preview}")
             size = (item.get("extensions") or {}).get("fileSize")
             link = _wiki_url(base_url, item["_links"]["download"])
             try:
@@ -547,19 +598,30 @@ def crawl_with_attachments(api, base_url: str, space_key: str, limit: int):
                 content = _download_attachment(api, link, base_url)
             except AttachmentTooLarge:
                 logger.warning("Skipping oversized attachment %s (%s)", attachment_id, filename)
+                if report is not None:
+                    report.record(filename, preview_url, "Over size limit", "Download exceeds the 64 MiB limit.")
                 continue
             try:
                 text = extract_sections(filename, content)
             except Exception as exc:
                 logger.warning("Skipping unreadable attachment %s (%s): %s", attachment_id, filename, type(exc).__name__)
+                if report is not None:
+                    report.record(filename, preview_url, "Unreadable", f"Extractor returned {type(exc).__name__}. Check the file or its extension.")
                 continue
+            if report is not None:
+                if text:
+                    outcome = ("Contains metadata-only tables"
+                               if "raw rows omitted from full-text index" in text else "Extracted")
+                    report.record(filename, preview_url, outcome)
+                elif Path(filename).suffix.lower() in IMAGE_SUFFIXES:
+                    report.record(filename, preview_url, "No OCR text")
+                else:
+                    report.record(filename, preview_url, "No searchable text", "The extractor found no searchable text.")
             if text:
-                # Use the stable wiki page/preview link, never a signed download URL.
-                preview = urlencode({"pageId": page_id, "preview": f"/{page_id}/{attachment_id}/{filename}"})
                 documents.append({
                     "id": f"attachment-{attachment_id}",
                     "title": f"{page['title']} — {filename}",
-                    "url": f"{base_url.rstrip('/')}/pages/viewpage.action?{preview}",
+                    "url": preview_url,
                     "attachment_text": text,
                 })
     return documents
@@ -570,6 +632,7 @@ def _fetch_all_confluence_pages(
     base_url: str = WIKI_BASE_URL,
     space_key: str = WIKI_SPACE_KEY,
     limit: int = 50,
+    report: AttachmentReport | None = None,
 ) -> list[dict[str, Any]]:
     from playwright.sync_api import sync_playwright
 
@@ -587,6 +650,7 @@ def _fetch_all_confluence_pages(
                 base_url=base_url,
                 space_key=space_key,
                 limit=limit,
+                report=report,
             )
         finally:
             browser.close()
@@ -601,6 +665,7 @@ def sync_space(
     base_url: str = WIKI_BASE_URL,
     space_key: str = WIKI_SPACE_KEY,
     limit: int = 50,
+    attachment_report: Path | None = None,
 ) -> int:
     """Crawl Confluence completely before reconciling export_dir, then propagate reindex failures."""
     target_dir = WIKI_EXPORT_DIR if export_dir is None else Path(export_dir)
@@ -614,7 +679,10 @@ def sync_space(
     elif fetch_pages_fn is not None:
         pages = fetch_pages_fn()
     else:
-        pages = _fetch_all_confluence_pages(base_url=base_url, space_key=space_key, limit=limit)
+        report = AttachmentReport() if attachment_report is not None else None
+        pages = _fetch_all_confluence_pages(base_url=base_url, space_key=space_key, limit=limit, report=report)
+        if report is not None:
+            report.write(attachment_report)
 
     exported = reconcile_export_dir(target_dir, pages, base_url=base_url)
     logger.info("Exported %d documents from space %s into %s", exported, space_key, target_dir)
@@ -629,11 +697,13 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Export Confluence Lab Wiki space for the RAG server.")
     parser.add_argument("--login", action="store_true", help="Open a browser to save SSO cookies.")
     parser.add_argument("--no-reindex", action="store_true", help="Export Markdown files without calling /api/reindex.")
+    parser.add_argument("--attachment-report", type=Path, default=os.getenv("WIKI_ATTACHMENT_REPORT") or None,
+                        help="Write the completed crawl's private HTML report to this path.")
     args = parser.parse_args()
     if args.login:
         interactive_login()
     else:
-        sync_space(run_reindex=not args.no_reindex)
+        sync_space(run_reindex=not args.no_reindex, attachment_report=args.attachment_report)
 
 
 if __name__ == "__main__":  # pragma: no cover
