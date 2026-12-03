@@ -84,6 +84,7 @@ function loadSessionsForNotebook(nbId) {
                 content: m.content,
                 sources: Array.isArray(m.sources) ? m.sources : [],
                 model: typeof m.model === 'string' ? m.model : '',
+                autoModel: m.autoModel === true,
                 provider: m.provider === 'elm' ? 'elm' : 'local',
                 incomplete: !!m.incomplete,
                 error: typeof m.error === 'string' ? m.error : '',
@@ -197,7 +198,7 @@ export function validateRagRequest({ serverUrl, token, provider = 'local', model
   const norm = normalizeServerUrl(serverUrl);
   if (!norm.ok) return { ok: false, reason: norm.error };
   const tok = String(token || '').trim();
-  if (!tok) return { ok: false, reason: 'Enter the Lab access token in Wiki AI ⚙ Settings first.' };
+  if (!tok) return { ok: false, reason: 'Enter the Lab access token in AI Assist ⚙ Settings first.' };
   const prov = provider === 'elm' ? 'elm' : 'local';
   const mod = String(model || '').trim();
   if (prov === 'elm') {
@@ -209,7 +210,7 @@ export function validateRagRequest({ serverUrl, token, provider = 'local', model
       if (!isLocalModel) {
         return {
           ok: false,
-          reason: 'This notebook is set to 🏛 On-campus only. Use Local LLM (Ollama), or specify a University-hosted ELM model (org/name, e.g. Qwen/Qwen3.5-397B-A17B-FP8) in Wiki AI ⚙ Settings.',
+          reason: 'This notebook is set to 🏛 On-campus only. Use Local LLM (Ollama), or specify a University-hosted ELM model (org/name, e.g. Qwen/Qwen3.5-397B-A17B-FP8) in AI Assist ⚙ Settings.',
         };
       }
     }
@@ -267,6 +268,16 @@ function readPageSelection(drawerEl) {
 }
 
 export const CUSTOM_MODEL_VALUE = '__custom__';
+export const AUTO_MODEL_VALUE = 'auto';
+
+function localModelDisplayName(model) {
+  const gemma = model.match(/^gemma4:(12b|26b)(?:-|$)/i);
+  if (gemma) return `Gemma 4 ${gemma[1].toUpperCase()}`;
+  const qwen = model.match(/^qwen2\.5:(3b|7b|14b)$/i);
+  if (qwen) return `Qwen 2.5 ${qwen[1].toUpperCase()}`;
+  if (/^phi4(?::(?:14b|latest))?$/i.test(model)) return 'Phi-4 14B';
+  return model;
+}
 
 // Plain-English labels for local Ollama chat models. Lookup normalizes a trailing ":latest"
 // tag to its base entry while buildModelOptions() keeps the raw Ollama tag as <option value>.
@@ -277,8 +288,8 @@ const LOCAL_MODEL_DESCRIPTIONS = {
   'gemma4': 'Balanced — strong structured extraction & long context',
   'gemma4:12b': 'Balanced — strong structured extraction & long context',
   'gemma4:26b': 'MoE — 26B table accuracy at ~4B token speed',
-  'phi4': 'STEM specialist — strict protocol & biology reasoning, 16K ctx',
-  'phi4:14b': 'STEM specialist — strict protocol & biology reasoning, 16K ctx',
+  'phi4': 'STEM reasoning · 16K context',
+  'phi4:14b': 'STEM reasoning · 16K context',
 };
 
 export const CURATED_ELM_MODELS = [
@@ -313,6 +324,7 @@ export function buildModelOptions({
   defaultLocalModel = 'qwen2.5:7b',
   defaultElmModel = 'gpt-4o',
   onCampusOnly = false,
+  localAuto = false,
   classifyModel = null,
 } = {}) {
   const options = [];
@@ -335,10 +347,11 @@ export function buildModelOptions({
       });
     }
   } else {
+    if (localAuto) options.push({ value: AUTO_MODEL_VALUE, label: 'Auto · Match model to the question', disabled: false });
     const raw = [...(Array.isArray(localModels) ? localModels : [])];
     if (defaultLocalModel && !raw.includes(defaultLocalModel)) raw.unshift(defaultLocalModel);
     for (const id of raw.map(x => String(x || '').trim())) {
-      if (!id || seen.has(id)) continue;
+      if (!id || id === AUTO_MODEL_VALUE || seen.has(id)) continue;
       seen.add(id);
       options.push({
         value: id,
@@ -376,6 +389,7 @@ export function createWikiRag(ctx) {
   const cfgModelSelect = $('#ragCfgModelSelect');
   const cfgModel = $('#ragCfgModel');
   const quickModelSelect = $('#wikiRagQuickModel');
+  const autoHint = $('#wikiRagAutoHint');
   const sessionSelect = $('#wikiRagSessionSelect');
   const newChatBtn = $('#wikiRagNewChat');
   const deleteChatBtn = $('#wikiRagDeleteChat');
@@ -391,6 +405,8 @@ export function createWikiRag(ctx) {
     defaultLocal: 'qwen2.5:7b',
     defaultElm: 'gpt-4o',
     localModels: ['qwen2.5:7b', 'qwen2.5:14b'],
+    localAuto: false,
+    autoComplex: '',
   };
   const storesByNb = new Map();
   const inFlightByNb = new Map();
@@ -480,7 +496,8 @@ export function createWikiRag(ctx) {
 
   function renderSettingsModelSelect(providerOverride = null, modelOverride = null) {
     const prov = providerOverride || (cfgProvider.value === 'elm' ? 'elm' : 'local');
-    const desired = modelOverride !== null ? modelOverride : cfg.model;
+    const configured = modelOverride !== null ? modelOverride : cfg.model;
+    const desired = availableModelSelection(configured, prov);
     const opts = buildModelOptions({
       provider: prov,
       localModels: serverModels.localModels,
@@ -488,6 +505,7 @@ export function createWikiRag(ctx) {
       defaultLocalModel: serverModels.defaultLocal,
       defaultElmModel: serverModels.defaultElm,
       onCampusOnly: !!onCampusOnly?.(),
+      localAuto: serverModels.localAuto,
       classifyModel,
     });
     const res = populateSelectEl(cfgModelSelect, opts, desired, prov);
@@ -506,13 +524,25 @@ export function createWikiRag(ctx) {
       defaultLocalModel: serverModels.defaultLocal,
       defaultElmModel: serverModels.defaultElm,
       onCampusOnly: !!onCampusOnly?.(),
+      localAuto: serverModels.localAuto,
       classifyModel,
     });
-    const res = populateSelectEl(quickModelSelect, opts, cfg.model, prov);
+    const res = populateSelectEl(quickModelSelect, opts, availableModelSelection(cfg.model, prov), prov);
+    if (autoHint) {
+      autoHint.hidden = res.selected !== AUTO_MODEL_VALUE;
+      const alternate = serverModels.autoComplex ? localModelDisplayName(serverModels.autoComplex) : 'another local model';
+      autoHint.textContent = autoHint.hidden ? '' :
+        `Routine questions use ${localModelDisplayName(serverModels.defaultLocal)}. Comparisons and calculations may use ${alternate}.`;
+    }
     if (res.isCustom && cfg.model) {
       const customOpt = quickModelSelect.querySelector(`option[value="${CUSTOM_MODEL_VALUE}"]`);
       if (customOpt) customOpt.textContent = `Custom: ${cfg.model}`;
     }
+  }
+
+  function availableModelSelection(model, provider) {
+    if (model === AUTO_MODEL_VALUE && (provider !== 'local' || !serverModels.localAuto)) return '';
+    return model;
   }
 
   function syncAllModelSelects() {
@@ -610,6 +640,8 @@ export function createWikiRag(ctx) {
       }
       const data = await res.json();
       if (request !== healthRequest) return false;
+      serverModels.localAuto = data?.local_auto === true;
+      serverModels.autoComplex = typeof data?.local_auto_complex_model === 'string' ? data.local_auto_complex_model : '';
       if (typeof data?.default_local_model === 'string' && data.default_local_model.trim()) {
         serverModels.defaultLocal = data.default_local_model.trim();
       }
@@ -718,16 +750,23 @@ export function createWikiRag(ctx) {
 
   function createAssistantMessage(existingMsg = null) {
     messagesEl.querySelector('.wiki-rag-empty')?.remove();
+    const modelEl = h('div', { class: 'wiki-rag-model', hidden: true });
     const sourcesEl = h('div', { class: 'wiki-rag-sources', hidden: true });
     const bodyEl = h('div', { class: existingMsg ? 'wiki-rag-body md' : 'wiki-rag-body md streaming' },
       existingMsg ? '' : h('span', { class: 'hint' }, 'Searching Lab Wiki…'),
     );
     const noticeEl = h('div', { class: 'wiki-rag-incomplete', hidden: true });
     const actionsEl = h('div', { class: 'wiki-rag-actions', hidden: true });
-    const bubble = h('div', { class: 'wiki-rag-bubble' }, sourcesEl, bodyEl, noticeEl, actionsEl);
+    const bubble = h('div', { class: 'wiki-rag-bubble' }, modelEl, sourcesEl, bodyEl, noticeEl, actionsEl);
     const wrap = h('div', { class: 'wiki-rag-msg assistant', 'data-msg-id': existingMsg?.id || '' }, bubble);
     messagesEl.append(wrap);
     messagesEl.scrollTop = messagesEl.scrollHeight;
+
+    const renderModel = (model, autoModel) => {
+      modelEl.hidden = !model || model === AUTO_MODEL_VALUE;
+      modelEl.textContent = modelEl.hidden ? '' : `${autoModel ? 'Auto picked' : 'Answered by'} ${localModelDisplayName(model)}`;
+      modelEl.title = modelEl.hidden ? '' : model;
+    };
 
     const renderSources = sources => {
       sourcesEl.replaceChildren();
@@ -824,7 +863,7 @@ export function createWikiRag(ctx) {
         type: 'button',
         class: 'btn small lab-add-btn',
         title: 'Add this cited answer to a section of the current lab note entry (supports finalised amendments)',
-        onclick: e => labAddMenu(e.currentTarget, getCitedMd, 'answer from Lab Wiki AI'),
+        onclick: e => labAddMenu(e.currentTarget, getCitedMd, 'answer from AI Assist'),
       }, '📓 Add to lab note ▾');
 
       const cursorBtn = h('button', {
@@ -870,6 +909,7 @@ export function createWikiRag(ctx) {
     };
 
     if (existingMsg) {
+      renderModel(existingMsg.model, existingMsg.autoModel);
       renderSources(existingMsg.sources || []);
       finalize(existingMsg.content, existingMsg.sources || [], existingMsg.id, {
         incomplete: !!existingMsg.incomplete,
@@ -877,7 +917,7 @@ export function createWikiRag(ctx) {
       });
     }
 
-    return { renderSources, renderBody, finalize, stopCursor: () => bodyEl.classList.remove('streaming') };
+    return { renderModel, renderSources, renderBody, finalize, stopCursor: () => bodyEl.classList.remove('streaming') };
   }
 
   function renderActiveSession() {
@@ -895,6 +935,7 @@ export function createWikiRag(ctx) {
     if (flight && flight.sessId === sess.id) {
       const pending = createAssistantMessage();
       flight.ui = pending;
+      pending.renderModel(flight.model, flight.autoModel);
       if (flight.sources?.length) pending.renderSources(flight.sources);
       if (flight.rawAnswer) pending.renderBody(flight.rawAnswer);
     }
@@ -984,7 +1025,7 @@ export function createWikiRag(ctx) {
       serverUrl: cfg.serverUrl,
       token: cfg.token,
       provider: cfg.provider,
-      model: cfg.model,
+      model: availableModelSelection(cfg.model, cfg.provider),
       elmKey,
       onCampusOnly: !!onCampusOnly?.(),
       classifyModel,
@@ -1011,7 +1052,10 @@ export function createWikiRag(ctx) {
     inputEl.value = '';
     const abortCtrl = new AbortController();
     const ui = createAssistantMessage();
-    const flight = { abortCtrl, sessId: originSess.id, ui, rawAnswer: '', sources: [] };
+    const fallbackModel = check.model === AUTO_MODEL_VALUE
+      ? ''
+      : check.model || (check.provider === 'elm' ? serverModels.defaultElm : serverModels.defaultLocal);
+    const flight = { abortCtrl, sessId: originSess.id, ui, rawAnswer: '', sources: [], model: '', autoModel: false };
     inFlightByNb.set(originNbId, flight);
     syncStreamingUi();
 
@@ -1045,7 +1089,12 @@ export function createWikiRag(ctx) {
         if (ev.type === 'sources') {
           sources = Array.isArray(ev.sources) ? ev.sources : [];
           flight.sources = sources;
-          if (isViewingOrigin()) flight.ui?.renderSources(sources);
+          flight.model = typeof ev.model === 'string' ? ev.model.trim() : fallbackModel;
+          flight.autoModel = ev.auto_model === true;
+          if (isViewingOrigin()) {
+            flight.ui?.renderSources(sources);
+            flight.ui?.renderModel(flight.model, flight.autoModel);
+          }
         } else if (ev.type === 'token') {
           rawAnswer += String(ev.content || '');
           flight.rawAnswer = rawAnswer;
@@ -1066,7 +1115,8 @@ export function createWikiRag(ctx) {
         role: 'assistant',
         content: rawAnswer,
         sources,
-        model: check.model || (check.provider === 'elm' ? serverModels.defaultElm : serverModels.defaultLocal),
+        model: flight.model || (rawAnswer.trim() ? fallbackModel : ''),
+        autoModel: flight.autoModel,
         provider: check.provider,
         incomplete: !!incomplete,
         error: String(error || ''),
@@ -1077,6 +1127,7 @@ export function createWikiRag(ctx) {
       saveSessionsForNotebook(originNbId, originStore);
       if (isViewingOrigin()) {
         renderSessionSelect();
+        flight.ui?.renderModel(asstMsg.model, asstMsg.autoModel);
         flight.ui?.finalize(rawAnswer, sources, asstMsg.id, { incomplete: asstMsg.incomplete, error: asstMsg.error });
       }
     };
@@ -1200,6 +1251,7 @@ export function createWikiRag(ctx) {
     const chosenModel = cfgModelSelect && cfgModelSelect.value !== CUSTOM_MODEL_VALUE
       ? cfgModelSelect.value
       : cfgModel.value.trim();
+    if (cfg.serverUrl !== norm.url || cfg.token !== cfgToken.value.trim()) serverModels.localAuto = false;
     cfg = {
       serverUrl: norm.url,
       token: cfgToken.value.trim(),

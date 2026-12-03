@@ -79,6 +79,12 @@ LAB_TOKEN_FILE = Path(os.getenv("LAB_TOKEN_FILE", str(BASE_DIR / "lab_token.txt"
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
 EMBED_MODEL = os.getenv("EMBED_MODEL", "bge-m3")
 DEFAULT_LOCAL_MODEL = os.getenv("DEFAULT_LOCAL_MODEL", "qwen2.5:7b")
+AUTO_COMPLEX_MODEL = os.getenv("OLLAMA_AUTO_COMPLEX_MODEL", "").strip()
+AUTO_MODEL = "auto"
+_SYNTHESIS_REQUEST = re.compile(
+    r"\b(?:compare|contrast|reconcile|synthesi[sz]e|calculate|quantify|cross[- ]reference|trade[- ]offs?)\b",
+    re.IGNORECASE,
+)
 
 
 def _parse_bool_env(name: str, default: bool) -> bool:
@@ -1215,13 +1221,29 @@ async def fetch_local_models(
         return fallback
 
 
+async def resolve_local_model(requested: str | None, query: str, hits: Sequence[dict[str, Any]]) -> str:
+    model = (requested or "").strip()
+    if model != AUTO_MODEL:
+        return model or DEFAULT_LOCAL_MODEL
+    if not AUTO_COMPLEX_MODEL or AUTO_COMPLEX_MODEL in (AUTO_MODEL, DEFAULT_LOCAL_MODEL) or not hits:
+        return DEFAULT_LOCAL_MODEL
+    sections = {(hit.get("url") or hit.get("title"), hit.get("section")) for hit in hits}
+    if not (_SYNTHESIS_REQUEST.search(query) or (len(sections) > 1 and query.count("?") > 1)):
+        return DEFAULT_LOCAL_MODEL
+    installed = await fetch_local_models(default_model=DEFAULT_LOCAL_MODEL, embed_model=EMBED_MODEL, timeout=1.0)
+    return AUTO_COMPLEX_MODEL if AUTO_COMPLEX_MODEL in installed else DEFAULT_LOCAL_MODEL
+
+
 @app.get("/api/health")
 async def health(_auth: None = Depends(verify_token)) -> dict[str, Any]:
+    auto_model = AUTO_COMPLEX_MODEL if AUTO_COMPLEX_MODEL not in (AUTO_MODEL, DEFAULT_LOCAL_MODEL) else ""
     return {
         "status": "ok",
         "indexed_chunks": rag_index.chunk_count,
         "reindexing": rag_index.is_building,
         "default_local_model": DEFAULT_LOCAL_MODEL,
+        "local_auto": bool(auto_model),
+        "local_auto_complex_model": auto_model or None,
         "default_elm_model": DEFAULT_ELM_MODEL,
         "max_concurrent_local_chats": MAX_CONCURRENT_LOCAL_CHATS,
         "ollama_num_ctx": OLLAMA_NUM_CTX,
@@ -1266,17 +1288,20 @@ async def chat(req: ChatRequest, _auth: None = Depends(verify_token)) -> Streami
                 }
                 for c in hits
             ]
-            yield _sse({"type": "sources", "sources": sources})
+            auto_selected = req.provider == "local" and (req.model or "").strip() == AUTO_MODEL
+            if req.provider == "elm":
+                model = (req.model or "").strip() or DEFAULT_ELM_MODEL
+            else:
+                model = await resolve_local_model(req.model, req.query, hits)
+            yield _sse({"type": "sources", "sources": sources, "model": model, "auto_model": auto_selected})
 
             context = "\n\n---\n\n".join(c.get("text", "") for c in hits) or "(No indexed Lab Wiki pages found.)"
             system_prompt = SYSTEM_PROMPT_TEMPLATE.format(context=context)
             messages = build_chat_messages(system_prompt, req.history, req.query)
 
             if req.provider == "elm":
-                model = (req.model or "").strip() or DEFAULT_ELM_MODEL
                 stream = stream_elm(messages, model=model, api_key=(req.elm_api_key or "").strip())
             else:
-                model = (req.model or "").strip() or DEFAULT_LOCAL_MODEL
                 stream = stream_ollama(messages, model=model)
 
             async for token in iter_with_keepalive(stream, interval=SSE_KEEPALIVE_SECONDS):

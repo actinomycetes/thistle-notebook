@@ -106,6 +106,13 @@
   margin-top: 4px;
 }
 
+.wiki-rag-auto-hint {
+  padding: 5px 12px;
+  font-size: 11px;
+  color: var(--muted);
+  border-bottom: 1px solid var(--border);
+}
+
 .wiki-rag-privacy {
   padding: 6px 12px;
   font-size: 11px;
@@ -249,6 +256,14 @@
 
 .wiki-rag-msg.assistant.err .wiki-rag-bubble {
   border-color: var(--danger);
+}
+
+.wiki-rag-model {
+  margin-bottom: 5px;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
 }
 
 .wiki-rag-incomplete {

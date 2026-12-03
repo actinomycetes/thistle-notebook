@@ -34,6 +34,7 @@ const ok = (c, m) => { log.push((c ? 'PASS ' : 'FAIL ') + m); if (!c) process.ex
   });
 
   let reindexing = true;
+  let localAuto = true;
   const ragRequests = [];
   let releaseDelayedChat = null;
   await ctx.route(`${RAG_ORIGIN}/**`, async r => {
@@ -50,7 +51,8 @@ const ok = (c, m) => { log.push((c ? 'PASS ' : 'FAIL ') + m); if (!c) process.ex
       return r.fulfill({ status: 401, json: { detail: 'Invalid lab access token.' }, headers: cors });
     }
     if (url.pathname === '/api/health') {
-      return r.fulfill({ json: { status: 'ok', reindexing, indexed_chunks: 10797, default_local_model: 'qwen2.5:7b', default_elm_model: 'gpt-4o' }, headers: cors });
+      const auto = localAuto ? { local_auto: true, local_auto_complex_model: 'gemma4:26b-a4b-it-mtp-q4_K_M' } : {};
+      return r.fulfill({ json: { status: 'ok', reindexing, indexed_chunks: 10797, default_local_model: 'qwen2.5:7b', default_elm_model: 'gpt-4o', ...auto }, headers: cors });
     }
     if (url.pathname === '/api/models') {
       return r.fulfill({ json: { default_local_model: 'qwen2.5:7b', default_elm_model: 'gpt-4o', local_models: ['qwen2.5:7b', 'qwen2.5:14b', 'gemma4:12b', 'gemma4:26b', 'phi4:14b', 'phi4:latest', 'gemma4:latest'] }, headers: cors });
@@ -87,6 +89,8 @@ const ok = (c, m) => { log.push((c ? 'PASS ' : 'FAIL ') + m); if (!c) process.ex
       const sse = [
         `data: ${JSON.stringify({
           type: 'sources',
+          model: body.model === 'auto' ? 'gemma4:26b-a4b-it-mtp-q4_K_M' : body.model || 'qwen2.5:7b',
+          auto_model: body.model === 'auto',
           sources: [
             { title: 'Cell Line Inventory', url: 'https://www.wiki.ed.ac.uk/display/TAG/Cell+Lines', section: 'LN2 Stocks' },
             { title: 'Malicious Link', url: 'javascript:alert(1)', section: 'Injected' },
@@ -126,8 +130,8 @@ const ok = (c, m) => { log.push((c ? 'PASS ' : 'FAIL ') + m); if (!c) process.ex
   ok(quickOpts.some(o => o.value === 'qwen2.5:14b' && o.text.includes('Higher accuracy')), 'quick model dropdown displays plain-English 14b description');
   ok(quickOpts.some(o => o.value === 'gemma4:12b' && o.text === 'gemma4:12b (Balanced — strong structured extraction & long context)'), 'quick model dropdown displays gemma4:12b plain-English description');
   ok(quickOpts.some(o => o.value === 'gemma4:26b' && o.text === 'gemma4:26b (MoE — 26B table accuracy at ~4B token speed)'), 'quick model dropdown displays gemma4:26b plain-English description');
-  ok(quickOpts.some(o => o.value === 'phi4:14b' && o.text === 'phi4:14b (STEM specialist — strict protocol & biology reasoning, 16K ctx)'), 'quick model dropdown displays phi4:14b plain-English description');
-  ok(quickOpts.some(o => o.value === 'phi4:latest' && o.text === 'phi4:latest (STEM specialist — strict protocol & biology reasoning, 16K ctx)'), 'quick model dropdown normalizes :latest suffix for phi4 while preserving raw option value');
+  ok(quickOpts.some(o => o.value === 'phi4:14b' && o.text === 'phi4:14b (STEM reasoning · 16K context)'), 'quick model dropdown displays phi4:14b plain-English description');
+  ok(quickOpts.some(o => o.value === 'phi4:latest' && o.text === 'phi4:latest (STEM reasoning · 16K context)'), 'quick model dropdown normalizes :latest suffix for phi4 while preserving raw option value');
   ok(quickOpts.some(o => o.value === 'gemma4:latest' && o.text === 'gemma4:latest (Balanced — strong structured extraction & long context)'), 'quick model dropdown normalizes :latest suffix for gemma4 while preserving raw option value');
   await page.selectOption('#wikiRagQuickModel', 'qwen2.5:14b');
   const storedInLocal = await page.evaluate(() => localStorage.getItem('tn.wikiRagToken'));
@@ -139,6 +143,8 @@ const ok = (c, m) => { log.push((c ? 'PASS ' : 'FAIL ') + m); if (!c) process.ex
   await page.click('#wikiRagSubmit');
   await page.waitForSelector('.wiki-rag-msg.assistant .wiki-rag-actions:not([hidden])');
   ok(ragRequests.at(-1)?.model === 'qwen2.5:14b', 'quick model selector passes chosen model ID (qwen2.5:14b) in /api/chat');
+  ok((await page.textContent('.wiki-rag-model')) === 'Answered by Qwen 2.5 14B', 'Manually selected model is named on the answer');
+  ok(!await page.isVisible('#wikiRagAutoHint'), 'Auto help is hidden for a manual choice');
   const bodyHtml = await page.innerHTML('.wiki-rag-msg.assistant .wiki-rag-body');
   const bodyText = await page.textContent('.wiki-rag-msg.assistant .wiki-rag-body');
   ok(!bodyText.includes('[object HTMLDivElement]') && bodyHtml.includes('<strong>HEK293T-KO</strong>') && bodyHtml.includes('<table>'), 'SSE answer renders formatted Markdown and tables via js/md.js');
@@ -174,7 +180,7 @@ const ok = (c, m) => { log.push((c ? 'PASS ' : 'FAIL ') + m); if (!c) process.ex
   await page.click('#labPanel .lab-edit button:has-text("Save")');
   await page.waitForSelector('#labPanel .lab-sec[data-key="results"] .lab-md');
 
-  // 5. Finalised-entry amendment path: adding Wiki AI answer to a finalised entry creates a signed amendment and preserves the SHA-256 seal
+  // 5. Finalised-entry amendment path: adding AI Assist answer to a finalised entry creates a signed amendment and preserves the SHA-256 seal
   await page.click('#labPanel .lab-menu-btn');
   await page.click('#popover .menu-item:has-text("Finalise")');
   await page.click('#modalBody button:has-text("🔏 Finalise")');
@@ -203,10 +209,10 @@ const ok = (c, m) => { log.push((c ? 'PASS ' : 'FAIL ') + m); if (!c) process.ex
       sealedConclusionsEmpty: !(e?.fields?.conclusions?.revs?.length),
     };
   });
-  ok(amendCheck.count === 1 && amendCheck.reason === 'Confirmed plasmid & LN2 box from Lab Wiki' && amendCheck.hasText && amendCheck.sealedConclusionsEmpty, 'Wiki AI answer on a finalised entry becomes a signed amendment without altering sealed sections');
+  ok(amendCheck.count === 1 && amendCheck.reason === 'Confirmed plasmid & LN2 box from Lab Wiki' && amendCheck.hasText && amendCheck.sealedConclusionsEmpty, 'AI Assist answer on a finalised entry becomes a signed amendment without altering sealed sections');
   await page.click('#wikiRagClose');
   await page.click('#labPanel .lab-final button:has-text("Check seal")');
-  ok(await page.waitForSelector('#modalBody .hint-box:has-text("matches the seal")').then(() => true, () => false), 'finalised entry SHA-256 seal still verifies after Wiki AI amendment');
+  ok(await page.waitForSelector('#modalBody .hint-box:has-text("matches the seal")').then(() => true, () => false), 'finalised entry SHA-256 seal still verifies after AI Assist amendment');
   await page.keyboard.press('Escape');
 
   // 6. On-campus only privacy guard blocks cloud ELM model while allowing local Ollama or on-campus ELM
@@ -215,7 +221,7 @@ const ok = (c, m) => { log.push((c ? 'PASS ' : 'FAIL ') + m); if (!c) process.ex
   await page.click('#modalBody button:has-text("Save")');
   await page.click('#btnWikiRag');
   await page.waitForSelector('#wikiRagPrivacy:not([hidden])');
-  ok((await page.textContent('#wikiRagPrivacy')).includes('On-campus only'), 'On-campus only banner appears in Wiki AI drawer');
+  ok((await page.textContent('#wikiRagPrivacy')).includes('On-campus only'), 'On-campus only banner appears in AI Assist drawer');
 
   await page.click('#wikiRagSettingsToggle');
   await page.selectOption('#ragCfgProvider', 'elm');
@@ -287,7 +293,7 @@ const ok = (c, m) => { log.push((c ? 'PASS ' : 'FAIL ') + m); if (!c) process.ex
   await page.click('.wiki-rag-msg.user >> nth=4 >> .wiki-rag-msg-del');
   ok((await page.$$('.wiki-rag-msg.user')).length === 4 && (await page.$$('.wiki-rag-msg.assistant')).length === 4, 'deleting a specific question removes that question and its answer while keeping earlier turns');
 
-  // 9. Notebook isolation (Privacy): Wiki AI history and in-flight responses never cross notebooks
+  // 9. Notebook isolation (Privacy): AI Assist history and in-flight responses never cross notebooks
   const nbAId = await page.evaluate(() => window.thistleNotebook.nb.id);
   await page.click('#wikiRagClose');
   await page.click('#btnNewNb');
@@ -299,7 +305,7 @@ const ok = (c, m) => { log.push((c ? 'PASS ' : 'FAIL ') + m); if (!c) process.ex
 
   await page.click('#btnWikiRag');
   await page.waitForSelector('#wikiRagDrawer.open');
-  ok((await page.$$('.wiki-rag-msg')).length === 0, 'switching from on-campus Notebook A to cloud Notebook B starts with an isolated empty Wiki AI chat');
+  ok((await page.$$('.wiki-rag-msg')).length === 0, 'switching from on-campus Notebook A to cloud Notebook B starts with an isolated empty AI Assist chat');
   const nbBReqIdx = ragRequests.length;
   await page.fill('#wikiRagInput', 'Cloud notebook B question');
   await page.click('#wikiRagSubmit');
@@ -349,6 +355,27 @@ const ok = (c, m) => { log.push((c ? 'PASS ' : 'FAIL ') + m); if (!c) process.ex
     try { await fetch('https://example.com/blocked'); return false; } catch { return true; }
   });
   ok(blocked, 'CSP continues to block arbitrary third-party origins');
+
+  await page.selectOption('#wikiRagQuickModel', 'auto');
+  const autoHint = await page.textContent('#wikiRagAutoHint');
+  ok(autoHint.includes('Qwen 2.5 7B') && autoHint.includes('Gemma 4 26B'), 'Auto help explains when both configured models are used');
+  await page.fill('#wikiRagInput', 'Compare the fictional equipment register and checkout notes.');
+  await page.click('#wikiRagSubmit');
+  await page.waitForSelector('.wiki-rag-msg.assistant .wiki-rag-actions:not([hidden])');
+  ok(ragRequests.at(-1)?.model === 'auto', 'Auto mode is sent to the local backend');
+  ok((await page.textContent('.wiki-rag-model')) === 'Auto picked Gemma 4 26B', 'The chat shows the actual model chosen by Auto');
+  ok((await page.getAttribute('.wiki-rag-model', 'title')) === 'gemma4:26b-a4b-it-mtp-q4_K_M', 'The exact build remains available on the label');
+  await page.reload();
+  await page.click('#btnWikiRag');
+  await page.waitForSelector('.wiki-rag-model:not([hidden])');
+  ok((await page.textContent('.wiki-rag-model')) === 'Auto picked Gemma 4 26B', 'The chosen model label survives reload');
+  await page.waitForSelector('#wikiRagStatus.ok');
+  localAuto = false;
+  await page.click('#wikiRagClose');
+  await page.click('#btnWikiRag');
+  await page.waitForSelector('#wikiRagStatus.ok');
+  ok(await page.inputValue('#wikiRagQuickModel') === 'qwen2.5:7b' && !await page.isVisible('#wikiRagAutoHint'), 'An older backend without Auto shows its manual default');
+  ok((await page.textContent('.wiki-rag-model')) === 'Auto picked Gemma 4 26B', 'Changing the available choices leaves the earlier answer label intact');
   ok(errors.length === 0, `no uncaught page errors (${errors.join('; ') || 'none'})`);
 
   console.log(log.join('\n'));

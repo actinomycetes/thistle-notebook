@@ -1,6 +1,6 @@
 # Lab Wiki RAG Backend (Reference Implementation)
 
-Companion FastAPI + Playwright hybrid RAG service for the **📘 Wiki AI** drawer in Thistle Notebook.
+Companion FastAPI + Playwright hybrid RAG service for the **📘 AI Assist** drawer in Thistle Notebook.
 
 ## Architecture
 
@@ -31,7 +31,11 @@ python -c "import secrets; print(secrets.token_urlsafe(32))"
    uvicorn rag_server:app --host 127.0.0.1 --port 8000
    ```
 3. **Connect from Thistle Notebook**:
-   - Click **📘 Wiki AI** (or press `Alt+W`), open **⚙ Settings**, enter your server URL (`http://localhost:8000` locally or your Cloudflare Tunnel URL) and `LAB_ACCESS_TOKEN`, then click **Save & test connection**.
+   - Click **📘 AI Assist** (or press `Alt+W`), open **⚙ Settings**, enter your server URL (`http://localhost:8000` locally or your Cloudflare Tunnel URL) and `LAB_ACCESS_TOKEN`, then click **Save & test connection**.
+
+## Auto model selection
+
+Set `OLLAMA_AUTO_COMPLEX_MODEL` to an installed chat model tag to offer **Auto** in the Notebook's local model picker. Lookups use `DEFAULT_LOCAL_MODEL`. Requests for comparison, synthesis, or calculation with retrieved evidence can use the configured model. The router uses the question and retrieved source sections, with one local model-list lookup when needed. If the alternate model is unavailable, it uses the default. The chat shows the selected model on each answer and preserves the label in chat history. Manual model selection remains available.
 
 ## Searchable wiki attachments
 
@@ -48,6 +52,50 @@ Each sync lists attachments on every page, follows pagination, and extracts supp
 Downloads use the existing authenticated wiki session and same-origin links. A failed listing or network download stops sync before reconciliation, preserving the previous export. An oversized or unreadable attachment is logged and omitted from the refreshed index. Other pages and files still sync. Unsupported extensions are ignored. Image-only pages without OCR output are logged. Files over 64 MiB and Office packages over 256 MiB expanded exceed the extractor limits. Oversized worksheets (default > 2,000 rows, > 600 KB, or wide numeric traces > 40 columns × 100 rows — configurable via `MAX_ATTACHMENT_SHEET_ROWS`, `MAX_ATTACHMENT_SHEET_CHARS`, `MAX_ATTACHMENT_SHEET_COLS_FULL`, `MAX_ATTACHMENT_SHEET_WIDE_ROWS`) are automatically condensed into a searchable dataset summary (worksheet name, column headers, row count, sample rows, and link to the full attachment) so users can discover omics datasets without embedding hundreds of thousands of raw numeric rows. Extracted text per attachment is also capped at `MAX_ATTACHMENT_CHARS` (default 600,000 chars). A completed sync removes text for deleted attachments and replaces earlier versions.
 
 ## Production Deployment & Nightly Auto-Update
+
+### macOS launchd
+
+`scripts/macos_nightly.py` prepares three launch agents for the API, native
+Ollama, and nightly maintenance at 03:00 local time. Use the backend virtual
+environment to run the preparer so the same Python installation is available
+for future releases. The data and deployment directories must be private.
+
+```sh
+python scripts/macos_nightly.py prepare \
+  --root "/absolute/private/deployment" \
+  --repo "/absolute/thistle-notebook-checkout" \
+  --env-file "/absolute/private/.env" \
+  --browsers "/absolute/playwright-browsers" \
+  --ollama "/absolute/ollama" \
+  --models "/absolute/ollama-models"
+```
+
+The checkout's `origin` must point to the deployment repository. Set
+`RAG_SERVER_URL` and `OLLAMA_BASE_URL` to explicit `http://127.0.0.1` endpoints.
+Set the export, index, SSO state, and token paths to their absolute private
+locations. For the first start, stop any staging listeners using those ports
+after their index build completes. Install the prepared jobs in the
+logged-in user's launchd domain:
+
+```sh
+mkdir -p "$HOME/Library/LaunchAgents"
+for job in ollama api nightly; do
+  name="org.thistle.notebook.$job.plist"
+  install -m 600 "/absolute/private/deployment/jobs/$name" "$HOME/Library/LaunchAgents/$name"
+  launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/$name"
+done
+```
+
+The nightly runner uses a lock and defers if an index build is running or the
+API's state is unknown. It fetches fast-forward revisions, prepares and tests a
+separate release, then switches the active release and verifies the restarted
+API with its existing index. It rolls back a failed restart. Sync runs from
+the verified release and reuses unchanged embeddings. Logs stay under the
+private deployment directory. The jobs start after user login. Verify this
+startup behavior and complete a successful nightly run before moving public
+traffic.
+
+### Windows Task Scheduler
 
 The production Windows host deploys directly from `origin/main` using the tracked scripts under `server/rag-backend/scripts/`, while keeping all secrets, auth state, exports, indexes, and logs outside Git in `C:\wiki-sync-data` (configurable via `RAG_DATA_DIR`):
 

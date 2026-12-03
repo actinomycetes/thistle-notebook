@@ -42,7 +42,7 @@
     <span class="badge-hdr" id="privacyBadge" title=""></span>
     <span class="badge-hdr" id="costBadge" title="Spend on your ELM API key (updated periodically by ELM)">£ –</span>
     <button class="btn" id="btnThistle" title="Run analyses in Thistle Plot / bring statistics from Thistle Flow">🔬 Thistle apps</button>
-    <button class="btn" id="btnWikiRag" title="Search the Lab Wiki with AI (Alt+W)" aria-controls="wikiRagDrawer" aria-expanded="false">📘 Wiki AI</button>
+    <button class="btn" id="btnWikiRag" title="Search the Lab Wiki with AI (Alt+W)" aria-controls="wikiRagDrawer" aria-expanded="false">📘 AI Assist</button>
     <button class="btn" id="btnUser" title="Who is writing (signs every lab note change)">👤</button>
     <button class="btn" id="btnSettings" title="API key, models and options">⚙ Settings</button>
     <button class="btn" id="btnHelp" title="Help (F1)">❓ Help</button>
@@ -119,27 +119,28 @@
 <aside id="wikiRagDrawer" class="wiki-rag-drawer" aria-hidden="true" aria-label="Lab Wiki Assistant">
   <div class="wiki-rag-head">
     <div class="wiki-rag-title-group">
-      <h2>📘 Lab Wiki AI</h2>
+      <h2>📘 AI Assist</h2>
       <span id="wikiRagStatus" class="wiki-rag-badge" title="Connection status to the Lab Wiki RAG server">Disconnected</span>
     </div>
     <div class="wiki-rag-head-actions">
       <button id="wikiRagSelectionBtn" type="button" class="btn small" title="Search the Lab Wiki using text selected in the page or editor">🔎 Query selection</button>
       <button id="wikiRagSettingsToggle" type="button" class="btn small" title="RAG server URL, access token and model backend">⚙ Settings</button>
-      <button id="wikiRagClose" type="button" class="btn small" aria-label="Close Lab Wiki AI">✕ Close</button>
+      <button id="wikiRagClose" type="button" class="btn small" aria-label="Close AI Assist">✕ Close</button>
     </div>
   </div>
 
   <div class="wiki-rag-toolbar wiki-rag-sessions">
     <label for="wikiRagSessionSelect">Chat</label>
-    <select id="wikiRagSessionSelect" aria-label="Lab Wiki AI chat threads" title="Switch between saved Lab Wiki AI chats"></select>
+    <select id="wikiRagSessionSelect" aria-label="AI Assist chat threads" title="Switch between saved AI Assist chats"></select>
     <button id="wikiRagNewChat" type="button" class="btn small" title="Start a new chat while keeping earlier chats saved">＋ New</button>
     <button id="wikiRagDeleteChat" type="button" class="btn small danger" title="Delete the current saved chat thread" aria-label="Delete current chat">🗑</button>
   </div>
 
   <div class="wiki-rag-toolbar">
     <label for="wikiRagQuickModel">Model</label>
-    <select id="wikiRagQuickModel" aria-label="Lab Wiki AI model" title="Switch model on the fly (e.g. 7b for quick lookups, 14b for complex tables)"></select>
+    <select id="wikiRagQuickModel" aria-label="AI Assist model" aria-describedby="wikiRagAutoHint" title="Choose a model or use Auto"></select>
   </div>
+  <div id="wikiRagAutoHint" class="wiki-rag-auto-hint" hidden></div>
 
   <div id="wikiRagPrivacy" class="wiki-rag-privacy" hidden></div>
 
@@ -165,7 +166,7 @@
       </div>
       <div class="wiki-rag-field">
         <label for="ragCfgModelSelect">Model</label>
-        <select id="ragCfgModelSelect" aria-label="Lab Wiki AI model setting"></select>
+        <select id="ragCfgModelSelect" aria-label="AI Assist model setting"></select>
         <input id="ragCfgModel" class="wiki-rag-custom-model" type="text" placeholder="Custom model ID (e.g. qwen2.5:14b)" autocomplete="off" hidden>
       </div>
     </div>

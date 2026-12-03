@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock, patch
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
@@ -17,6 +18,49 @@ if str(BACKEND_DIR) not in sys.path:
 from fastapi import HTTPException  # noqa: E402
 import rag_server  # noqa: E402
 import sync_wiki  # noqa: E402
+
+
+class AutoModelTests(unittest.IsolatedAsyncioTestCase):
+    async def test_health_exposes_the_configured_auto_alternate(self) -> None:
+        with patch.object(rag_server, "AUTO_COMPLEX_MODEL", "gemma-test"):
+            health = await rag_server.health()
+            self.assertTrue(health["local_auto"])
+            self.assertEqual(health["local_auto_complex_model"], "gemma-test")
+        with patch.object(rag_server, "AUTO_COMPLEX_MODEL", ""):
+            health = await rag_server.health()
+            self.assertFalse(health["local_auto"])
+            self.assertIsNone(health["local_auto_complex_model"])
+
+    async def test_auto_routing_uses_registry_only_for_synthesis(self) -> None:
+        tag = "gemma4:26b-a4b-it-mtp-q4_K_M"
+        hits = [{"title": "Equipment register", "section": "Keys"}]
+        with patch.object(rag_server, "DEFAULT_LOCAL_MODEL", "qwen2.5:7b"), \
+                patch.object(rag_server, "AUTO_COMPLEX_MODEL", tag), \
+                patch.object(rag_server, "fetch_local_models", new_callable=AsyncMock) as fetch:
+            fetch.return_value = ["qwen2.5:7b", tag]
+            self.assertEqual(await rag_server.resolve_local_model("auto", "Where are the keys?", hits), "qwen2.5:7b")
+            self.assertEqual(await rag_server.resolve_local_model("phi4:14b", "Compare the lists.", hits), "phi4:14b")
+            self.assertEqual(await rag_server.resolve_local_model("auto", "Compare the lists.", []), "qwen2.5:7b")
+            fetch.assert_not_awaited()
+            self.assertEqual(await rag_server.resolve_local_model("auto", "Compare the lists.", hits), tag)
+            fetch.assert_awaited_once()
+            fetch.return_value = ["qwen2.5:7b"]
+            self.assertEqual(await rag_server.resolve_local_model("auto", "Compare the lists.", hits), "qwen2.5:7b")
+
+    async def test_chat_reports_the_backend_selected_model(self) -> None:
+        async def stream(messages, model):
+            self.assertEqual(model, "gemma-test")
+            yield "The records match."
+
+        with patch.object(rag_server.rag_index, "search", new=AsyncMock(return_value=[])), \
+                patch.object(rag_server, "resolve_local_model", new=AsyncMock(return_value="gemma-test")), \
+                patch.object(rag_server, "stream_ollama", new=stream):
+            response = await rag_server.chat(rag_server.ChatRequest(query="Compare fictional records.", model="auto"))
+            body = "".join([part async for part in response.body_iterator])
+            events = [json.loads(line[6:]) for line in body.splitlines() if line.startswith("data: ")]
+            self.assertEqual([event["type"] for event in events], ["sources", "token", "done"])
+            self.assertEqual(events[0]["model"], "gemma-test")
+            self.assertTrue(events[0]["auto_model"])
 
 
 class AuthTests(unittest.TestCase):
