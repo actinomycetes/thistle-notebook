@@ -71,8 +71,8 @@
       "turns": [
         {
           "ask": "In Plasmid and Cell Line Inventory.xlsx, what selection resistance and storage location are listed for plasmid pSYN-412?",
-          "require": ["puromycin", "freezer b", "\\bbox 12\\b"],
-          "forbid": ["hygromycin", "freezer c", "\\bbox 21\\b"],
+          "require": ["puromycin", "\\bfreezer b\\b", "\\bbox 12\\b"],
+          "forbid": ["hygromycin", "\\bfreezer c\\b", "\\bbox 21\\b"],
           "sources": [["inventory_xlsx", "Worksheet Plasmids"]]
         },
         {
@@ -193,8 +193,8 @@
         },
         {
           "ask": "Switching topics back to plasmid inventory: what selection resistance and freezer box are listed for plasmid pSYN-421?",
-          "require": ["hygromycin", "freezer c", "\\bbox 21\\b"],
-          "forbid": ["puromycin", "freezer b", "\\bbox 12\\b"],
+          "require": ["hygromycin", "\\bfreezer c\\b", "\\bbox 21\\b"],
+          "forbid": ["puromycin", "\\bfreezer b\\b", "\\bbox 12\\b"],
           "sources": [["inventory_xlsx", "Worksheet Plasmids"]]
         }
       ]

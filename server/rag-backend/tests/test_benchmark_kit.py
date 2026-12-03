@@ -63,6 +63,17 @@ class UnifiedBenchmarkKitTests(unittest.TestCase):
         self.assertIn("hygromycin", bad["forbidden_patterns"])
         self.assertFalse(bad["source_checks_pass"])
 
+        # Regression: "Freezer Box:" must not falsely match forbidden "\bfreezer b\b" on pSYN-421 turn
+        turn_421 = suite["series"][5]["turns"][2]
+        ok_421 = bench_run.score(
+            "- Selection Resistance: Hygromycin\n- Freezer Box: -80C Freezer C, Box 21",
+            good_sources,
+            turn_421,
+            titles,
+        )
+        self.assertTrue(ok_421["answer_checks_pass"])
+        self.assertEqual(ok_421["forbidden_patterns"], [])
+
     def test_compare_pair_and_directory_matrix_output(self) -> None:
         def _fake_report(host: str, ttft: float, total: float, vram_gb: float, ctx: int) -> dict:
             size_bytes = int(5.0 * (1024**3))
