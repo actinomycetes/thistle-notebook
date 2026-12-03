@@ -202,8 +202,7 @@ class AttachmentTests(unittest.TestCase):
 
         with patch.object(wa, "MAX_SHEET_ROWS", 15), \
              patch.object(wa, "MAX_SHEET_COLS_FULL", 8), \
-             patch.object(wa, "MAX_SHEET_WIDE_ROWS", 10), \
-             patch.object(wa, "SUMMARY_PREVIEW_ROWS", 4):
+             patch.object(wa, "MAX_SHEET_WIDE_ROWS", 10):
             text = extract_sections("HHV6B_DEG_and_qPCR.xlsx", saved(book))
 
         # Small sibling sheet stays indexed in full.
@@ -215,13 +214,48 @@ class AttachmentTests(unittest.TestCase):
         self.assertIn("## Worksheet DEG Counts", text)
         self.assertIn("Dataset summary: large worksheet (35 non-empty rows", text)
         self.assertIn("Columns: GeneID, Log2FC, Padj", text)
-        self.assertIn("GENE_0001", text)
+        self.assertNotIn("GENE_0001", text)
         self.assertNotIn("GENE_0030", text)
-        self.assertIn("remaining rows omitted", text)
+        self.assertIn("raw rows omitted", text)
 
         # Wide numeric trace sheet is also condensed.
         self.assertIn("## Worksheet Amplification Values", text)
         self.assertIn("Dataset summary: large worksheet (16 non-empty rows, up to 12 populated columns", text)
+
+    def test_text_and_delimited_attachments(self):
+        self.assertIn("Extraction note", extract_sections("note.txt", b"Extraction note"))
+        self.assertIn("\\## Reading", extract_sections("note.md", b"## Reading\nTake note."))
+        self.assertIn('A (Sample): Orchid, tray 4', extract_sections(
+            "table.csv", b'Sample,Reading\r\n"Orchid, tray 4",0\r\n',
+        ))
+        self.assertIn("B (Reading): 17", extract_sections(
+            "table.tsv", "Sample\tReading\nOrchid\t17\n".encode("utf-16"),
+        ))
+
+    def test_large_csv_keeps_headers_and_omits_all_rows(self):
+        from wiki_attachments import _sheet_markdown
+
+        with patch("wiki_attachments.MAX_SHEET_ROWS", 2):
+            result = extract_sections("counts.csv", b"Sample,Reading\nOrchid,17\nCedar,28\n")
+        self.assertIn("Columns: Sample, Reading", result)
+        self.assertNotIn("Orchid", result)
+        self.assertNotIn("Cedar", result)
+        numeric = _sheet_markdown([["1,000", "5%"], ["12", "7"]], max_rows=1)
+        self.assertNotIn("Columns:", numeric)
+        self.assertNotIn("1,000", numeric)
+
+    def test_standalone_images_pass_to_ocr(self):
+        from PIL import Image
+
+        for extension, fmt in (("png", "PNG"), ("jpg", "JPEG"), ("tiff", "TIFF")):
+            with self.subTest(extension=extension), BytesIO() as stream:
+                with Image.new("RGB", (32, 18), "white") as image:
+                    image.save(stream, format=fmt)
+                with patch("wiki_attachments._ocr_image", return_value="Fictional ticket 42") as ocr:
+                    text = extract_sections(f"scan.{extension}", stream.getvalue())
+                ocr.assert_called_once()
+                self.assertIn("## Image page 1", text)
+                self.assertIn("Fictional ticket 42", text)
 
     def test_extracted_text_char_cap_truncates_cleanly(self):
         import wiki_attachments as wa

@@ -7,10 +7,11 @@ beautifulsoup4>=4.12.3
 markdownify>=0.12.1
 playwright>=1.44.0
 pydantic>=2.7.0
-pypdf>=5.0
+pypdf[crypto]>=5.0
 python-docx>=1.1.2
 openpyxl>=3.1
 xlrd>=2.0
+python-calamine>=0.10.0
 python-pptx>=1.0
 # openpyxl uses defusedxml when installed. Word and PowerPoint readers use lxml.
 defusedxml>=0.7

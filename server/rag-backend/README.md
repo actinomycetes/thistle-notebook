@@ -47,13 +47,18 @@ Each sync lists attachments on every page, follows pagination, and extracts supp
 
 | File type | Searchable content |
 | --- | --- |
-| PDF | Embedded text by page. Install Tesseract on the sync host for local OCR of pages without a text layer. |
+| PDF | Embedded text by page. Install Tesseract on the sync host for local OCR of pages without a text layer. AES support requires the installed PDF cryptography dependency and access to the document. |
 | Word (.docx) | Body paragraphs and table cells in document order. |
-| Excel (.xlsx, .xlsm, .xls) | All worksheets with sheet names, row numbers, column positions and first-row labels. Formulas use cached values when available. |
+| Excel (.xlsx, .xlsm, .xls) | Worksheets with sheet names, row numbers, column positions and first-row labels. Formulas use cached values when available. The legacy XLS reader retries with Calamine if xlrd cannot locate a workbook stream due to an indexing error. |
 | PowerPoint (.pptx) | Slide text, grouped shapes and tables, with slide numbers. |
-| Older Word (.doc) and PowerPoint (.ppt) | Install `antiword` and `catppt` respectively on the sync host's PATH for plain-text extraction. |
+| Older Word (.doc) and PowerPoint (.ppt) | `antiword` for Word, with built-in `textutil` as a macOS fallback. `catppt` for PowerPoint. |
+| CSV and TSV | Delimited text with row and column positions. Large tables use the same metadata-only summary as workbooks. |
+| Plain text and Markdown (.txt, .md, .markdown) | Searchable source text linked to the attachment. |
+| PNG, JPEG, and TIFF | Local Tesseract OCR with image page labels. |
 
-Downloads use the existing authenticated wiki session and same-origin links. A failed listing or network download stops sync before reconciliation, preserving the previous export. An oversized or unreadable attachment is logged and omitted from the refreshed index. Other pages and files still sync. Unsupported extensions are ignored. Image-only pages without OCR output are logged. Files over 64 MiB and Office packages over 256 MiB expanded exceed the extractor limits. Oversized worksheets (default > 2,000 rows, > 600 KB, or wide numeric traces > 40 columns × 100 rows — configurable via `MAX_ATTACHMENT_SHEET_ROWS`, `MAX_ATTACHMENT_SHEET_CHARS`, `MAX_ATTACHMENT_SHEET_COLS_FULL`, `MAX_ATTACHMENT_SHEET_WIDE_ROWS`) are automatically condensed into a searchable dataset summary (worksheet name, column headers, row count, sample rows, and link to the full attachment) so users can discover omics datasets without embedding hundreds of thousands of raw numeric rows. Extracted text per attachment is also capped at `MAX_ATTACHMENT_CHARS` (default 600,000 chars). A completed sync removes text for deleted attachments and replaces earlier versions.
+Downloads use the existing authenticated wiki session and same-origin links. A failed listing or network download stops sync before reconciliation, preserving the previous export. An oversized or unreadable attachment is logged and omitted from the refreshed index. Other pages and files still sync. Unsupported extensions are ignored. Image-only pages without OCR output are logged. Files over 64 MiB and Office packages over 256 MiB expanded exceed the extractor limits.
+
+Large tables keep the file and sheet labels, non-empty row count, populated column count, detected headers, and a link to the full attachment. The index excludes their data rows, including preview rows. The defaults are more than 2,000 rows, 600,000 rendered characters, or more than 40 populated columns and 100 rows. Adjust the worksheet and delimited-table limits with `MAX_ATTACHMENT_SHEET_ROWS`, `MAX_ATTACHMENT_SHEET_CHARS`, `MAX_ATTACHMENT_SHEET_COLS_FULL`, and `MAX_ATTACHMENT_SHEET_WIDE_ROWS`. Each attachment is capped at `MAX_ATTACHMENT_CHARS` (600,000 by default). A completed sync removes text for deleted attachments and replaces earlier versions.
 
 ## Production Deployment & Nightly Auto-Update
 
