@@ -79,6 +79,26 @@ LAB_TOKEN_FILE = Path(os.getenv("LAB_TOKEN_FILE", str(BASE_DIR / "lab_token.txt"
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
 EMBED_MODEL = os.getenv("EMBED_MODEL", "bge-m3")
 DEFAULT_LOCAL_MODEL = os.getenv("DEFAULT_LOCAL_MODEL", "qwen2.5:7b")
+
+
+def _parse_bool_env(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    low = raw.strip().lower()
+    if low in ("1", "true", "yes", "on"):
+        return True
+    if low in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
+try:
+    OLLAMA_NUM_CTX = max(0, int(os.getenv("OLLAMA_NUM_CTX", "16384")))
+except ValueError:
+    OLLAMA_NUM_CTX = 16384
+OLLAMA_THINK = _parse_bool_env("OLLAMA_THINK", False)
+
 try:
     MAX_CONCURRENT_LOCAL_CHATS = max(1, int(os.getenv("MAX_CONCURRENT_LOCAL_CHATS", "2")))
 except ValueError:
@@ -983,28 +1003,68 @@ async def iter_with_keepalive(
             await asyncio.gather(producer, return_exceptions=True)
 
 
+def build_ollama_chat_payload(
+    messages: list[dict[str, str]],
+    model: str,
+    *,
+    num_ctx: int | None = None,
+    think: bool | None = None,
+    include_think: bool = True,
+) -> dict[str, Any]:
+    """Build an Ollama /api/chat streaming payload with explicit context length and thinking control."""
+    payload: dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+        "stream": True,
+    }
+    if include_think:
+        payload["think"] = OLLAMA_THINK if think is None else bool(think)
+    effective_ctx = OLLAMA_NUM_CTX if num_ctx is None else max(0, int(num_ctx))
+    if effective_ctx > 0:
+        payload["options"] = {"num_ctx": effective_ctx}
+    return payload
+
+
 async def _stream_ollama_raw(messages: list[dict[str, str]], model: str) -> AsyncIterator[str]:
     if httpx is None:
         raise RuntimeError("httpx is required for Ollama streaming.")
     async with httpx.AsyncClient(timeout=httpx.Timeout(300.0, connect=10.0)) as client:
-        async with client.stream(
-            "POST",
-            f"{OLLAMA_BASE_URL}/api/chat",
-            json={"model": model, "messages": messages, "stream": True},
-        ) as res:
-            if res.status_code >= 400:
-                body = (await res.aread()).decode("utf-8", errors="replace")[:300]
-                raise RuntimeError(f"Ollama returned HTTP {res.status_code}: {body}")
-            async for line in res.aiter_lines():
-                if not line.strip():
-                    continue
-                try:
-                    data = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                content = data.get("message", {}).get("content")
-                if content:
-                    yield str(content)
+        for attempt_include_think in (True, False):
+            payload = build_ollama_chat_payload(
+                messages,
+                model,
+                include_think=attempt_include_think,
+            )
+            async with client.stream(
+                "POST",
+                f"{OLLAMA_BASE_URL}/api/chat",
+                json=payload,
+            ) as res:
+                if res.status_code >= 400:
+                    body = (await res.aread()).decode("utf-8", errors="replace")[:300]
+                    if (
+                        attempt_include_think
+                        and res.status_code == 400
+                        and "think" in body.lower()
+                    ):
+                        logger.info(
+                            "Ollama model %s rejected 'think' option (%s); retrying without 'think'.",
+                            model,
+                            body.strip(),
+                        )
+                        continue
+                    raise RuntimeError(f"Ollama returned HTTP {res.status_code}: {body}")
+                async for line in res.aiter_lines():
+                    if not line.strip():
+                        continue
+                    try:
+                        data = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    content = data.get("message", {}).get("content")
+                    if content:
+                        yield str(content)
+                return
 
 
 async def stream_ollama(
@@ -1164,6 +1224,8 @@ async def health(_auth: None = Depends(verify_token)) -> dict[str, Any]:
         "default_local_model": DEFAULT_LOCAL_MODEL,
         "default_elm_model": DEFAULT_ELM_MODEL,
         "max_concurrent_local_chats": MAX_CONCURRENT_LOCAL_CHATS,
+        "ollama_num_ctx": OLLAMA_NUM_CTX,
+        "ollama_think": OLLAMA_THINK,
     }
 
 

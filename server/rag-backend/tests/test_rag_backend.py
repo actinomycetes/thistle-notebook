@@ -1003,8 +1003,94 @@ class SyncReconciliationAndPersistenceTests(unittest.TestCase):
                     self.assertEqual(await task, 1)
                     after = await rag_server.health(_auth=None)
                     self.assertFalse(after["reindexing"])
+                    self.assertEqual(after["ollama_num_ctx"], rag_server.OLLAMA_NUM_CTX)
+                    self.assertEqual(after["ollama_think"], rag_server.OLLAMA_THINK)
 
         asyncio.run(run())
+
+
+class OllamaPayloadAndFallbackTests(unittest.TestCase):
+    def test_build_ollama_chat_payload_sets_num_ctx_and_think(self) -> None:
+        msgs = [{"role": "user", "content": "Hello"}]
+        p_default = rag_server.build_ollama_chat_payload(msgs, "gemma4:12b")
+        self.assertEqual(p_default["model"], "gemma4:12b")
+        self.assertTrue(p_default["stream"])
+        self.assertIs(p_default["think"], False)
+        self.assertEqual(p_default["options"], {"num_ctx": 16384})
+
+        p_no_ctx = rag_server.build_ollama_chat_payload(msgs, "qwen2.5:7b", num_ctx=0, think=True)
+        self.assertIs(p_no_ctx["think"], True)
+        self.assertNotIn("options", p_no_ctx)
+
+        p_no_think = rag_server.build_ollama_chat_payload(msgs, "qwen2.5:7b", num_ctx=8192, include_think=False)
+        self.assertNotIn("think", p_no_think)
+        self.assertEqual(p_no_think["options"], {"num_ctx": 8192})
+
+    def test_stream_ollama_raw_retries_without_think_on_400_think_error(self) -> None:
+        sent_payloads: list[dict[str, Any]] = []
+
+        class _FakeResponse:
+            def __init__(self, status_code: int, body: bytes = b"", lines: list[str] | None = None) -> None:
+                self.status_code = status_code
+                self._body = body
+                self._lines = lines or []
+
+            async def __aenter__(self) -> "_FakeResponse":
+                return self
+
+            async def __aexit__(self, *args: Any) -> None:
+                return None
+
+            async def aread(self) -> bytes:
+                return self._body
+
+            async def aiter_lines(self):
+                for line in self._lines:
+                    yield line
+
+        class _FakeClient:
+            def __init__(self, timeout: Any = None) -> None:
+                self.timeout = timeout
+
+            async def __aenter__(self) -> "_FakeClient":
+                return self
+
+            async def __aexit__(self, *args: Any) -> None:
+                return None
+
+            def stream(self, _method: str, _url: str, json: dict[str, Any]) -> _FakeResponse:
+                sent_payloads.append(dict(json))
+                if "think" in json:
+                    return _FakeResponse(400, body=b'{"error":"model does not support thinking"}')
+                return _FakeResponse(
+                    200,
+                    lines=[
+                        '{"message":{"role":"assistant","content":"Hello "},"done":false}',
+                        '{"message":{"role":"assistant","content":"world"},"done":true}',
+                    ],
+                )
+
+        class _FakeHttpx:
+            AsyncClient = _FakeClient
+            Timeout = lambda *a, **kw: None  # noqa: E731
+
+        async def run() -> list[str]:
+            prev = rag_server.httpx
+            rag_server.httpx = _FakeHttpx
+            try:
+                out: list[str] = []
+                async for tok in rag_server._stream_ollama_raw([{"role": "user", "content": "Hi"}], "legacy:7b"):
+                    out.append(tok)
+                return out
+            finally:
+                rag_server.httpx = prev
+
+        tokens = asyncio.run(run())
+        self.assertEqual("".join(tokens), "Hello world")
+        self.assertEqual(len(sent_payloads), 2)
+        self.assertIn("think", sent_payloads[0])
+        self.assertNotIn("think", sent_payloads[1])
+        self.assertEqual(sent_payloads[1]["options"], {"num_ctx": rag_server.OLLAMA_NUM_CTX})
 
 
 if __name__ == "__main__":

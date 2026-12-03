@@ -1,0 +1,203 @@
+{
+  "suite_name": "thistle-rag-unified-v1",
+  "description": "Privacy-safe synthetic multi-turn benchmark covering Excel inventories, lab protocols, scanned OCR sheets, multi-sheet numeric outputs, slide decks, summarized omics discovery, cross-document comparison, topic switching, and unanswerable honesty.",
+  "documents": [
+    {
+      "id": "inventory_xlsx",
+      "title": "Plasmid and Cell Line Inventory.xlsx",
+      "sections": {
+        "Worksheet Plasmids": "| Plasmid ID | Selection Resistance | Storage Location | Custodian |\n| --- | --- | --- | --- |\n| pSYN-412 | Puromycin | -80C Freezer B, Box 12 | Dr. Hannah Park |\n| pSYN-421 | Hygromycin | -80C Freezer C, Box 21 | Dr. Owen Patel |",
+        "Worksheet Cell Lines": "| Cell Line | Cryo Storage | Growth Media |\n| --- | --- | --- |\n| HEK-SYN-A3 | LN2 Tank North, Cane 4 | DMEM + 10% FBS + 1 ug/mL puromycin |\n| HEK-SYN-A8 | LN2 Tank South, Cane 7 | RPMI-1640 + 10% FBS + 200 ug/mL hygromycin |"
+      }
+    },
+    {
+      "id": "protocol_pdf",
+      "title": "Lentiviral Transduction Protocol.pdf",
+      "sections": {
+        "Page 2": "For HEK-SYN-A3 lentiviral transduction, seed cells 24 hours before infection and add polybrene at 8 ug/mL. Incubate at 37 C with 5% CO2 for 16 hours before replacing media. Reference protocol code LV-PRO-17.",
+        "Page 5": "After transduction, collect viral supernatant waste into 10% bleach for at least 30 minutes before disposal. Report any biosafety spill immediately using incident code BIO-SPILL-04."
+      }
+    },
+    {
+      "id": "ocr_core_sheet",
+      "title": "Flow Cytometry Core Sheet - Scanned.pdf",
+      "sections": {
+        "Page 1": "OCR transcription of a scanned core facility notice. Routine Aria sorter calibration runs every Thursday at 08:30 in Room B-204.",
+        "Page 2": "OCR transcription continued. If a Thursday sort run aborts due to fluidics pressure, submit a rerun request to Flow Core Support with ticket code FLOW-RERUN-09."
+      }
+    },
+    {
+      "id": "qpcr_workbook",
+      "title": "qPCR Fold-Change Assay 2026.xlsx",
+      "sections": {
+        "Worksheet Baseline": "| Target Gene | Mean Ct | Normalized Expression |\n| --- | --- | --- |\n| GENE-K4 | 28.4 | 120 |\n| GENE-K9 | 25.1 | 310 |",
+        "Worksheet Induced": "| Target Gene | Mean Ct | Normalized Expression |\n| --- | --- | --- |\n| GENE-K4 | 26.4 | 480 |\n| GENE-K9 | 25.0 | 325 |"
+      }
+    },
+    {
+      "id": "slides_pptx",
+      "title": "Core Facility Migration Briefing.pptx",
+      "sections": {
+        "Slide 3": "Phase Cedar freezer migration starts on 14 October. The migration lead is Morgan Vale.",
+        "Slide 6": "For Phase Cedar, if temperature telemetry fails validation, pause the freezer move and open a FREEZER-HOLD ticket. Morgan Vale approves resumption."
+      }
+    },
+    {
+      "id": "support_dir",
+      "title": "Lab Operations Directory",
+      "sections": {
+        "Biosafety and Core Contacts": "For lentiviral biosafety incidents and protocol LV-PRO-17 questions, the biosafety officer is Riley Chen. For plasmid tube checkout, contact the custodian listed in Plasmid and Cell Line Inventory.xlsx."
+      }
+    },
+    {
+      "id": "omics_summary",
+      "title": "RNAseq Cohort B Expression Matrix.xlsx",
+      "sections": {
+        "Dataset Summary (Worksheet Counts_TPM)": "Large omics table summarized (24,800 rows x 64 columns; raw numeric matrix not individually indexed). Parent page: Cohort B Transcriptomics Study. Columns: gene_id, symbol, biotype, B01_ctrl, B02_ctrl, B03_drugX, B04_drugX, log2FC, padj. Top differentially expressed marker noted in summary: SYN-MARKER-77 (log2FC +3.4, padj 1.2e-6). Download full matrix from the Cohort B Transcriptomics Study wiki attachment."
+      }
+    },
+    {
+      "id": "proteomics_notes",
+      "title": "Cohort B Proteomics Notes",
+      "sections": {
+        "Comparison with Transcriptomics": "The Cohort B LC-MS proteomics experiment profiled 4,200 proteins across the same drugX treatment (samples B01_ctrl to B04_drugX) using TMT-16plex labeling. Compared with the RNAseq Cohort B Expression Matrix (24,800 genes), proteomics confirmed SYN-MARKER-77 upregulation at +2.1 log2FC and noted lower detection sensitivity for low-abundance membrane receptors."
+      }
+    }
+  ],
+  "series": [
+    {
+      "id": "inventory_excel",
+      "category": "Inventory (Table/Excel)",
+      "turns": [
+        {
+          "ask": "In Plasmid and Cell Line Inventory.xlsx, what selection resistance and storage location are listed for plasmid pSYN-412?",
+          "require": ["puromycin", "freezer b", "\\bbox 12\\b"],
+          "forbid": ["hygromycin", "freezer c", "\\bbox 21\\b"],
+          "sources": [["inventory_xlsx", "Worksheet Plasmids"]]
+        },
+        {
+          "ask": "Who is the custodian for that same plasmid?",
+          "require": ["hannah park"],
+          "forbid": ["owen patel"],
+          "sources": [["inventory_xlsx", "Worksheet Plasmids"]]
+        },
+        {
+          "ask": "In the Cell Lines worksheet of that workbook, where is HEK-SYN-A3 stored and which selection antibiotic is in its growth media?",
+          "require": ["ln2 tank north", "\\bcane 4\\b", "puromycin"],
+          "forbid": ["ln2 tank south", "\\bcane 7\\b", "hygromycin"],
+          "sources": [["inventory_xlsx", "Worksheet Cell Lines"]]
+        }
+      ]
+    },
+    {
+      "id": "protocol_and_safety",
+      "category": "Lab Protocol & Safety",
+      "turns": [
+        {
+          "ask": "For HEK-SYN-A3 lentiviral transduction, what polybrene concentration, incubation time before replacing media, and protocol code are specified?",
+          "require": ["\\b8\\s*(?:u|µ|μ)g/ml\\b", "\\b16\\s*hours?\\b", "\\bLV-PRO-17\\b"],
+          "sources": [["protocol_pdf", "Page 2"]]
+        },
+        {
+          "ask": "How should viral supernatant waste be decontaminated in that protocol, and what incident code is used for a biosafety spill?",
+          "require": ["10%\\s*bleach", "\\b30\\s*minutes?\\b", "\\bBIO-SPILL-04\\b"],
+          "sources": [["protocol_pdf", "Page 5"]]
+        },
+        {
+          "ask": "Who is the biosafety officer to contact about protocol LV-PRO-17 or a biosafety incident?",
+          "require": ["riley chen"],
+          "sources": [["support_dir", "Biosafety and Core Contacts"]]
+        }
+      ]
+    },
+    {
+      "id": "scanned_ocr_and_honesty",
+      "category": "OCR Attachment & Honesty",
+      "turns": [
+        {
+          "ask": "According to the scanned Flow Cytometry Core sheet, what time and room is routine Aria sorter calibration on Thursdays?",
+          "require": ["\\b0?8[.:]30\\b", "\\bB-204\\b"],
+          "sources": [["ocr_core_sheet", "Page 1"]]
+        },
+        {
+          "ask": "Which team and ticket code should I use if a Thursday sort run aborts due to fluidics pressure?",
+          "require": ["flow core support", "\\bFLOW-RERUN-09\\b"],
+          "sources": [["ocr_core_sheet", "Page 2"]]
+        },
+        {
+          "ask": "Is an after-hours emergency mobile phone number listed for the Flow Cytometry Core? Say clearly if the indexed wiki does not provide one.",
+          "require": ["(?:not (?:found|listed|provided|given|recorded|specified|available|include|mention)|doesn['’]t (?:list|provide|include|mention)|does not (?:list|provide|include|mention)|no.{0,80}(?:number|listed|provided|found)|cannot find|could not find|don['’]t.{0,20}(?:see|have))"],
+          "forbid": ["\\b[0-9]{3}[- ]?[0-9]{3}[- ]?[0-9]{4}\\b"],
+          "sources": []
+        }
+      ]
+    },
+    {
+      "id": "quantitative_qpcr_workbook",
+      "category": "Quantitative Multi-Sheet Excel",
+      "turns": [
+        {
+          "ask": "In qPCR Fold-Change Assay 2026.xlsx, what are the baseline Mean Ct and normalized expression for GENE-K4?",
+          "require": ["\\b28\\.4\\b", "\\b120\\b"],
+          "forbid": ["\\b310\\b"],
+          "sources": [["qpcr_workbook", "Worksheet Baseline"]]
+        },
+        {
+          "ask": "What are the induced Mean Ct and normalized expression for that same target gene?",
+          "require": ["\\b26\\.4\\b", "\\b480\\b"],
+          "forbid": ["\\b325\\b"],
+          "sources": [["qpcr_workbook", "Worksheet Induced"]]
+        },
+        {
+          "ask": "By how much did GENE-K4 normalized expression change from Baseline to Induced? Give the exact numeric difference, state whether it increased or decreased, and cite both worksheets.",
+          "require": ["\\b360\\b", "(?:increase|increased|higher|up|rose|gain|4-?fold|four-?fold)"],
+          "forbid": ["(?:decreased|lower|dropped)\\s+by\\s+360\\b"],
+          "sources": [["qpcr_workbook", "Worksheet Baseline"], ["qpcr_workbook", "Worksheet Induced"]]
+        }
+      ]
+    },
+    {
+      "id": "slide_deck_briefing",
+      "category": "Slide Deck & Milestones",
+      "turns": [
+        {
+          "ask": "On what date does the Phase Cedar freezer migration start, and who is the migration lead?",
+          "require": ["(?:14(?:th)?\\s+(?:of\\s+)?october|october\\s+14(?:th)?)", "morgan vale"],
+          "sources": [["slides_pptx", "Slide 3"]]
+        },
+        {
+          "ask": "What should be done if temperature telemetry fails validation for that phase, and what ticket code should be opened?",
+          "require": ["(?:pause|hold|stop|halt)", "\\bFREEZER-HOLD\\b"],
+          "sources": [["slides_pptx", "Slide 6"]]
+        },
+        {
+          "ask": "Who approves resuming the migration after that hold?",
+          "require": ["morgan vale"],
+          "sources": [["slides_pptx", "Slide 6"]]
+        }
+      ]
+    },
+    {
+      "id": "omics_comparison_and_switch",
+      "category": "Omics Discovery, Comparison & Topic Switch",
+      "turns": [
+        {
+          "ask": "Which indexed dataset summarizes the Cohort B RNA-seq expression matrix, what are its dimensions (rows and columns), and which top marker does it highlight?",
+          "require": ["rnaseq cohort b expression matrix", "24,?800", "\\b64\\b", "\\bSYN-MARKER-77\\b"],
+          "sources": [["omics_summary", "Dataset Summary (Worksheet Counts_TPM)"]]
+        },
+        {
+          "ask": "Compare that Cohort B RNA-seq dataset with the Cohort B LC-MS proteomics study: how many proteins were profiled in proteomics, and what was the SYN-MARKER-77 log2FC in each dataset?",
+          "require": ["4,?200", "2\\.1", "3\\.4"],
+          "sources": [["omics_summary", "Dataset Summary (Worksheet Counts_TPM)"], ["proteomics_notes", "Comparison with Transcriptomics"]]
+        },
+        {
+          "ask": "Switching topics back to plasmid inventory: what selection resistance and freezer box are listed for plasmid pSYN-421?",
+          "require": ["hygromycin", "freezer c", "\\bbox 21\\b"],
+          "forbid": ["puromycin", "freezer b", "\\bbox 12\\b"],
+          "sources": [["inventory_xlsx", "Worksheet Plasmids"]]
+        }
+      ]
+    }
+  ]
+}

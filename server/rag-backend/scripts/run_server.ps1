@@ -24,6 +24,17 @@ if ($antiwordHome) {
     $env:ANTIWORDHOME = $antiwordHome
 }
 
+# Propagate Machine/User Ollama GPU & context settings so headless `ollama serve` inherits them under Task Scheduler.
+foreach ($ollamaVar in @("OLLAMA_IGPU_ENABLE", "OLLAMA_VULKAN", "OLLAMA_CONTEXT_LENGTH", "OLLAMA_FLASH_ATTENTION", "OLLAMA_KV_CACHE_TYPE", "OLLAMA_NUM_PARALLEL", "OLLAMA_KEEP_ALIVE")) {
+    $val = [Environment]::GetEnvironmentVariable($ollamaVar, "Machine")
+    if (-not $val) {
+        $val = [Environment]::GetEnvironmentVariable($ollamaVar, "User")
+    }
+    if ($val) {
+        Set-Item -Path "Env:$ollamaVar" -Value $val
+    }
+}
+
 # Resolve Python executable from configured venv, C:\wiki-sync\venv, or server/rag-backend/.venv.
 $venvCandidates = @()
 if ($VenvDir) { $venvCandidates += $VenvDir }
