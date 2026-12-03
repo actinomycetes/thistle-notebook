@@ -13,7 +13,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
-IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".tif", ".tiff"}
+IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".heic", ".heif"}
 DELIMITERS = {".csv": ",", ".tsv": "\t"}
 TEXT_SUFFIXES = {".txt", ".md", ".markdown"}
 SUPPORTED = {
@@ -58,15 +58,30 @@ def _row(values, headers=()):
 
 def _word(data):
     from docx import Document
+    from docx.opc.constants import RELATIONSHIP_TYPE
     from docx.table import Table
+    from PIL import UnidentifiedImageError
 
     lines = []
-    for block in Document(data).iter_inner_content():
+    document = Document(data)
+    for block in document.iter_inner_content():
         if isinstance(block, Table):
             lines.extend(_table_lines([cell.text for cell in row.cells] for row in block.rows))
         else:
             lines.append(block.text)
-    yield "Document", "\n".join(lines)
+    text = "\n".join(lines)
+    yield "Document", text
+    if not text.strip() and shutil.which("tesseract"):
+        for index, part in enumerate(
+            (rel.target_part for rel in document.part.rels.values()
+             if rel.reltype == RELATIONSHIP_TYPE.IMAGE and not rel.is_external),
+            1,
+        ):
+            try:
+                for name, body in _image_pages(BytesIO(part.blob)):
+                    yield f"Embedded image {index} ({name.lower()})", body
+            except UnidentifiedImageError:
+                continue
 
 
 def _xls_row(sheet, row_index, datemode):
@@ -260,14 +275,37 @@ def _ocr_image(image):
 
 
 def _image_pages(data):
-    from PIL import Image, ImageOps, ImageSequence
+    from PIL import Image, ImageSequence, UnidentifiedImageError
 
-    with Image.open(data) as image:
+    try:
+        image = Image.open(data)
+    except UnidentifiedImageError:
+        from pillow_heif import is_supported, open_heif
+
+        data.seek(0)
+        if not is_supported(data):
+            raise
+        data.seek(0)
+        for i, frame in enumerate(open_heif(data), 1):
+            width, height = frame.size
+            if width * height > 2 * Image.MAX_IMAGE_PIXELS:
+                raise Image.DecompressionBombError("HEIF frame exceeds the decoder pixel limit")
+            with frame.to_pillow() as image:
+                yield f"Image page {i}", _ocr_frame(image)
+        return
+
+    with image:
         for i, frame in enumerate(ImageSequence.Iterator(image), 1):
-            with ImageOps.exif_transpose(frame) as upright:
-                with upright.convert("RGB") as rgb:
-                    rgb.thumbnail((3200, 3200))
-                    yield f"Image page {i}", _ocr_image(rgb)
+            yield f"Image page {i}", _ocr_frame(frame)
+
+
+def _ocr_frame(frame):
+    from PIL import ImageOps
+
+    with ImageOps.exif_transpose(frame) as upright:
+        with upright.convert("RGB") as rgb:
+            rgb.thumbnail((3200, 3200))
+            return _ocr_image(rgb)
 
 
 def _pdf_pages(data):

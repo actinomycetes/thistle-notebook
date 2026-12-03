@@ -270,6 +270,34 @@ class AttachmentTests(unittest.TestCase):
                 self.assertIn("## Image page 1", text)
                 self.assertIn("Fictional ticket 42", text)
 
+    def test_heic_with_correct_or_misleading_extension(self):
+        from PIL import Image
+        from pillow_heif import from_pillow
+
+        with Image.new("RGB", (32, 24), "white") as image, BytesIO() as encoded:
+            from_pillow(image).save(encoded)
+            data = encoded.getvalue()
+        for filename in ("note.heic", "note.heif", "note.jpeg"):
+            with self.subTest(filename=filename):
+                with patch("wiki_attachments._ocr_image", return_value="Fictional ticket 43") as ocr:
+                    self.assertIn("Fictional ticket 43", extract_sections(filename, data))
+                ocr.assert_called_once()
+
+    def test_word_with_only_embedded_image_passes_to_ocr(self):
+        from PIL import Image
+
+        document = Document()
+        with Image.new("RGB", (32, 24), "white") as image, BytesIO() as encoded:
+            image.save(encoded, format="PNG")
+            encoded.seek(0)
+            document.add_picture(encoded)
+        with patch("wiki_attachments.shutil.which", return_value="/usr/bin/tesseract"):
+            with patch("wiki_attachments._ocr_image", return_value="Fictional ticket 44") as ocr:
+                result = extract_sections("scanned.docx", saved(document))
+        self.assertIn("## Embedded image 1 (image page 1)", result)
+        self.assertIn("Fictional ticket 44", result)
+        ocr.assert_called_once()
+
     def test_extracted_text_char_cap_truncates_cleanly(self):
         import wiki_attachments as wa
 

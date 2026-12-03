@@ -17,3 +17,4 @@ python-pptx>=1.0
 defusedxml>=0.7
 pypdfium2>=4.30
 Pillow>=10
+pillow-heif>=1.8.1,<2
