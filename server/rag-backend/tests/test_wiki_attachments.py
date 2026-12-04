@@ -123,8 +123,21 @@ class AttachmentTests(unittest.TestCase):
     def test_unreadable_attachment_allows_page_sync(self):
         wiki = Wiki()
         wiki.files["Schedule.xlsx"] = b"invalid office file"
-        docs = sync.crawl_with_attachments(wiki, wiki.base, "CAL", 1)
+        report = sync.AttachmentReport()
+        docs = sync.crawl_with_attachments(wiki, wiki.base, "CAL", 1, report=report)
         self.assertEqual([item["id"] for item in docs], ["1"])
+        report.record("Blank.png", "https://example.invalid/wiki/image", "No OCR text")
+        report.record("<Invalid>.png", "https://example.invalid/wiki/attachment", "Unreadable", "Check format.")
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "crawl.html"
+            report.write(path)
+            html = path.read_text()
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertIn("https://example.invalid/wiki/pages/viewpage.action?pageId=1&amp;preview=", html)
+            self.assertIn("BadZipFile", html)
+            self.assertIn("No OCR text", html)
+            self.assertNotIn("Blank.png", html)
+            self.assertIn("&lt;Invalid&gt;.png", html)
 
     def test_pdf_pages(self):
         pdf = PdfWriter()
@@ -202,8 +215,7 @@ class AttachmentTests(unittest.TestCase):
 
         with patch.object(wa, "MAX_SHEET_ROWS", 15), \
              patch.object(wa, "MAX_SHEET_COLS_FULL", 8), \
-             patch.object(wa, "MAX_SHEET_WIDE_ROWS", 10), \
-             patch.object(wa, "SUMMARY_PREVIEW_ROWS", 4):
+             patch.object(wa, "MAX_SHEET_WIDE_ROWS", 10):
             text = extract_sections("HHV6B_DEG_and_qPCR.xlsx", saved(book))
 
         # Small sibling sheet stays indexed in full.
@@ -215,13 +227,76 @@ class AttachmentTests(unittest.TestCase):
         self.assertIn("## Worksheet DEG Counts", text)
         self.assertIn("Dataset summary: large worksheet (35 non-empty rows", text)
         self.assertIn("Columns: GeneID, Log2FC, Padj", text)
-        self.assertIn("GENE_0001", text)
+        self.assertNotIn("GENE_0001", text)
         self.assertNotIn("GENE_0030", text)
-        self.assertIn("remaining rows omitted", text)
+        self.assertIn("raw rows omitted", text)
 
         # Wide numeric trace sheet is also condensed.
         self.assertIn("## Worksheet Amplification Values", text)
         self.assertIn("Dataset summary: large worksheet (16 non-empty rows, up to 12 populated columns", text)
+
+    def test_text_and_delimited_attachments(self):
+        self.assertIn("Extraction note", extract_sections("note.txt", b"Extraction note"))
+        self.assertIn("\\## Reading", extract_sections("note.md", b"## Reading\nTake note."))
+        self.assertIn('A (Sample): Orchid, tray 4', extract_sections(
+            "table.csv", b'Sample,Reading\r\n"Orchid, tray 4",0\r\n',
+        ))
+        self.assertIn("B (Reading): 17", extract_sections(
+            "table.tsv", "Sample\tReading\nOrchid\t17\n".encode("utf-16"),
+        ))
+
+    def test_large_csv_keeps_headers_and_omits_all_rows(self):
+        from wiki_attachments import _sheet_markdown
+
+        with patch("wiki_attachments.MAX_SHEET_ROWS", 2):
+            result = extract_sections("counts.csv", b"Sample,Reading\nOrchid,17\nCedar,28\n")
+        self.assertIn("Columns: Sample, Reading", result)
+        self.assertNotIn("Orchid", result)
+        self.assertNotIn("Cedar", result)
+        numeric = _sheet_markdown([["1,000", "5%"], ["12", "7"]], max_rows=1)
+        self.assertNotIn("Columns:", numeric)
+        self.assertNotIn("1,000", numeric)
+
+    def test_standalone_images_pass_to_ocr(self):
+        from PIL import Image
+
+        for extension, fmt in (("png", "PNG"), ("jpg", "JPEG"), ("tiff", "TIFF")):
+            with self.subTest(extension=extension), BytesIO() as stream:
+                with Image.new("RGB", (32, 18), "white") as image:
+                    image.save(stream, format=fmt)
+                with patch("wiki_attachments._ocr_image", return_value="Fictional ticket 42") as ocr:
+                    text = extract_sections(f"scan.{extension}", stream.getvalue())
+                ocr.assert_called_once()
+                self.assertIn("## Image page 1", text)
+                self.assertIn("Fictional ticket 42", text)
+
+    def test_heic_with_correct_or_misleading_extension(self):
+        from PIL import Image
+        from pillow_heif import from_pillow
+
+        with Image.new("RGB", (32, 24), "white") as image, BytesIO() as encoded:
+            from_pillow(image).save(encoded)
+            data = encoded.getvalue()
+        for filename in ("note.heic", "note.heif", "note.jpeg"):
+            with self.subTest(filename=filename):
+                with patch("wiki_attachments._ocr_image", return_value="Fictional ticket 43") as ocr:
+                    self.assertIn("Fictional ticket 43", extract_sections(filename, data))
+                ocr.assert_called_once()
+
+    def test_word_with_only_embedded_image_passes_to_ocr(self):
+        from PIL import Image
+
+        document = Document()
+        with Image.new("RGB", (32, 24), "white") as image, BytesIO() as encoded:
+            image.save(encoded, format="PNG")
+            encoded.seek(0)
+            document.add_picture(encoded)
+        with patch("wiki_attachments.shutil.which", return_value="/usr/bin/tesseract"):
+            with patch("wiki_attachments._ocr_image", return_value="Fictional ticket 44") as ocr:
+                result = extract_sections("scanned.docx", saved(document))
+        self.assertIn("## Embedded image 1 (image page 1)", result)
+        self.assertIn("Fictional ticket 44", result)
+        ocr.assert_called_once()
 
     def test_extracted_text_char_cap_truncates_cleanly(self):
         import wiki_attachments as wa

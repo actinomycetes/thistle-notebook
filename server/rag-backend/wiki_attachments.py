@@ -2,17 +2,23 @@
 
 from __future__ import annotations
 
+import csv
 import logging
 import os
 import re
 import shutil
 import subprocess
-from io import BytesIO
+from io import BytesIO, StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
-SUPPORTED = {".pdf", ".docx", ".xlsx", ".xlsm", ".xls", ".pptx", ".doc", ".ppt"}
+IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".heic", ".heif"}
+DELIMITERS = {".csv": ",", ".tsv": "\t"}
+TEXT_SUFFIXES = {".txt", ".md", ".markdown"}
+SUPPORTED = {
+    ".pdf", ".docx", ".xlsx", ".xlsm", ".xls", ".pptx", ".doc", ".ppt",
+} | IMAGE_SUFFIXES | TEXT_SUFFIXES | DELIMITERS.keys()
 MAX_BYTES = 64 * 1024 * 1024
 MAX_EXPANDED = 256 * 1024 * 1024
 
@@ -25,14 +31,12 @@ def _env_int(name: str, default: int, minimum: int = 1) -> int:
 
 
 # Large omics / instrument-trace worksheets are condensed into a searchable dataset summary
-# (sheet name, columns, row count, and sample rows) so users can still locate the file without
+# (sheet name, columns, and row count) so users can still locate the file without
 # indexing hundreds of thousands of raw numeric rows.
 MAX_SHEET_ROWS = _env_int("MAX_ATTACHMENT_SHEET_ROWS", 2000)
 MAX_SHEET_CHARS = _env_int("MAX_ATTACHMENT_SHEET_CHARS", 600_000, minimum=1000)
 MAX_SHEET_COLS_FULL = _env_int("MAX_ATTACHMENT_SHEET_COLS_FULL", 40)
 MAX_SHEET_WIDE_ROWS = _env_int("MAX_ATTACHMENT_SHEET_WIDE_ROWS", 100)
-SUMMARY_PREVIEW_ROWS = 20
-SUMMARY_PREVIEW_LINE_CHARS = 500
 MAX_EXTRACTED_CHARS = _env_int("MAX_ATTACHMENT_CHARS", 600_000, minimum=1000)
 
 
@@ -54,15 +58,30 @@ def _row(values, headers=()):
 
 def _word(data):
     from docx import Document
+    from docx.opc.constants import RELATIONSHIP_TYPE
     from docx.table import Table
+    from PIL import UnidentifiedImageError
 
     lines = []
-    for block in Document(data).iter_inner_content():
+    document = Document(data)
+    for block in document.iter_inner_content():
         if isinstance(block, Table):
             lines.extend(_table_lines([cell.text for cell in row.cells] for row in block.rows))
         else:
             lines.append(block.text)
-    yield "Document", "\n".join(lines)
+    text = "\n".join(lines)
+    yield "Document", text
+    if not text.strip() and shutil.which("tesseract"):
+        for index, part in enumerate(
+            (rel.target_part for rel in document.part.rels.values()
+             if rel.reltype == RELATIONSHIP_TYPE.IMAGE and not rel.is_external),
+            1,
+        ):
+            try:
+                for name, body in _image_pages(BytesIO(part.blob)):
+                    yield f"Embedded image {index} ({name.lower()})", body
+            except UnidentifiedImageError:
+                continue
 
 
 def _xls_row(sheet, row_index, datemode):
@@ -84,7 +103,16 @@ def _sheets(data, suffix):
     if suffix == ".xls":
         import xlrd
 
-        book = xlrd.open_workbook(file_contents=data.getvalue(), on_demand=True)
+        try:
+            book = xlrd.open_workbook(file_contents=data.getvalue(), on_demand=True)
+        except IndexError:
+            from python_calamine import CalamineWorkbook
+
+            data.seek(0)
+            with CalamineWorkbook.from_filelike(data) as recovered:
+                for name in recovered.sheet_names:
+                    yield name, recovered.get_sheet_by_name(name).iter_rows()
+            return
         try:
             for sheet in book.sheets():
                 yield sheet.name, (_xls_row(sheet, i, book.datemode) for i in range(sheet.nrows))
@@ -126,7 +154,6 @@ def _sheet_markdown(
     max_chars: int | None = None,
     wide_cols: int | None = None,
     wide_rows: int | None = None,
-    preview_rows: int = SUMMARY_PREVIEW_ROWS,
 ):
     """Render a worksheet in full when bounded, or as a searchable dataset summary when oversized."""
     row_cap = MAX_SHEET_ROWS if max_rows is None else max_rows
@@ -137,7 +164,7 @@ def _sheet_markdown(
     headers = ()
     single_header = ()
     lines = []
-    preview = []
+    summary_headers = ()
     total_chars = 0
     non_empty_rows = 0
     max_occupied_cols = 0
@@ -156,6 +183,10 @@ def _sheet_markdown(
             labels = tuple("" if v is None else " ".join(str(v).split()) for v in row)
             if occupied >= 2:
                 headers = labels
+                # A numeric first row is data, even if a legacy parser returns it as text.
+                occupied_cells = [v for v in row if v is not None and str(v).strip()]
+                if all(isinstance(v, str) and not _looks_numeric(v) for v in occupied_cells):
+                    summary_headers = headers
             elif not single_header:
                 single_header = labels
 
@@ -166,13 +197,6 @@ def _sheet_markdown(
         if not line_body:
             continue
         formatted = f"Row {i} | {line_body}"
-        if len(preview) < preview_rows:
-            preview.append(
-                formatted[:SUMMARY_PREVIEW_LINE_CHARS] + " ..."
-                if len(formatted) > SUMMARY_PREVIEW_LINE_CHARS
-                else formatted
-            )
-
         total_chars += len(formatted) + 1
         if (
             non_empty_rows > row_cap
@@ -190,7 +214,7 @@ def _sheet_markdown(
     if not summarized:
         return "\n".join(lines)
 
-    header_labels = [h for h in (headers or single_header) if h]
+    header_labels = [h for h in summary_headers if h]
     summary = [
         f"Dataset summary: large worksheet ({non_empty_rows} non-empty rows, up to {max_occupied_cols} populated columns; raw rows omitted from full-text index).",
     ]
@@ -199,15 +223,27 @@ def _sheet_markdown(
         if len(header_labels) > 50:
             cols_preview += f", ... (+{len(header_labels) - 50} more columns)"
         summary.append(f"Columns: {cols_preview}")
-    if preview:
-        summary.append("Sample rows:")
-        summary.extend(preview)
-        omitted = max(0, non_empty_rows - len(preview))
-        if omitted:
-            summary.append(
-                f"[{omitted} remaining rows omitted — open the linked attachment on the wiki to view the full dataset.]"
-            )
+    summary.append("Open the linked attachment on the wiki to view the full dataset.")
     return "\n".join(summary)
+
+
+def _looks_numeric(value: str) -> bool:
+    try:
+        float(value.strip().strip("$£€%").replace(",", ""))
+    except ValueError:
+        return False
+    return True
+
+
+def _decode_text(content: bytes) -> str:
+    if content.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return content.decode("utf-16")
+    if b"\x00" in content:
+        raise ValueError("Text attachment contains binary bytes")
+    try:
+        return content.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return content.decode("cp1252")
 
 
 def _slides(data):
@@ -225,6 +261,51 @@ def _slides(data):
 
     for i, slide in enumerate(Presentation(data).slides, 1):
         yield f"Slide {i}", "\n".join(text(slide.shapes))
+
+
+def _ocr_image(image):
+    exe = shutil.which("tesseract")
+    if not exe:
+        raise RuntimeError("Tesseract is required for image attachments")
+    with BytesIO() as png:
+        image.save(png, format="PNG")
+        result = subprocess.run([exe, "stdin", "stdout"], input=png.getvalue(),
+                                capture_output=True, timeout=90, check=True)
+    return result.stdout.decode("utf-8", errors="replace")
+
+
+def _image_pages(data):
+    from PIL import Image, ImageSequence, UnidentifiedImageError
+
+    try:
+        image = Image.open(data)
+    except UnidentifiedImageError:
+        from pillow_heif import is_supported, open_heif
+
+        data.seek(0)
+        if not is_supported(data):
+            raise
+        data.seek(0)
+        for i, frame in enumerate(open_heif(data), 1):
+            width, height = frame.size
+            if width * height > 2 * Image.MAX_IMAGE_PIXELS:
+                raise Image.DecompressionBombError("HEIF frame exceeds the decoder pixel limit")
+            with frame.to_pillow() as image:
+                yield f"Image page {i}", _ocr_frame(image)
+        return
+
+    with image:
+        for i, frame in enumerate(ImageSequence.Iterator(image), 1):
+            yield f"Image page {i}", _ocr_frame(frame)
+
+
+def _ocr_frame(frame):
+    from PIL import ImageOps
+
+    with ImageOps.exif_transpose(frame) as upright:
+        with upright.convert("RGB") as rgb:
+            rgb.thumbnail((3200, 3200))
+            return _ocr_image(rgb)
 
 
 def _pdf_pages(data):
@@ -246,13 +327,8 @@ def _pdf_pages(data):
                     scale = min(3, 3200 / max(1, *image_page.get_size()))
                     bitmap = image_page.render(scale=scale)
                     try:
-                        with BytesIO() as png:
-                            bitmap.to_pil().save(png, format="PNG")
-                            result = subprocess.run(
-                                ["tesseract", "stdin", "stdout"], input=png.getvalue(),
-                                capture_output=True, timeout=90, check=True,
-                            )
-                        text = result.stdout.decode("utf-8", errors="replace")
+                        with bitmap.to_pil() as image:
+                            text = _ocr_image(image)
                     finally:
                         bitmap.close()
                 finally:
@@ -278,7 +354,14 @@ def extract_sections(filename, content):
             if sum(info.file_size for info in archive.infolist()) > MAX_EXPANDED:
                 raise ValueError("Office attachment exceeds the expanded size limit")
         data.seek(0)
-    if suffix == ".pdf":
+    if suffix in TEXT_SUFFIXES:
+        sections = [("Document", _decode_text(content))]
+    elif suffix in DELIMITERS:
+        rows = csv.reader(StringIO(_decode_text(content), newline=""), delimiter=DELIMITERS[suffix])
+        sections = [("Table", _sheet_markdown(rows))]
+    elif suffix in IMAGE_SUFFIXES:
+        sections = _image_pages(data)
+    elif suffix == ".pdf":
         sections = _pdf_pages(data)
     elif suffix == ".docx":
         sections = _word(data)
@@ -292,12 +375,16 @@ def extract_sections(filename, content):
     else:
         tool = "antiword" if suffix == ".doc" else "catppt"
         executable = shutil.which(tool)
-        if not executable:
-            raise RuntimeError(f"{tool} is required to read {suffix} attachments")
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / ("input" + suffix)
             path.write_bytes(content)
-            result = subprocess.run([executable, str(path)], capture_output=True, timeout=90, check=True)
+            if executable:
+                args = [executable, str(path)]
+            elif suffix == ".doc" and shutil.which("textutil"):
+                args = ["textutil", "-convert", "txt", "-stdout", "-format", "doc", str(path)]
+            else:
+                raise RuntimeError(f"{tool} is required to read {suffix} attachments")
+            result = subprocess.run(args, capture_output=True, timeout=90, check=True)
             sections = [("Document", result.stdout.decode("utf-8", errors="replace"))]
     parts = []
     total_chars = 0
