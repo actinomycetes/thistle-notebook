@@ -302,7 +302,9 @@ export const CURATED_ELM_MODELS = [
 export function formatLocalModelLabel(modelId, defaultLocalModel = '') {
   const id = String(modelId || '').trim();
   const baseKey = id.toLowerCase().replace(/:latest$/, '');
-  const desc = LOCAL_MODEL_DESCRIPTIONS[id.toLowerCase()] || LOCAL_MODEL_DESCRIPTIONS[baseKey] || 'Local Ollama';
+  const familyTag = baseKey.match(/^gemma4:(?:12b|26b)(?=-)/)?.[0];
+  const desc = LOCAL_MODEL_DESCRIPTIONS[id.toLowerCase()] || LOCAL_MODEL_DESCRIPTIONS[baseKey]
+    || LOCAL_MODEL_DESCRIPTIONS[familyTag] || 'Local Ollama';
   const isDefault = !!defaultLocalModel && id === defaultLocalModel;
   return isDefault ? `${id} (${desc} · Server default)` : `${id} (${desc})`;
 }
@@ -599,11 +601,12 @@ export function createWikiRag(ctx) {
     clearBtn.disabled = active;
   }
 
-  async function fetchServerModels(url, headers) {
+  async function fetchServerModels(url, headers, request) {
     try {
       const res = await fetch(`${url}/api/models`, { method: 'GET', headers });
-      if (!res.ok) return;
+      if (!res.ok || request !== healthRequest) return;
       const data = await res.json();
+      if (request !== healthRequest) return;
       if (typeof data?.default_local_model === 'string' && data.default_local_model.trim()) {
         serverModels.defaultLocal = data.default_local_model.trim();
       }
@@ -612,6 +615,16 @@ export function createWikiRag(ctx) {
       }
       if (Array.isArray(data?.local_models) && data.local_models.length) {
         serverModels.localModels = data.local_models.map(m => String(m || '').trim()).filter(Boolean);
+        if (cfg.provider === 'local' && /^gemma4:(12b|26b)$/.test(cfg.model) && !serverModels.localModels.includes(cfg.model)) {
+          const matchingTag = serverModels.localModels.filter(tag => tag.startsWith(`${cfg.model}-`));
+          if (matchingTag.length === 1) {
+            cfg = { ...cfg, model: matchingTag[0] };
+            saveConfig(cfg);
+          } else if (cfg.model === 'gemma4:12b') {
+            cfg = { ...cfg, model: serverModels.localAuto ? AUTO_MODEL_VALUE : '' };
+            saveConfig(cfg);
+          }
+        }
       }
       syncAllModelSelects();
     } catch { /* older servers without /api/models fall back gracefully */ }
@@ -659,7 +672,7 @@ export function createWikiRag(ctx) {
       );
       syncAllModelSelects();
       if (reindexing && isOpen()) healthTimer = setTimeout(() => checkHealth(true, true), 15000);
-      if (!poll) await fetchServerModels(norm.url, headers);
+      if (!poll) await fetchServerModels(norm.url, headers, request);
       return true;
     } catch {
       if (request !== healthRequest) return false;
@@ -762,9 +775,10 @@ export function createWikiRag(ctx) {
     messagesEl.append(wrap);
     messagesEl.scrollTop = messagesEl.scrollHeight;
 
-    const renderModel = (model, autoModel) => {
+    const renderModel = (model, autoModel, failed = false) => {
       modelEl.hidden = !model || model === AUTO_MODEL_VALUE;
-      modelEl.textContent = modelEl.hidden ? '' : `${autoModel ? 'Auto picked' : 'Answered by'} ${localModelDisplayName(model)}`;
+      const prefix = failed ? 'Attempted' : autoModel ? 'Auto picked' : 'Answered by';
+      modelEl.textContent = modelEl.hidden ? '' : `${prefix} ${localModelDisplayName(model)}`;
       modelEl.title = modelEl.hidden ? '' : model;
     };
 
@@ -909,7 +923,7 @@ export function createWikiRag(ctx) {
     };
 
     if (existingMsg) {
-      renderModel(existingMsg.model, existingMsg.autoModel);
+      renderModel(existingMsg.model, existingMsg.autoModel, !!existingMsg.error && !existingMsg.content.trim());
       renderSources(existingMsg.sources || []);
       finalize(existingMsg.content, existingMsg.sources || [], existingMsg.id, {
         incomplete: !!existingMsg.incomplete,
@@ -1127,7 +1141,7 @@ export function createWikiRag(ctx) {
       saveSessionsForNotebook(originNbId, originStore);
       if (isViewingOrigin()) {
         renderSessionSelect();
-        flight.ui?.renderModel(asstMsg.model, asstMsg.autoModel);
+        flight.ui?.renderModel(asstMsg.model, asstMsg.autoModel, !!asstMsg.error && !rawAnswer.trim());
         flight.ui?.finalize(rawAnswer, sources, asstMsg.id, { incomplete: asstMsg.incomplete, error: asstMsg.error });
       }
     };
