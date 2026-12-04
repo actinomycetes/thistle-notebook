@@ -35,6 +35,7 @@ const ok = (c, m) => { log.push((c ? 'PASS ' : 'FAIL ') + m); if (!c) process.ex
 
   let reindexing = true;
   let localAuto = true;
+  let taggedGemmaOnly = false;
   const ragRequests = [];
   let releaseDelayedChat = null;
   await ctx.route(`${RAG_ORIGIN}/**`, async r => {
@@ -55,6 +56,9 @@ const ok = (c, m) => { log.push((c ? 'PASS ' : 'FAIL ') + m); if (!c) process.ex
       return r.fulfill({ json: { status: 'ok', reindexing, indexed_chunks: 10797, default_local_model: 'qwen2.5:7b', default_elm_model: 'gpt-4o', ...auto }, headers: cors });
     }
     if (url.pathname === '/api/models') {
+      if (taggedGemmaOnly) {
+        return r.fulfill({ json: { default_local_model: 'qwen2.5:7b', local_models: ['qwen2.5:7b', 'gemma4:12b-it-q4_K_M', 'gemma4:26b-a4b-it-mtp-q4_K_M'] }, headers: cors });
+      }
       return r.fulfill({ json: { default_local_model: 'qwen2.5:7b', default_elm_model: 'gpt-4o', local_models: ['qwen2.5:7b', 'qwen2.5:14b', 'gemma4:12b', 'gemma4:26b', 'phi4:14b', 'phi4:latest', 'gemma4:latest'] }, headers: cors });
     }
     if (url.pathname === '/api/chat') {
@@ -376,6 +380,15 @@ const ok = (c, m) => { log.push((c ? 'PASS ' : 'FAIL ') + m); if (!c) process.ex
   await page.waitForSelector('#wikiRagStatus.ok');
   ok(await page.inputValue('#wikiRagQuickModel') === 'qwen2.5:7b' && !await page.isVisible('#wikiRagAutoHint'), 'An older backend without Auto shows its manual default');
   ok((await page.textContent('.wiki-rag-model')) === 'Auto picked Gemma 4 26B', 'Changing the available choices leaves the earlier answer label intact');
+  await page.selectOption('#wikiRagQuickModel', 'gemma4:12b');
+  taggedGemmaOnly = true;
+  await page.click('#wikiRagClose');
+  await page.click('#btnWikiRag');
+  await page.waitForFunction(() => document.querySelector('#wikiRagQuickModel')?.value === 'gemma4:12b-it-q4_K_M');
+  await page.fill('#wikiRagInput', 'Which cabinet holds the fictional calendar?');
+  await page.click('#wikiRagSubmit');
+  await page.waitForFunction(() => !document.querySelector('#wikiRagSubmit')?.disabled);
+  ok(ragRequests.at(-1)?.model === 'gemma4:12b-it-q4_K_M', 'a saved short Gemma tag is updated to the exact available build before sending');
   ok(errors.length === 0, `no uncaught page errors (${errors.join('; ') || 'none'})`);
 
   console.log(log.join('\n'));
