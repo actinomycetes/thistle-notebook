@@ -20,6 +20,7 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Iterable, Literal, Sequence
 
@@ -27,7 +28,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
-from wiki_inventory import boxes_for_hits, inventory_hits
+from wiki_inventory import boxes_for_query, in_inventory_scope, inventory_hits, inventory_scope
 
 try:
     import httpx
@@ -391,7 +392,7 @@ def parse_and_chunk_markdown(
                     "text": f"# {title} — {section}\n{buf}",
                 }
             )
-    relationship = {key: meta[key] for key in ("parent_id", "inventory_scopes") if meta.get(key)}
+    relationship = {key: meta[key] for key in ("parent_id", "inventory_scopes", "ancestor_ids") if meta.get(key)}
     if relationship:
         for chunk in chunks:
             chunk.update(relationship, source_id=source_id)
@@ -909,6 +910,9 @@ class HybridIndex:
             )
             return len(chunks)
 
+    def inventory_boxes(self, query):
+        return boxes_for_query(query, self._state.chunks)
+
     async def search(
         self,
         query: str,
@@ -956,9 +960,20 @@ class HybridIndex:
             ranked = sorted(range(n), key=lambda idx: bm25_scores[idx], reverse=True)
             sparse_order = [idx for idx in ranked[:pool] if bm25_scores[idx] > 0]
 
-        inventory = inventory_hits(query, state.chunks, bm25_scores, max(1, top_k // 2))
+        scope = inventory_scope(query, state.chunks)
+        inventory = inventory_hits(query, state.chunks, bm25_scores, max(1, top_k // 2), scope=scope)
+        if scope:
+            def belongs(index):
+                chunk = state.chunks[index]
+                return not chunk.get("inventory_scopes") or in_inventory_scope(chunk, scope)
+
+            dense_order = [i for i in dense_order if belongs(i)]
+            sparse_order = [i for i in sparse_order if belongs(i)]
+            fallback = (i for i in range(n) if belongs(i))
+        else:
+            fallback = iter(range(n))
         general = (fuse_rrf_rankings(dense_order, sparse_order, top_k=top_k)
-                   if dense_order or sparse_order else list(range(min(n, top_k))))
+                   if dense_order or sparse_order else list(islice(fallback, top_k)))
         top_indices = list(dict.fromkeys([*inventory, *general]))[:top_k]
         return [state.chunks[i] for i in top_indices]
 
@@ -1287,6 +1302,7 @@ async def chat(req: ChatRequest, _auth: None = Depends(verify_token)) -> Streami
 
     async def event_generator() -> AsyncIterator[str]:
         try:
+            boxes = rag_index.inventory_boxes(req.query)
             hits = await rag_index.search(req.query, top_k=req.top_k)
             sources = [
                 {
@@ -1302,7 +1318,6 @@ async def chat(req: ChatRequest, _auth: None = Depends(verify_token)) -> Streami
             else:
                 model = await resolve_local_model(req.model, req.query, hits)
             event = {"type": "sources", "sources": sources, "model": model, "auto_model": auto_selected}
-            boxes = boxes_for_hits(req.query, hits)
             if boxes:
                 event["inventory_boxes"] = boxes
             yield _sse(event)

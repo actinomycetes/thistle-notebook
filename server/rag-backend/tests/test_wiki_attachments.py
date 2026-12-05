@@ -25,7 +25,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import rag_server as rag
 import sync_wiki as sync
 from wiki_attachments import extract_sections
-from wiki_inventory import boxes_for_hits, inventory_hits, inventory_scopes
+from wiki_inventory import boxes_for_query, inventory_hits, inventory_scopes
 
 
 def saved(document):
@@ -115,20 +115,19 @@ class AttachmentTests(unittest.TestCase):
         chunks = rag.parse_and_chunk_markdown(export)
         self.assertTrue(all(ch["parent_id"] == "101" for ch in chunks))
         hits = inventory_hits("Where is C9001 stored?", chunks, None, 4)
-        boxes = boxes_for_hits("Where is C9001 stored?", [chunks[index] for index in hits])
+        self.assertTrue(hits)
+        boxes = boxes_for_query("Where is C9001 stored?", chunks)
         self.assertEqual({box["batch"]: box["slots"] for box in boxes},
                          {"2025-12-01": [10], "2025-12-02": [11, 100], "2025-12-03": [1]})
         self.assertEqual([box["batch"] for box in boxes if box["restricted"]], ["2025-12-01"])
-        self.assertEqual(boxes_for_hits("no identifier", chunks), [])
+        self.assertEqual(boxes_for_query("no identifier", chunks), [])
 
         async def exercise_chat():
-            async def search(query, top_k):
-                return [chunks[index] for index in hits[:top_k]]
-
             async def model(messages, **options):
                 yield "Fixture found"
 
-            with patch.object(rag.rag_index, "search", search), patch.object(rag, "stream_ollama", model):
+            state = rag.IndexState(chunks, None, None)
+            with patch.object(rag.rag_index, "_state", state), patch.object(rag, "stream_ollama", model):
                 response = await rag.chat(rag.ChatRequest(query="Where is C9001 stored?"))
                 events = [json.loads(part.removeprefix("data: ")) async for part in response.body_iterator
                           if part.startswith("data: ")]
@@ -147,8 +146,66 @@ class AttachmentTests(unittest.TestCase):
             chunk("Other Database", "Box 9 — Marigold", source_id="200", scope="200"),
             chunk("Parts workbook", "Marigold | Box 2", source_id="attachment-2", scope="100", parent="101"),
         ]
-        self.assertEqual(inventory_hits("Look up Marigold in the Parts Database", chunks, [9, 100, 1], 2), [2, 0])
-        self.assertEqual(inventory_hits("Find Marigold on https://example.invalid/wiki/pages/100", chunks, [9, 100, 1], 2), [2, 0])
+        self.assertEqual(inventory_hits("Which box holds Marigold in the Parts Database?", chunks, [9, 100, 1], 2), [2, 0])
+        self.assertEqual(inventory_hits("Find Marigold's box on https://example.invalid/wiki/pages/100", chunks, [9, 100, 1], 2), [2, 0])
+
+    def test_child_inventory_excludes_siblings_and_keeps_descendants(self):
+        def source(title, body, source_id, ancestors=(), parent=""):
+            text = sync.render_markdown(title, source_id, Wiki.base, body, parent_id=parent,
+                                        scopes=("100",), ancestor_ids=ancestors)
+            return rag.parse_and_chunk_markdown(text)[0]
+
+        chunks = [
+            source("Parts Database", "Index", "100"),
+            source("Green cabinet", "Overview", "101", ("100",), "100"),
+            source("Green cabinet stock", "Marigold | Box 2", "attachment-90", ("100", "101", "102"), "102"),
+            source("Blue cabinet stock", "Marigold | Box 9", "attachment-91", ("100", "103"), "103"),
+            {"title": "Workshop notes", "url": "", "section": "", "text": "Marigold was tested."},
+        ]
+        for query in ("Find Marigold's box at https://example.invalid/wiki/pages/101",
+                      "Which box in the Parts Database Green cabinet holds Marigold?"):
+            with self.subTest(query=query):
+                self.assertEqual(inventory_hits(query, chunks, [10, 1, 4, 100, 0], 1), [2])
+                index = rag.HybridIndex()
+                index._state = rag.IndexState(chunks, None, rag.BM25Okapi(
+                    [rag.tokenize_for_bm25(chunk["text"]) for chunk in chunks]))
+                results = asyncio.run(index.search(query))
+                self.assertNotIn(chunks[3], results)
+                self.assertIn(chunks[4], results)
+
+    def test_purchase_queries_rank_relevance_ahead_of_box_mentions(self):
+        locations = {"text": "Cabinet in Box 7", "inventory_scopes": "100", "section": "Overview"}
+        orders = {"text": "Cabinet warranty and purchase record", "inventory_scopes": "100", "section": "Overview"}
+        chunks = [locations, orders]
+        self.assertEqual(inventory_hits("What is the warranty for the purchased cabinet?", chunks, [1, 10], 1), [1])
+        self.assertEqual(inventory_hits("When was the freezer purchased?", chunks, [1, 10], 1), [1])
+        self.assertEqual(inventory_hits("Where is the cabinet stored?", chunks, [1, 10], 1), [0])
+
+    def test_box_graphs_include_batches_beyond_the_chat_context_budget(self):
+        chunks = []
+        for i in range(1, 10):
+            text = sync.render_markdown(
+                "Fixture workbook", "attachment-90", Wiki.base,
+                f"## Inventory locations · Worksheet Fixtures\n\n"
+                f"Item C9001 | Worksheet row {i} | Batch 2025-12-{i:02} | Locations: RZ3_L05_{i:02}",
+                parent_id="101", scopes=("100",),
+            )
+            chunks.extend(rag.parse_and_chunk_markdown(text))
+
+        async def check():
+            async def model(messages, **options):
+                yield "Fixture found"
+
+            with patch.object(rag.rag_index, "_state", rag.IndexState(chunks, None, None)), \
+                 patch.object(rag, "stream_ollama", model):
+                response = await rag.chat(rag.ChatRequest(query="Find C9001", top_k=1))
+                events = [json.loads(part.removeprefix("data: ")) async for part in response.body_iterator
+                          if part.startswith("data: ")]
+                event = events[0]
+                self.assertEqual(len(event["sources"]), 1)
+                self.assertEqual([box["slots"] for box in event["inventory_boxes"]], [[i] for i in range(1, 10)])
+
+        asyncio.run(check())
 
     def test_word_and_powerpoint_text_and_tables(self):
         doc = Document()

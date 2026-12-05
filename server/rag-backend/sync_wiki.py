@@ -217,16 +217,17 @@ def render_page_markdown(title: str, page_id: str, url: str, body_html: str) -> 
     return render_markdown(title, page_id, url, linearize_html_tables(body_html))
 
 
-def render_markdown(title: str, page_id: str, url: str, body_md: str, *, parent_id="", scopes=()) -> str:
+def render_markdown(title: str, page_id: str, url: str, body_md: str, *, parent_id="", scopes=(), ancestor_ids=()) -> str:
     clean_title = (title or "Untitled").replace('"', "'").replace("\n", " ").strip()
     parent = f'parent_id: "{parent_id}"\n' if parent_id else ""
     inventory = f'inventory_scopes: "{",".join(scopes)}"\n' if scopes else ""
+    lineage = f'ancestor_ids: "{",".join(ancestor_ids)}"\n' if ancestor_ids else ""
     return (
         "---\n"
         f'title: "{clean_title}"\n'
         f'id: "{page_id}"\n'
         f'url: "{url}"\n'
-        f"{parent}{inventory}"
+        f"{parent}{inventory}{lineage}"
         "---\n\n"
         f"{body_md}\n"
     )
@@ -396,7 +397,7 @@ def reconcile_export_dir(
             if item.get("attachment_manifest"):
                 body_md += "\n\n## Wiki attachments\n\n" + "\n".join(item["attachment_manifest"])
         md_content = render_markdown(title, page_id, page_url, body_md, parent_id=item.get("parent_id", ""),
-                                     scopes=item.get("inventory_scopes", ()))
+                                     scopes=item.get("inventory_scopes", ()), ancestor_ids=item.get("ancestor_ids", ()))
         key = page_id or fname
         rendered_by_id[key] = (fname, md_content)
 
@@ -590,8 +591,10 @@ def crawl_with_attachments(api, base_url: str, space_key: str, limit: int, repor
         scopes = inventory_scopes(page, pages_by_id)
         page["inventory_scopes"] = scopes
         ancestors = page.get("ancestors") or []
-        if ancestors and str(ancestors[-1].get("id", "")).isdigit():
-            page["parent_id"] = str(ancestors[-1]["id"])
+        ancestor_ids = [str(node["id"]) for node in ancestors if str(node.get("id", "")).isdigit()]
+        page["ancestor_ids"] = ancestor_ids
+        if ancestor_ids:
+            page["parent_id"] = ancestor_ids[-1]
         manifest = page["attachment_manifest"] = []
         parent = f"{base_url.rstrip('/')}/rest/api/content/{quote(page_id, safe='')}"
         listing = f"{parent}/child/attachment?start=0&limit={limit}"
@@ -651,6 +654,7 @@ def crawl_with_attachments(api, base_url: str, space_key: str, limit: int, repor
                     "attachment_text": text,
                     "parent_id": page_id,
                     "inventory_scopes": scopes,
+                    "ancestor_ids": [*ancestor_ids, page_id],
                 })
             else:
                 manifest.append(f"{entry} — no searchable text extracted")

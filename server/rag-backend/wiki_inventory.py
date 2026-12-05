@@ -6,7 +6,7 @@ from datetime import date, datetime
 
 INVENTORY_TITLE = re.compile(r"database|\border\s+requests?\b|\bpurchased\s+items\b", re.I)
 LOOKUP = re.compile(
-    r"\b(?:databases?|inventory|stock|freezer|box\d*|rack|slot|vials?|stored|storage|purchased|"
+    r"\b(?:databases?|inventory|stock|freezer|box(?:es)?\d*|rack|slots?|vials?|stored|storage|locations?|purchased|"
     r"order request|where (?:can I |to )?find)\b", re.I,
 )
 PAGE_LINK_ID = re.compile(r"(?:/pages/|[?&]pageId=)(\d+)\b", re.I)
@@ -17,6 +17,11 @@ BATCH_LINE = re.compile(
     r"Locations: ([^|\n]+?)( \| Usage: Do not use)?$", re.M,
 )
 STORAGE_ROW = re.compile(r"\bbox[\s_-]*\d+\b|\b(?:rack|storage location|freezer)\b\s*[:)]", re.I)
+STORAGE_QUERY = re.compile(
+    r"\b(?:stored|storage|locations?)\b|"
+    r"\b(?:what|which)\s+(?:box(?:es)?|freezer|rack|slots?)\b|"
+    r"\b(?:find|show|locate)\s+[^.!?]{0,60}\b(?:box(?:es)?|rack|slots?)\b", re.I,
+)
 DATE_TEXT = re.compile(r"\d{1,2}/\d{1,2}/\d{4}|\d{4}-\d{2}-\d{2}")
 
 
@@ -66,24 +71,55 @@ class BatchRows:
                 )
 
 
-def inventory_hits(query, chunks, sparse_scores, limit):
+def _page_ids(chunk):
+    return {
+        chunk.get("source_id", ""),
+        chunk.get("parent_id", ""),
+        *chunk.get("ancestor_ids", "").split(","),
+        *chunk.get("inventory_scopes", "").split(","),
+    }
+
+
+def inventory_scope(query, chunks):
+    """Resolve explicit page references to inventory pages, including descendants."""
+    linked = set(PAGE_LINK_ID.findall(query))
+    if not linked and not (LOOKUP.search(query) or ITEM_ID.search(query)):
+        return set()
+    words = " " + " ".join(re.findall(r"\w+", query.casefold())) + " "
+    linked_scopes = set()
+    named_scopes = set()
+    named_ancestors = set()
+    seen = set()
+    for chunk in chunks:
+        if not chunk.get("inventory_scopes"):
+            continue
+        if linked:
+            linked_scopes.update(linked.intersection(_page_ids(chunk)))
+        source_id = chunk.get("source_id", "")
+        if source_id.isdigit() and source_id not in seen:
+            seen.add(source_id)
+            title = " ".join(re.findall(r"\w+", chunk["title"].casefold()))
+            if title and f" {title} " in words:
+                named_scopes.add(source_id)
+                named_ancestors.update(_page_ids(chunk) - {source_id})
+    return linked_scopes or (named_scopes - named_ancestors)
+
+
+def in_inventory_scope(chunk, scope):
+    return bool(chunk.get("inventory_scopes")) and (not scope or not scope.isdisjoint(_page_ids(chunk)))
+
+
+def inventory_hits(query, chunks, sparse_scores, limit, *, scope=None):
     """Reserve results for inventory evidence while retaining general experiment context."""
     ids = {match.group().upper() for match in ITEM_ID.finditer(query)}
-    linked_pages = set(PAGE_LINK_ID.findall(query))
-    if not ids and not linked_pages and not LOOKUP.search(query):
+    if not ids and not PAGE_LINK_ID.search(query) and not LOOKUP.search(query):
         return []
-    query_text = " ".join(re.findall(r"\w+", query.casefold()))
-    named_scopes = {
-        ch["source_id"] for ch in chunks
-        if ch.get("source_id") in (ch.get("inventory_scopes") or "").split(",")
-        and (ch["source_id"] in linked_pages
-             or " " + " ".join(re.findall(r"\w+", ch["title"].casefold())) + " " in f" {query_text} ")
-    }
+    scope = inventory_scope(query, chunks) if scope is None else scope
+    storage = bool(STORAGE_QUERY.search(query))
     exact = []
     ranked = []
     for index, chunk in enumerate(chunks):
-        scopes = (chunk.get("inventory_scopes") or "").split(",")
-        if not scopes[0] or (named_scopes and named_scopes.isdisjoint(scopes)):
+        if not in_inventory_scope(chunk, scope):
             continue
         text = chunk["text"]
         if ids and chunk["section"].startswith("Inventory locations ·"):
@@ -92,20 +128,21 @@ def inventory_hits(query, chunks, sparse_scores, limit):
                 continue
         score = float(sparse_scores[index]) if sparse_scores is not None else 0
         if score > 0:
-            ranked.append((index, bool(STORAGE_ROW.search(text) or LOCATION.search(text)), score))
+            ranked.append((index, storage and bool(STORAGE_ROW.search(text) or LOCATION.search(text)), score))
     if exact:
         return exact[:limit]
     return [index for index, _, _ in sorted(ranked, key=lambda row: (row[1], row[2]), reverse=True)[:limit]]
 
 
-def boxes_for_hits(query, hits):
+def boxes_for_query(query, chunks):
     """Group positions from matching source rows. Model output never supplies coordinates."""
     ids = {m.group().upper() for m in ITEM_ID.finditer(query)}
     if not ids:
         return []
+    scope = inventory_scope(query, chunks)
     boxes = {}
-    for hit in hits:
-        if not hit.get("inventory_scopes") or not hit.get("parent_id") or not hit["section"].startswith("Inventory locations ·"):
+    for hit in chunks:
+        if not in_inventory_scope(hit, scope) or not hit.get("parent_id") or not hit["section"].startswith("Inventory locations ·"):
             continue
         for item, _, batch, codes, restriction in BATCH_LINE.findall(hit["text"]):
             if item not in ids:
