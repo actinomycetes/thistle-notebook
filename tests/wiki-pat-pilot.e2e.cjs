@@ -27,6 +27,10 @@ async function checkFrontend(browser, origin, mobile) {
     await page.click(controls.settings);
     assert.equal(await page.locator(controls.input).isDisabled(), true);
     assert.equal(await page.locator(controls.token).inputValue(), '');
+    await page.getByText('How to create a wiki PAT', { exact: true }).click();
+    assert.equal(await page.getByRole('link', { name: 'Edinburgh University Wiki' }).getAttribute('href'),
+      'https://www.wiki.ed.ac.uk/');
+    assert.equal(await page.getByText(/Settings → Personal access tokens/).isVisible(), true);
 
     await page.fill(controls.token, 'synthetic-invalid-pat');
     const rejected = page.waitForResponse(res => res.url().endsWith('/api/pat/session'));

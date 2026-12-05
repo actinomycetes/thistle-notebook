@@ -15,7 +15,29 @@ export function preparePatFields(input, remember, provider, submit) {
   submit.textContent = 'Verify wiki PAT';
   const note = document.createElement('p');
   note.textContent = 'PAT pilot. This connection searches synthetic examples only.';
-  input.labels[0].before(note);
+  const help = document.createElement('details');
+  const summary = document.createElement('summary');
+  summary.textContent = 'How to create a wiki PAT';
+  const steps = document.createElement('ol');
+  const signIn = document.createElement('li');
+  const wiki = document.createElement('a');
+  wiki.href = 'https://www.wiki.ed.ac.uk/';
+  wiki.target = '_blank';
+  wiki.rel = 'noopener noreferrer';
+  wiki.textContent = 'Edinburgh University Wiki';
+  signIn.append('Sign in to the ', wiki, '.');
+  steps.append(signIn);
+  for (const step of [
+    'Open your profile picture, then Settings → Personal access tokens.',
+    'Choose Create token, give it a name such as Thistle Notebook, and set an expiry.',
+    'Copy the token before closing the wiki dialog. Paste it into the field below and choose Verify wiki PAT.',
+  ]) {
+    const item = document.createElement('li');
+    item.textContent = step;
+    steps.append(item);
+  }
+  help.append(summary, steps);
+  input.labels[0].before(note, help);
 }
 
 export async function exchangeWikiPat(value) {

@@ -13,6 +13,8 @@ python -m uvicorn pat_pilot:app --host 127.0.0.1 --port 8766
 
 Open the [desktop pilot](http://127.0.0.1:8766/?wiki-pat-pilot=1) or the [mobile pilot](http://127.0.0.1:8766/mobile/?wiki-pat-pilot=1) in a browser on the machine running the server. Enter the university wiki PAT in AI Assist Settings. The browser does not save the PAT, pilot session, or pilot chat. Reloading the tab requires verification again.
 
+The **How to create a wiki PAT** help in both frontends opens Edinburgh's wiki and shows the steps under **Settings → Personal access tokens**. Copy the token before closing the creation dialog and use it only in the PAT field.
+
 ## Architecture
 
 - **`sync_wiki.py`** — Exports Confluence wiki pages (via an authenticated browser session saved in `auth_state.json`), linearizes HTML tables into self-contained `- **Column**: Value | ...` records so plasmid/cell-line rows stay paired with their headers across chunks, writes Markdown with frontmatter under `wiki_export/`, and triggers `POST /api/reindex`.
