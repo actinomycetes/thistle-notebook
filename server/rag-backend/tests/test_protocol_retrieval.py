@@ -493,6 +493,12 @@ class ProtocolAndStockSolutionTests(unittest.TestCase):
                         "Welcome to the main office landing page and shared calendar.",
                     )),
                     *rag.parse_and_chunk_markdown(sync.render_markdown(
+                        "Payroll Calendar",
+                        "101",
+                        "https://example.test/pages/101",
+                        "Monthly payroll cut-off dates and summary schedule.",
+                    )),
+                    *rag.parse_and_chunk_markdown(sync.render_markdown(
                         "Protocols",
                         "500",
                         "https://example.test/pages/500",
@@ -523,7 +529,8 @@ class ProtocolAndStockSolutionTests(unittest.TestCase):
                 state = rag.IndexState(chunks, None, rag.BM25Okapi([rag.tokenize_for_bm25(c["text"]) for c in chunks]))
                 p_index = state.protocol_index
                 self.assertNotIn(0, p_index.protocol_chunks)
-                self.assertEqual(p_index.protocol_chunks, frozenset({1, 2, 3}))
+                self.assertNotIn(1, p_index.protocol_chunks)
+                self.assertEqual(p_index.protocol_chunks, frozenset({2, 3, 4}))
 
                 # Ordinary indexed ancestor (100) must NOT activate protocol retrieval
                 q_home = "Summarize https://example.test/pages/100"
@@ -552,11 +559,31 @@ class ProtocolAndStockSolutionTests(unittest.TestCase):
                 )
                 self.assertIsNone(ctx_unknown.mode)
 
-                # End-to-end search for Printer Setup link returns Printer Setup, not Office Home
+                # End-to-end search & /api/chat using default top_k=8 must return ONLY Printer Setup + Guide.pdf
+                # (fewer than top_k, with zero unrelated pages like Office Home or Payroll Calendar)
                 index = rag.HybridIndex()
                 index._state = state
-                hits_501 = asyncio.run(index.search("Summarize https://example.test/pages/501", top_k=2))
-                self.assertTrue(all(h["title"].startswith("Printer Setup") for h in hits_501), hits_501)
+                hits_501 = asyncio.run(index.search("Summarize https://example.test/pages/501"))
+                self.assertEqual([h["title"] for h in hits_501], ["Printer Setup", "Printer Setup — Guide.pdf"])
+
+                async def run_chat_default(query: str):
+                    async def fake_model(messages, **options):
+                        yield "OK"
+
+                    with patch.object(rag.rag_index, "_state", state), patch.object(rag, "stream_ollama", fake_model):
+                        response = await rag.chat(rag.ChatRequest(query=query))
+                        events = [
+                            json.loads(part.removeprefix("data: "))
+                            async for part in response.body_iterator
+                            if part.startswith("data: ")
+                        ]
+                        return events[0]
+
+                ev_501 = asyncio.run(run_chat_default("Summarize https://example.test/pages/501"))
+                self.assertEqual(
+                    [s["title"] for s in ev_501["sources"]],
+                    ["Printer Setup", "Printer Setup — Guide.pdf"],
+                )
 
     def test_nested_excluded_pages_and_attachments_stay_out_of_protocol_pool(self):
         """Dated notes, inventory databases, and Health & Safety nested under Protocols (plus children/attachments) are excluded consistently."""

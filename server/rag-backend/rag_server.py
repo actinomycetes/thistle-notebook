@@ -1082,12 +1082,13 @@ class HybridIndex:
             fallback = iter(range(n))
         if proto_ctx.scope:
             def proto_belongs(index):
-                return index not in proto_index.protocol_chunks or _in_protocol_scope(
+                return index in proto_index.protocol_chunks and _in_protocol_scope(
                     state.chunks[index],
                     proto_ctx.scope,
                     eligible_ids=proto_index.chunk_eligible_ids.get(index),
                 )
 
+            inventory = [i for i in inventory if proto_belongs(i)]
             dense_order = [i for i in dense_order if proto_belongs(i)]
             sparse_order = [i for i in sparse_order if proto_belongs(i)]
             fallback = (i for i in fallback if proto_belongs(i))
