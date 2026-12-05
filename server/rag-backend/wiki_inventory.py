@@ -1,13 +1,14 @@
 """Inventory provenance and deterministic freezer-box coordinates."""
 
 import re
+import unicodedata
 from datetime import date, datetime
 from urllib.parse import unquote, unquote_plus, urlsplit
 
 
 INVENTORY_TITLE = re.compile(r"database|\border\s+requests?\b|\bpurchased\s+items\b", re.I)
 LOOKUP = re.compile(
-    r"\b(?:databases?|inventory|stock|freezer|box(?:es)?\d*|rack|slots?|vials?|stored|storage|locations?|purchased|"
+    r"\b(?:databases?|inventory|stocks?|freezer|box(?:es)?\d*|rack|slots?|vials?|stored|storage|locations?|purchased|"
     r"order request|where (?:can I |to )?find)\b", re.I,
 )
 PAGE_LINK_ID = re.compile(r"(?:/pages/|[?&]pageId=)(\d+)\b", re.I)
@@ -29,6 +30,269 @@ STORAGE_QUERY = re.compile(
 )
 DATE_TEXT = re.compile(r"\d{1,2}/\d{1,2}/\d{4}|\d{4}-\d{2}-\d{2}")
 INVENTORY_SECTION = "Inventory locations · "
+_CELL_VALUE = re.compile(r":\s*([^|\n]+?)\s*(?=\||$)")
+_FIELD_SEGMENT = re.compile(
+    r"^\s*(?:-\s*)?(?:[A-Z]{1,3}\s*\(([^)]+)\)|\*\*([^*:]+)\*\*|([^:()|*]+?))\s*:\s*(.+?)\s*$"
+)
+_IDENTITY_HEADER = re.compile(
+    r"^(?:id|item(?:\s+id|\s+name)?|cell(?:\s+line)?(?:\s+name|\s+id)?|line(?:\s+name)?|"
+    r"name|alias(?:es)?|synonym(?:s)?|strain(?:\s+name|\s+id)?|plasmid(?:\s+name|\s+id)?|"
+    r"construct(?:\s+name|\s+id)?|vector(?:\s+name|\s+id)?|reagent(?:\s+name)?|"
+    r"sample(?:\s+name|\s+id)?|stock(?:\s+name|\s+id)?|clone(?:\s+name|\s+id)?|"
+    r"antibody(?:\s+name)?|primer(?:\s+name|\s+id)?|oligo(?:\s+name|\s+id)?|"
+    r"gene(?:\s+name)?|target(?:\s+name)?|title)$",
+    re.I,
+)
+_NEGATION_CLAUSE = re.compile(
+    r"\b(?:without\b[^.?!,;]*|not\s+(?:carrying|expressing|containing|modified|infected|transduced)\b[^.?!,;]*|"
+    r"no\s+(?:over[- ]?express\w*|transgenes?|modifications?|vectors?|inserts?)\b[^.?!,;]*)",
+    re.I,
+)
+_FOLLOWUP_INVENTORY_CUE = re.compile(
+    r"\b(?:entry|entries|row|rows|cell\s*lines?|cells|strains?|plasmids?|constructs?|vectors?|"
+    r"batches?|passages?|raw|parental|wild[- ]?type|unmodified|untransduced)\b",
+    re.I,
+)
+_EXPLICIT_CONTINUATION = re.compile(
+    r"^\s*(?:what|how)\s+about\b|\bthe\s+same\b",
+    re.I,
+)
+_LOOSE_FOLLOWUP_ELLIPSIS = re.compile(
+    r"^\s*(?:and|also)\b|\b(?:those|them)\b|\b(?:the\s+(?:\w+\s+)?one|ones)\b(?!\s+[a-z])",
+    re.I,
+)
+_SELF_CONTAINED_QUESTION = re.compile(
+    r"^\s*(?:(?:please|could\s+you|can\s+you)\s+)*(?:how\s+(?:do|to|can|should)|why\b|explain\b|describe\b)",
+    re.I,
+)
+_BIO_ID_SHAPE = re.compile(r"\d|[-_]|[A-Z]{2,}")
+_QUERY_TOKEN_RE = re.compile(r"[^\W_](?:[^\W_]|[-_.])*")
+_QUERY_STOPWORDS = frozenset({
+    "a", "an", "and", "any", "are", "at", "box", "boxes", "can", "cell", "cells", "database", "databases",
+    "details", "do", "does", "entries", "entry", "find", "for", "freezer", "from", "full", "genes", "have",
+    "how", "i", "in", "info", "information", "inventory", "is", "it", "lab", "line", "lines", "list",
+    "locate", "location", "locations", "me", "my", "no", "not", "of", "on", "only", "or", "order", "our",
+    "parental", "plasmid", "plasmids", "rack", "raw", "row", "rows", "show", "slot", "slots", "stock",
+    "stocks", "storage", "stored", "strain", "strains", "tank", "the", "their", "them", "there", "these",
+    "this", "those", "to", "unmodified", "vial", "vials", "want", "we", "what", "where", "which", "wiki",
+    "wild", "wildtype", "with", "without", "wt",
+})
+
+
+def _compact_id(text):
+    normalized = unicodedata.normalize("NFKC", str(text or ""))
+    return re.sub(r"[-_\s]+", "", normalized).casefold()
+
+
+def _query_tokens(text):
+    normalized = unicodedata.normalize("NFKC", str(text or ""))
+    return [tok.strip("._-") for tok in _QUERY_TOKEN_RE.findall(normalized) if tok.strip("._-")]
+
+
+def _matched_entity_spans(text, target_entities, max_words=6):
+    """Match complete 1..max_words contiguous token phrases against `target_entities` on token boundaries."""
+    if not target_entities:
+        return set()
+    tokens = _query_tokens(text)
+    matched = set()
+    n = len(tokens)
+    for i in range(n):
+        parts = []
+        for j in range(i, min(n, i + max_words)):
+            parts.append(tokens[j])
+            compact = _compact_id(" ".join(parts))
+            if compact in target_entities:
+                matched.add(compact)
+    return matched
+
+
+def _query_entity_keys(query, max_words=4):
+    """Extract normalized 1..max_words biological/entity phrase keys from a lookup query."""
+    tokens = _query_tokens(query)
+    keys = []
+    seen = set()
+    n = len(tokens)
+    for i in range(n):
+        first = tokens[i]
+        if first.casefold() in _QUERY_STOPWORDS:
+            continue
+        parts = []
+        for j in range(i, min(n, i + max_words)):
+            tok = tokens[j]
+            parts.append(tok)
+            if tok.casefold() in _QUERY_STOPWORDS:
+                continue
+            compact = _compact_id(" ".join(parts))
+            if len(compact) < 3 or compact.isdigit() or compact in _QUERY_STOPWORDS:
+                continue
+            if compact not in seen:
+                seen.add(compact)
+                keys.append(compact)
+    return keys
+
+
+def indexed_inventory_entities(chunks):
+    """Build a per-index-generation set of item IDs and recognized name/alias column values."""
+    values = set()
+    for chunk in chunks or ():
+        if not chunk.get("inventory_scopes"):
+            continue
+        text = chunk.get("text") or ""
+        for match in ITEM_ID.finditer(text):
+            values.add(_compact_id(match.group()))
+        for line in text.splitlines():
+            if line.lstrip().startswith("#"):
+                continue
+            for segment in line.split("|"):
+                m = _FIELD_SEGMENT.match(segment)
+                if not m:
+                    continue
+                header = (m.group(1) or m.group(2) or m.group(3) or "").strip()
+                if not header or not _IDENTITY_HEADER.fullmatch(header):
+                    continue
+                raw_val = m.group(4).strip()
+                if not raw_val:
+                    continue
+                for part in re.split(r"[,;]", raw_val):
+                    val = _compact_id(part)
+                    if len(val) >= 3 and not val.isdigit() and val not in _QUERY_STOPWORDS:
+                        values.add(val)
+    return frozenset(values)
+
+
+def _grounded_inventory_entities(text, indexed_values=None):
+    """Return entity keys from `text` grounded in actual item IDs or complete indexed name/alias phrases."""
+    entities = set()
+    for match in ITEM_ID.finditer(text or ""):
+        entities.add(_compact_id(match.group()))
+    if indexed_values is not None:
+        entities.update(_matched_entity_spans(text, indexed_values))
+    else:
+        for clean in _query_tokens(text):
+            if _BIO_ID_SHAPE.search(clean):
+                compact = _compact_id(clean)
+                if len(compact) >= 3 and not compact.isdigit() and compact not in _QUERY_STOPWORDS:
+                    entities.add(compact)
+    return entities
+
+
+def _chunk_has_exact_cell_match(text, entity_keys):
+    if not entity_keys:
+        return False
+    wanted = set(entity_keys)
+    for match in _CELL_VALUE.finditer(text or ""):
+        val = _compact_id(match.group(1))
+        if val and val in wanted:
+            return True
+    return False
+
+
+def _strip_negation_for_search(raw):
+    cleaned = _NEGATION_CLAUSE.sub(" ", raw)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" ,;:")
+    if len(_query_entity_keys(cleaned)) == 0 and len(cleaned.split()) < 2:
+        return raw
+    return cleaned
+
+
+def _history_user_turns(history):
+    turns = []
+    for item in history or ():
+        role = item.get("role") if isinstance(item, dict) else getattr(item, "role", None)
+        content = item.get("content") if isinstance(item, dict) else getattr(item, "content", "")
+        if role == "user" and str(content or "").strip():
+            turns.append(str(content).strip())
+    return turns
+
+
+def _is_inventory_followup(raw, prior_entities=()):
+    """Return True only when `raw` genuinely continues an earlier inventory lookup."""
+    if LOOKUP.search(raw) or ITEM_ID.search(raw) or _FOLLOWUP_INVENTORY_CUE.search(raw) or _EXPLICIT_CONTINUATION.search(raw):
+        return True
+    if prior_entities and _matched_entity_spans(raw, prior_entities):
+        return True
+    if _SELF_CONTAINED_QUESTION.search(raw):
+        return False
+    if _LOOSE_FOLLOWUP_ELLIPSIS.search(raw):
+        return True
+    words = _query_tokens(raw)
+    return 1 <= len(words) <= 2 and bool(_query_entity_keys(raw)) and any(_BIO_ID_SHAPE.search(w) for w in words)
+
+
+def resolve_inventory_context(query, history=(), chunks=(), *, indexed_entities=None):
+    """Resolve retrieval query and applicable inventory scope once for both search and storage grids.
+
+    - Determines inventory/follow-up intent BEFORE rewriting or stripping negation tails so
+      independent questions keep their full original search text.
+    - Preserves explicit scope changes and explicit unresolved links on the current turn.
+    - Inherits explicit database scope across genuine inventory follow-ups (including repeated IDs
+      and follow-ups without an ID).
+    """
+    raw = str(query or "").strip()
+    if not raw:
+        return raw, None
+
+    has_explicit_link = bool(PAGE_LINK_ID.search(raw) or DISPLAY_LINK.search(raw))
+    current_scope = inventory_scope(raw, chunks) if chunks else None
+    current_is_direct_inventory = bool(
+        has_explicit_link or current_scope is not None or LOOKUP.search(raw) or ITEM_ID.search(raw)
+    )
+
+    if has_explicit_link or current_scope is not None:
+        return _strip_negation_for_search(raw), current_scope
+
+    prior_users = _history_user_turns(history)
+    if not prior_users:
+        return (_strip_negation_for_search(raw) if current_is_direct_inventory else raw), None
+
+    indexed_values = indexed_entities if indexed_entities is not None else (indexed_inventory_entities(chunks) if chunks else None)
+    saw_prior_inventory = False
+    nearest_prior = ""
+    inherited_scope = None
+    prior_entities = set()
+    for prior in reversed(prior_users):
+        prior_scope = inventory_scope(prior, chunks) if chunks else None
+        prior_is_inv = bool(LOOKUP.search(prior) or ITEM_ID.search(prior) or prior_scope is not None)
+        if not prior_is_inv and not _is_inventory_followup(prior):
+            break
+        prior_entities.update(_grounded_inventory_entities(prior, indexed_values))
+        if prior_is_inv:
+            saw_prior_inventory = True
+            if not nearest_prior:
+                nearest_prior = prior
+            if inherited_scope is None and prior_scope is not None:
+                inherited_scope = prior_scope
+        elif not nearest_prior:
+            nearest_prior = prior
+
+    if not saw_prior_inventory or not _is_inventory_followup(raw, prior_entities):
+        return (_strip_negation_for_search(raw) if current_is_direct_inventory else raw), None
+
+    # Confirmed inventory follow-up: now safe to strip biological exclusion tails for retrieval.
+    cleaned = _strip_negation_for_search(raw)
+
+    # Allow a follow-up that names a sibling/child inventory page without repeating "database"
+    # (e.g. "Show the entry for Marigold in Blue cabinet") to override the prior scope.
+    named_scope = inventory_scope(f"{cleaned} database", chunks) if chunks else None
+    effective_scope = named_scope if named_scope is not None else inherited_scope
+
+    current_has_inv_cue = bool(LOOKUP.search(cleaned) or ITEM_ID.search(cleaned))
+    if current_has_inv_cue:
+        return cleaned, effective_scope
+
+    extra_entities = ""
+    if not _query_entity_keys(cleaned):
+        nearest_entities = sorted(_grounded_inventory_entities(nearest_prior, indexed_values))
+        if nearest_entities:
+            extra_entities = " " + " ".join(nearest_entities[:4])
+    retrieval_query = f"{cleaned}{extra_entities} database stock storage location".strip()
+    return retrieval_query, effective_scope
+
+
+def build_retrieval_query(query, history=()):
+    """Preserve prior inventory lookup context on follow-ups and strip negation tails for search."""
+    retrieval_query, _scope = resolve_inventory_context(query, history, ())
+    return retrieval_query
 
 
 def inventory_scopes(page, pages_by_id):
@@ -179,7 +443,9 @@ def inventory_hits(query, chunks, sparse_scores, limit, *, scope=None):
     if scope is None and not ids and not LOOKUP.search(query):
         return []
     storage = bool(STORAGE_QUERY.search(query))
+    entity_keys = [] if ids else _query_entity_keys(query)
     exact = []
+    exact_name = []
     ranked = []
     for index, chunk in enumerate(chunks):
         if not in_inventory_scope(chunk, scope):
@@ -190,19 +456,24 @@ def inventory_hits(query, chunks, sparse_scores, limit, *, scope=None):
                 exact.append(index)
                 continue
         score = float(sparse_scores[index]) if sparse_scores is not None else 0
+        if entity_keys and not chunk["section"].startswith(INVENTORY_SECTION) and _chunk_has_exact_cell_match(text, entity_keys):
+            exact_name.append((index, storage and bool(STORAGE_ROW.search(text) or LOCATION.search(text)), score))
+            continue
         if score > 0:
             ranked.append((index, storage and bool(STORAGE_ROW.search(text) or LOCATION.search(text)), score))
     if exact:
         return exact[:limit]
-    return [index for index, _, _ in sorted(ranked, key=lambda row: (row[1], row[2]), reverse=True)[:limit]]
+    ordered_exact_name = [index for index, _, _ in sorted(exact_name, key=lambda row: (row[1], row[2]), reverse=True)]
+    ordered_ranked = [index for index, _, _ in sorted(ranked, key=lambda row: (row[1], row[2]), reverse=True)]
+    return list(dict.fromkeys([*ordered_exact_name, *ordered_ranked]))[:limit]
 
 
-def boxes_for_query(query, chunks):
+def boxes_for_query(query, chunks, *, scope=None):
     """Group positions from matching source rows. Model output never supplies coordinates."""
     ids = {m.group().upper() for m in ITEM_ID.finditer(query)}
     if not ids:
         return []
-    scope = inventory_scope(query, chunks)
+    scope = inventory_scope(query, chunks) if scope is None else scope
     boxes = {}
     for hit in chunks:
         if not in_inventory_scope(hit, scope) or not hit.get("parent_id") or not hit["section"].startswith(INVENTORY_SECTION):

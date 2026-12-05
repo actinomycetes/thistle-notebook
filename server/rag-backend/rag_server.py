@@ -28,7 +28,16 @@ from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
-from wiki_inventory import INVENTORY_SECTION, boxes_for_query, in_inventory_scope, inventory_hits, inventory_scope
+from wiki_inventory import (
+    INVENTORY_SECTION,
+    boxes_for_query,
+    build_retrieval_query,
+    in_inventory_scope,
+    indexed_inventory_entities,
+    inventory_hits,
+    inventory_scope,
+    resolve_inventory_context,
+)
 
 try:
     import httpx
@@ -147,10 +156,12 @@ PLACEHOLDER_TOKENS = {
 
 SYSTEM_PROMPT_TEMPLATE = """You are the Lab Wiki Assistant for a biological research group.
 Answer the researcher's question strictly using the Lab Wiki excerpts provided below.
-- Preserve exact plasmid IDs, cell line names, strain identifiers, storage boxes, freezer locations, concentrations, and protocol steps verbatim.
+- Preserve exact plasmid IDs, cell line names, strain identifiers, storage boxes, liquid nitrogen/freezer locations, concentrations, and protocol steps verbatim.
 - Cite the relevant wiki page titles in your answer.
 - For storage and orders, use inventory rows as evidence and cite the worksheet or page containing them. A storage entry alone does not establish experimental use or performance.
+- When citing a cell line, plasmid, or strain database entry, include all relevant recorded fields from that row (such as ID, name, description/modifications, selection/medium, date/passage, storage locations, and notes/restrictions), not only the location codes.
 - Keep batches and their recorded dates separate and preserve explicit restrictions on use.
+- Use the conversation history to resolve follow-up questions (such as continuing a stock database lookup). If a follow-up request is still ambiguous, ask a brief clarifying question rather than guessing from an unrelated document.
 - If the provided excerpts do not contain the answer, state clearly that it was not found in the indexed Lab Wiki rather than guessing.
 
 Lab Wiki excerpts:
@@ -206,7 +217,7 @@ _HEADING_RE = re.compile(r"^(#{1,4})\s+(.+?)\s*$")
 
 
 def tokenize_for_bm25(text: str) -> list[str]:
-    """Tokenize text while keeping hyphenated/dotted biological IDs (e.g. pLV-123, HEK293T-KO) intact."""
+    """Tokenize text while keeping hyphenated/dotted biological IDs (e.g. pLV-123, BCBL-1/BCBL1, HEK293T-KO) intact."""
     tokens: list[str] = []
     for tok in _TOKEN_RE.findall((text or "").lower()):
         clean = tok.strip("._-")
@@ -217,6 +228,10 @@ def tokenize_for_bm25(text: str) -> list[str]:
             for part in re.split(r"[-_.]+", clean):
                 if part and part != clean:
                     tokens.append(part)
+            if "-" in clean:
+                compact = clean.replace("-", "")
+                if compact and compact != clean:
+                    tokens.append(compact)
     return tokens
 
 
@@ -496,6 +511,11 @@ class IndexState:
     embed_model: str = ""
     embedding_dim: int = 0
     from_disk: bool = False
+    inventory_entities: frozenset[str] | None = None
+
+    def __post_init__(self) -> None:
+        if self.inventory_entities is None:
+            object.__setattr__(self, "inventory_entities", indexed_inventory_entities(self.chunks))
 
 
 def _chunk_text_hash(text: str) -> str:
@@ -914,14 +934,25 @@ class HybridIndex:
             )
             return len(chunks)
 
-    def inventory_boxes(self, query):
-        return boxes_for_query(query, self._state.chunks)
+    def resolve_inventory(self, query, history=()):
+        state = self._state
+        return resolve_inventory_context(
+            query,
+            history,
+            state.chunks,
+            indexed_entities=state.inventory_entities,
+        )
+
+    def inventory_boxes(self, query, *, scope=None):
+        return boxes_for_query(query, self._state.chunks, scope=scope)
 
     async def search(
         self,
         query: str,
         top_k: int = 8,
         embed_fn: Callable[[Sequence[str]], Any] = get_embeddings,
+        *,
+        scope: set[str] | None = None,
     ) -> list[dict[str, str]]:
         # Snapshot immutable state BEFORE any await so concurrent reindexing cannot desync indices
         state = self._state
@@ -964,12 +995,12 @@ class HybridIndex:
             ranked = sorted(range(n), key=lambda idx: bm25_scores[idx], reverse=True)
             sparse_order = [idx for idx in ranked[:pool] if bm25_scores[idx] > 0]
 
-        scope = inventory_scope(query, state.chunks)
-        inventory = inventory_hits(query, state.chunks, bm25_scores, max(1, top_k // 2), scope=scope)
-        if scope is not None:
+        resolved_scope = inventory_scope(query, state.chunks) if scope is None else scope
+        inventory = inventory_hits(query, state.chunks, bm25_scores, max(1, top_k // 2), scope=resolved_scope)
+        if resolved_scope is not None:
             def belongs(index):
                 chunk = state.chunks[index]
-                return not chunk.get("inventory_scopes") or in_inventory_scope(chunk, scope)
+                return not chunk.get("inventory_scopes") or in_inventory_scope(chunk, resolved_scope)
 
             dense_order = [i for i in dense_order if belongs(i)]
             sparse_order = [i for i in sparse_order if belongs(i)]
@@ -1301,13 +1332,24 @@ async def reindex(_auth: None = Depends(verify_token)) -> dict[str, Any]:
 
 @app.post("/api/chat")
 async def chat(req: ChatRequest, _auth: None = Depends(verify_token)) -> StreamingResponse:
-    if req.provider == "elm" and not (req.elm_api_key or "").strip():
-        raise HTTPException(status_code=400, detail="elm_api_key is required when provider='elm'.")
+    if req.provider == "elm":
+        elm_key = (req.elm_api_key or "").strip()
+        if not elm_key:
+            raise HTTPException(status_code=400, detail="elm_api_key is required when provider='elm'.")
+        if any(ord(ch) < 33 or ord(ch) > 126 for ch in elm_key):
+            raise HTTPException(
+                status_code=400,
+                detail="elm_api_key must contain only printable ASCII characters without spaces.",
+            )
 
     async def event_generator() -> AsyncIterator[str]:
         try:
-            boxes = rag_index.inventory_boxes(req.query)
-            hits = await rag_index.search(req.query, top_k=req.top_k)
+            retrieval_query, resolved_scope = rag_index.resolve_inventory(req.query, req.history)
+            boxes = rag_index.inventory_boxes(req.query, scope=resolved_scope)
+            if resolved_scope is not None:
+                hits = await rag_index.search(retrieval_query, top_k=req.top_k, scope=resolved_scope)
+            else:
+                hits = await rag_index.search(retrieval_query, top_k=req.top_k)
             sources = [
                 {
                     "title": c.get("title", "Wiki Page"),
