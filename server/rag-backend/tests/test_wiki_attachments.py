@@ -672,7 +672,8 @@ class AttachmentTests(unittest.TestCase):
                 f"{title} stock", f"attachment-{page}", f"{Wiki.base}/pages/viewpage.action?pageId={page}",
                 (
                     f"## Worksheet Cell_List\n\n"
-                    f"Row 2 | A (ID): C9001 | B (Name): {line_name} | D (Stored locations): RZ3_L05_{slot}\n\n"
+                    f"Row 2 | A (ID): C9001 | B (Name): {line_name} | C (Document format): PDF | D (Stored locations): RZ3_L05_{slot}\n"
+                    f"Row 3 | A (ID): C9002 | B (Name): Marigold | C (Document format): PDF | D (Stored locations): RZ3_L05_{slot + 1}\n\n"
                     f"## Inventory locations · Worksheet Cell_List\n\n"
                     f"Item C9001 | Worksheet row 2 | Batch 2025-12-01 | Locations: RZ3_L05_{slot}"
                 ),
@@ -682,7 +683,7 @@ class AttachmentTests(unittest.TestCase):
             "title": "Notebook Export Guide",
             "url": f"{Wiki.base}/pages/viewpage.action?pageId=300",
             "section": "Overview",
-            "text": "How to export a notebook as a .tnote file or Word document, including exporting without any attachments.",
+            "text": "How to export a notebook as a .tnote file, PDF, or Word document, including exporting without any attachments.",
         })
 
         state = rag.IndexState(chunks, None, rag.BM25Okapi([rag.tokenize_for_bm25(c["text"]) for c in chunks]))
@@ -782,3 +783,37 @@ class AttachmentTests(unittest.TestCase):
         self.assertEqual(scope_named, {"100"})
         ev_named = asyncio.run(run_chat("Please tell me more about BCBL1", top_k=1, chat_history=named_history))
         self.assertEqual([s["title"] for s in ev_named["sources"]], ["Alpha Database stock"])
+
+        # 7. Non-identity columns (Document format: PDF) must NOT qualify as item identities,
+        #    while recognized Name column values (Marigold) DO, cached once per IndexState generation.
+        self.assertIn("marigold", state.inventory_entities)
+        self.assertIn("c9001", state.inventory_entities)
+        self.assertNotIn("pdf", state.inventory_entities)
+
+        pdf_history = [
+            rag.ChatMessage(role="user", content="Find the PDF for C9001 in Alpha Database"),
+            rag.ChatMessage(role="assistant", content="C9001 in Alpha Database has Document format PDF."),
+        ]
+        pdf_export = "How do I export a notebook as PDF?"
+        for label, hist in (("plain", history), ("shared_format_pdf", pdf_history)):
+            with self.subTest(pdf_case=label):
+                rq_pdf, scope_pdf = resolve_inventory_context(
+                    pdf_export, hist, chunks, indexed_entities=state.inventory_entities
+                )
+                self.assertEqual(rq_pdf, pdf_export)
+                self.assertIsNone(scope_pdf)
+                ev_pdf = asyncio.run(run_chat(pdf_export, top_k=1, chat_history=hist))
+                self.assertNotIn("inventory_boxes", ev_pdf)
+                self.assertEqual([s["title"] for s in ev_pdf["sources"]], ["Notebook Export Guide"])
+
+        marigold_history = [
+            rag.ChatMessage(role="user", content="Find Marigold in Alpha Database"),
+            rag.ChatMessage(role="assistant", content="Marigold is in Alpha Database at RZ3_L05_11."),
+        ]
+        rq_mg, scope_mg = resolve_inventory_context(
+            "Tell me more about Marigold", marigold_history, chunks, indexed_entities=state.inventory_entities
+        )
+        self.assertIn("stock", rq_mg.lower())
+        self.assertEqual(scope_mg, {"100"})
+        ev_mg = asyncio.run(run_chat("Tell me more about Marigold", top_k=1, chat_history=marigold_history))
+        self.assertEqual([s["title"] for s in ev_mg["sources"]], ["Alpha Database stock"])

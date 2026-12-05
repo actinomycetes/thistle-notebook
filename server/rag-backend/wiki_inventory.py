@@ -30,6 +30,18 @@ STORAGE_QUERY = re.compile(
 DATE_TEXT = re.compile(r"\d{1,2}/\d{1,2}/\d{4}|\d{4}-\d{2}-\d{2}")
 INVENTORY_SECTION = "Inventory locations · "
 _CELL_VALUE = re.compile(r":\s*([^|\n]+?)\s*(?=\||$)")
+_FIELD_SEGMENT = re.compile(
+    r"^\s*(?:-\s*)?(?:[A-Z]{1,3}\s*\(([^)]+)\)|\*\*([^*:]+)\*\*|([^:()|*]+?))\s*:\s*(.+?)\s*$"
+)
+_IDENTITY_HEADER = re.compile(
+    r"^(?:id|item(?:\s+id|\s+name)?|cell(?:\s+line)?(?:\s+name|\s+id)?|line(?:\s+name)?|"
+    r"name|alias(?:es)?|synonym(?:s)?|strain(?:\s+name|\s+id)?|plasmid(?:\s+name|\s+id)?|"
+    r"construct(?:\s+name|\s+id)?|vector(?:\s+name|\s+id)?|reagent(?:\s+name)?|"
+    r"sample(?:\s+name|\s+id)?|stock(?:\s+name|\s+id)?|clone(?:\s+name|\s+id)?|"
+    r"antibody(?:\s+name)?|primer(?:\s+name|\s+id)?|oligo(?:\s+name|\s+id)?|"
+    r"gene(?:\s+name)?|target(?:\s+name)?|title)$",
+    re.I,
+)
 _NEGATION_CLAUSE = re.compile(
     r"\b(?:without\b[^.?!,;]*|not\s+(?:carrying|expressing|containing|modified|infected|transduced)\b[^.?!,;]*|"
     r"no\s+(?:over[- ]?express\w*|transgenes?|modifications?|vectors?|inserts?)\b[^.?!,;]*)",
@@ -86,8 +98,8 @@ def _query_entity_keys(query):
     return keys
 
 
-def _indexed_inventory_values(chunks):
-    """Collect normalized cell values and explicit item IDs present in indexed inventory chunks."""
+def indexed_inventory_entities(chunks):
+    """Build a per-index-generation set of item IDs and recognized name/alias column values."""
     values = set()
     for chunk in chunks or ():
         if not chunk.get("inventory_scopes"):
@@ -95,19 +107,32 @@ def _indexed_inventory_values(chunks):
         text = chunk.get("text") or ""
         for match in ITEM_ID.finditer(text):
             values.add(_compact_id(match.group()))
-        for match in _CELL_VALUE.finditer(text):
-            val = _compact_id(match.group(1))
-            if len(val) >= 3 and not val.isdigit():
-                values.add(val)
-    return values
+        for line in text.splitlines():
+            if line.lstrip().startswith("#"):
+                continue
+            for segment in line.split("|"):
+                m = _FIELD_SEGMENT.match(segment)
+                if not m:
+                    continue
+                header = (m.group(1) or m.group(2) or m.group(3) or "").strip()
+                if not header or not _IDENTITY_HEADER.fullmatch(header):
+                    continue
+                raw_val = m.group(4).strip()
+                if not raw_val:
+                    continue
+                for part in re.split(r"[,;]", raw_val):
+                    val = _compact_id(part)
+                    if len(val) >= 3 and not val.isdigit() and val not in _QUERY_STOPWORDS:
+                        values.add(val)
+    return frozenset(values)
 
 
 def _grounded_inventory_entities(text, indexed_values=None):
-    """Return entity keys from `text` grounded in actual item IDs or indexed inventory records."""
+    """Return entity keys from `text` grounded in actual item IDs or indexed name/alias fields."""
     entities = set()
     for match in ITEM_ID.finditer(text or ""):
         entities.add(_compact_id(match.group()))
-    if indexed_values:
+    if indexed_values is not None:
         for key in _query_entity_keys(text):
             if key in indexed_values:
                 entities.add(key)
@@ -164,7 +189,7 @@ def _is_inventory_followup(raw, prior_entities=()):
     return 1 <= len(words) <= 2 and bool(_query_entity_keys(raw)) and any(_BIO_ID_SHAPE.search(w) for w in words)
 
 
-def resolve_inventory_context(query, history=(), chunks=()):
+def resolve_inventory_context(query, history=(), chunks=(), *, indexed_entities=None):
     """Resolve retrieval query and applicable inventory scope once for both search and storage grids.
 
     - Determines inventory/follow-up intent BEFORE rewriting or stripping negation tails so
@@ -190,7 +215,7 @@ def resolve_inventory_context(query, history=(), chunks=()):
     if not prior_users:
         return (_strip_negation_for_search(raw) if current_is_direct_inventory else raw), None
 
-    indexed_values = _indexed_inventory_values(chunks) if chunks else None
+    indexed_values = indexed_entities if indexed_entities is not None else (indexed_inventory_entities(chunks) if chunks else None)
     saw_prior_inventory = False
     nearest_prior = ""
     inherited_scope = None

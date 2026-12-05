@@ -33,6 +33,7 @@ from wiki_inventory import (
     boxes_for_query,
     build_retrieval_query,
     in_inventory_scope,
+    indexed_inventory_entities,
     inventory_hits,
     inventory_scope,
     resolve_inventory_context,
@@ -510,6 +511,11 @@ class IndexState:
     embed_model: str = ""
     embedding_dim: int = 0
     from_disk: bool = False
+    inventory_entities: frozenset[str] | None = None
+
+    def __post_init__(self) -> None:
+        if self.inventory_entities is None:
+            object.__setattr__(self, "inventory_entities", indexed_inventory_entities(self.chunks))
 
 
 def _chunk_text_hash(text: str) -> str:
@@ -929,7 +935,13 @@ class HybridIndex:
             return len(chunks)
 
     def resolve_inventory(self, query, history=()):
-        return resolve_inventory_context(query, history, self._state.chunks)
+        state = self._state
+        return resolve_inventory_context(
+            query,
+            history,
+            state.chunks,
+            indexed_entities=state.inventory_entities,
+        )
 
     def inventory_boxes(self, query, *, scope=None):
         return boxes_for_query(query, self._state.chunks, scope=scope)
