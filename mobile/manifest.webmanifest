@@ -1,0 +1,19 @@
+{
+  "name": "Thistle Wiki Assist",
+  "short_name": "Wiki Assist",
+  "description": "Smartphone and iPad optimised Lab Wiki Assist chat for Thistle Notebook",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#0f172a",
+  "theme_color": "#0f172a",
+  "icons": [
+    {
+      "src": "./icons/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

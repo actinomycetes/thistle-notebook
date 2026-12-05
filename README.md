@@ -65,6 +65,8 @@ The app's **❓ Help** links to all of these:
 
 See the [backend guide](server/rag-backend/README.md) for local setup, Auto configuration, and nightly maintenance on
 macOS or Windows. The [synthetic benchmark guide](server/rag-backend/benchmark/README.md) covers model and host comparisons.
+For smartphones and iPads at the bench, open the standalone [mobile Wiki Assist frontend](mobile/README.md) at
+`mobile/` (`https://actinomycetes.github.io/thistle-notebook/mobile/`).
 
 ## Lab notebook (ELN) and Wikibench
 Thistle Notebook can write your electronic lab notebook as you work, in the shape of the University's

@@ -7,7 +7,7 @@
   "license": "MIT",
   "scripts": {
     "start": "cd .. && python3 -m http.server 8765",
-    "test": "node tests/syntax.cjs && node tests/app.e2e.cjs && node tests/workspace.e2e.cjs && node tests/labnote.e2e.cjs && node tests/protocols.e2e.cjs && node tests/eln.e2e.cjs && node tests/layouts.e2e.cjs && node tests/review.e2e.cjs && node tests/robust.e2e.cjs && node tests/rag.e2e.cjs"
+    "test": "node tests/syntax.cjs && node --test tests/mobile-rag.test.mjs && node tests/app.e2e.cjs && node tests/workspace.e2e.cjs && node tests/labnote.e2e.cjs && node tests/protocols.e2e.cjs && node tests/eln.e2e.cjs && node tests/layouts.e2e.cjs && node tests/review.e2e.cjs && node tests/robust.e2e.cjs && node tests/rag.e2e.cjs"
   },
   "devDependencies": {
     "playwright": "^1.48.0"

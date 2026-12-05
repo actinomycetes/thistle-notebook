@@ -1,0 +1,251 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<!-- Privacy: the browser blocks any network request except to this site, ELM, and the Lab Wiki RAG server (connect-src). -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://cdnjs.cloudflare.com; worker-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' https://elm.edina.ac.uk https://lab-wiki-rag.tagawa-lab.org http://localhost:8000 http://127.0.0.1:8000; object-src 'none'; base-uri 'self'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="theme-color" content="#0f172a" id="themeColorMeta">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Wiki Assist">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="description" content="Smartphone and iPad optimised Lab Wiki Assist chat for Thistle Notebook.">
+<title>Thistle Wiki Assist v0.2.1 (Beta)</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2032%2032%22%3E%3Cg%20transform%3D%22translate%28-1%200%29%20scale%281.08%29%22%3E%3Cg%20stroke%3D%22%23a855f7%22%20stroke-width%3D%221.6%22%20stroke-linecap%3D%22round%22%3E%3Cpath%20d%3D%22M12%2010V2%22%2F%3E%3Cpath%20d%3D%22M12%2010L7%203%22%2F%3E%3Cpath%20d%3D%22M12%2010L17%203%22%2F%3E%3Cpath%20d%3D%22M12%2010L4.5%206%22%2F%3E%3Cpath%20d%3D%22M12%2010L19.5%206%22%2F%3E%3Cpath%20d%3D%22M12%2010L9.5%202.3%22%2F%3E%3Cpath%20d%3D%22M12%2010L14.5%202.3%22%2F%3E%3C%2Fg%3E%3Cellipse%20cx%3D%2212%22%20cy%3D%2213.5%22%20rx%3D%225%22%20ry%3D%224.2%22%20fill%3D%22%2322c55e%22%2F%3E%3Cg%20fill%3D%22%2315803d%22%3E%3Ccircle%20cx%3D%229.7%22%20cy%3D%2212.7%22%20r%3D%22.95%22%2F%3E%3Ccircle%20cx%3D%2212.3%22%20cy%3D%2211.9%22%20r%3D%22.95%22%2F%3E%3Ccircle%20cx%3D%2214.7%22%20cy%3D%2213.3%22%20r%3D%22.95%22%2F%3E%3Ccircle%20cx%3D%2210.8%22%20cy%3D%2215.3%22%20r%3D%22.95%22%2F%3E%3Ccircle%20cx%3D%2213.5%22%20cy%3D%2215.5%22%20r%3D%22.95%22%2F%3E%3C%2Fg%3E%3Cpath%20d%3D%22M12%2017.5V25%22%20stroke%3D%22%2316a34a%22%20stroke-width%3D%221.8%22%20stroke-linecap%3D%22round%22%2F%3E%3Cpath%20d%3D%22M12%2021.5c-2.5-.5-4.5-2-5.5-4M12%2021c2.5-.5%204.3-1.8%205.3-3.8%22%20stroke%3D%22%2316a34a%22%20stroke-width%3D%221.4%22%20fill%3D%22none%22%20stroke-linecap%3D%22round%22%2F%3E%3C%2Fg%3E%3Ccircle%20cx%3D%2222.5%22%20cy%3D%2223%22%20r%3D%228%22%20fill%3D%22%230f172a%22%20stroke%3D%22%2338bdf8%22%20stroke-width%3D%221.6%22%2F%3E%3Cpath%20d%3D%22M17.6%2019.6q2.4-.9%204.9.7v6.6q-2.5-1.5-4.9-.7z%22%20fill%3D%22%23e0f2fe%22%2F%3E%3Cpath%20d%3D%22M27.4%2019.6q-2.4-.9-4.9.7v6.6q2.5-1.5%204.9-.7z%22%20fill%3D%22%237dd3fc%22%2F%3E%3Cpath%20d%3D%22M19%2021.6h2.2M19%2023.2h2.2M23.8%2021.6h2.2M23.8%2023.2h2.2%22%20stroke%3D%22%230f172a%22%20stroke-width%3D%22.6%22%20stroke-linecap%3D%22round%22%2F%3E%3C%2Fsvg%3E">
+<link rel="apple-touch-icon" href="icons/icon.svg">
+<link rel="stylesheet" href="css/mobile.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/marked/12.0.2/marked.min.js" integrity="sha384-/TQbtLCAerC3jgaim+N78RZSDYV7ryeoBCVqTuzRrFec2akfBkHS7ACQ3PQhvMVi" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/dompurify/3.1.6/purify.min.js" integrity="sha384-+VfUPEb0PdtChMwmBcBmykRMDd+v6D/oFmB3rZM/puCMDYcIvF968OimRh4KQY9a" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
+<script type="module" src="js/app.js"></script>
+</head>
+<body>
+<div class="app-shell" id="appShell">
+  <!-- Mobile scrim behind slide-over sidebar -->
+  <div class="scrim" id="sidebarScrim" hidden></div>
+
+  <!-- Sidebar: persistent split-view pane on iPad/tablet, slide-over drawer on phones -->
+  <aside class="sidebar" id="sidebar" aria-label="Saved chats">
+    <div class="sidebar-head">
+      <button type="button" class="sidebar-brand" id="btnSidebarHome" title="Home — start a new chat">
+        <svg class="app-logo" width="28" height="28" aria-hidden="true" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><g transform="translate(-1 0) scale(1.08)"><g stroke="#a855f7" stroke-width="1.6" stroke-linecap="round"><path d="M12 10V2"/><path d="M12 10L7 3"/><path d="M12 10L17 3"/><path d="M12 10L4.5 6"/><path d="M12 10L19.5 6"/><path d="M12 10L9.5 2.3"/><path d="M12 10L14.5 2.3"/></g><ellipse cx="12" cy="13.5" rx="5" ry="4.2" fill="#22c55e"/><g fill="#15803d"><circle cx="9.7" cy="12.7" r=".95"/><circle cx="12.3" cy="11.9" r=".95"/><circle cx="14.7" cy="13.3" r=".95"/><circle cx="10.8" cy="15.3" r=".95"/><circle cx="13.5" cy="15.5" r=".95"/></g><path d="M12 17.5V25" stroke="#16a34a" stroke-width="1.8" stroke-linecap="round"/><path d="M12 21.5c-2.5-.5-4.5-2-5.5-4M12 21c2.5-.5 4.3-1.8 5.3-3.8" stroke="#16a34a" stroke-width="1.4" fill="none" stroke-linecap="round"/></g><circle cx="22.5" cy="23" r="8" fill="#0f172a" stroke="#38bdf8" stroke-width="1.6"/><path d="M17.6 19.6q2.4-.9 4.9.7v6.6q-2.5-1.5-4.9-.7z" fill="#e0f2fe"/><path d="M27.4 19.6q-2.4-.9-4.9.7v6.6q2.5-1.5 4.9-.7z" fill="#7dd3fc"/><path d="M19 21.6h2.2M19 23.2h2.2M23.8 21.6h2.2M23.8 23.2h2.2" stroke="#0f172a" stroke-width=".6" stroke-linecap="round"/></svg>
+        <div class="brand-text">
+          <span class="brand-name">Thistle Wiki Assist</span>
+          <span class="brand-badges">
+            <span class="badge beta">BETA</span>
+            <span class="badge" id="appVersion">v0.2.1</span>
+          </span>
+        </div>
+      </button>
+      <button type="button" class="icon-btn mobile-only" id="btnCloseSidebar" aria-label="Close chat list">✕</button>
+    </div>
+
+    <div class="sidebar-actions">
+      <button type="button" class="btn primary full-width" id="btnSidebarNew">＋ New chat</button>
+      <div class="search-wrap">
+        <input type="search" id="chatSearch" placeholder="Search saved chats…" autocomplete="off" aria-label="Search saved chats">
+      </div>
+    </div>
+
+    <nav class="chat-list" id="chatList" aria-label="Chat history"></nav>
+
+    <div class="sidebar-foot">
+      <button type="button" class="status-card" id="btnSidebarHealth" title="Tap to re-check RAG server connection">
+        <span class="status-dot" id="sidebarStatusDot"></span>
+        <span class="status-card-text">
+          <strong id="sidebarStatusTitle">Not connected</strong>
+          <small id="sidebarStatusSub">Tap to check connection</small>
+        </span>
+      </button>
+      <div class="sidebar-foot-row">
+        <button type="button" class="btn subtle grow" id="btnTheme" aria-label="Toggle dark and light theme">🌙 Dark</button>
+        <button type="button" class="btn subtle grow" id="btnSidebarSettings">⚙ Settings</button>
+      </div>
+    </div>
+  </aside>
+
+  <!-- Main Chat Workspace -->
+  <div class="workspace">
+    <header class="topbar">
+      <div class="topbar-left">
+        <button type="button" class="icon-btn" id="btnMenu" aria-label="Toggle chat list" aria-controls="sidebar" aria-expanded="false">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+        </button>
+        <button type="button" class="title-status-btn" id="btnTopHome" title="Home — start a new chat">
+          <span class="top-title" id="topChatTitle">Wiki Assist</span>
+          <span class="status-pill" id="topStatusPill">
+            <span class="status-dot" id="topStatusDot"></span>
+            <span id="topStatusText">Checking…</span>
+          </span>
+        </button>
+      </div>
+
+      <div class="topbar-right">
+        <button type="button" class="model-pill" id="btnModelPicker" aria-haspopup="dialog" title="Switch AI model">
+          <span class="model-pill-label" id="modelPillLabel">Model</span>
+          <span class="chev" aria-hidden="true">▾</span>
+        </button>
+        <button type="button" class="icon-btn" id="btnTopNew" title="Start a new chat" aria-label="Start a new chat">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+        </button>
+        <button type="button" class="icon-btn" id="btnTopSettings" title="Connection and model settings" aria-label="Settings">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <div id="privacyBanner" class="privacy-banner" hidden>
+      🏛 <strong>On-campus only:</strong> Local LLM (Ollama) or University-hosted ELM models only; external cloud models are blocked.
+    </div>
+
+    <main class="chat-stage" id="chatStage">
+      <div class="chat-messages" id="chatMessages" role="log" aria-live="polite" aria-label="AI Assist conversation"></div>
+      <button type="button" class="scroll-bottom-btn" id="btnScrollBottom" hidden aria-label="Scroll to latest message">↓</button>
+    </main>
+
+    <footer class="composer-shell">
+      <div id="autoHintBar" class="auto-hint-bar" hidden></div>
+      <div class="composer-box">
+        <textarea
+          id="chatInput"
+          rows="1"
+          placeholder="Ask the Lab Wiki…"
+          enterkeyhint="send"
+          autocomplete="off"
+          aria-label="Ask the Lab Wiki"
+        ></textarea>
+        <div class="composer-controls">
+          <button type="button" class="send-btn stop" id="btnStop" hidden aria-label="Stop generating" title="Stop">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
+          </button>
+          <button type="button" class="send-btn" id="btnSend" aria-label="Send message" title="Send" disabled>
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
+          </button>
+        </div>
+      </div>
+      <div class="composer-footnote">
+        <span>Answers come from your indexed Lab Wiki — check critical concentrations &amp; IDs against sources.</span>
+      </div>
+    </footer>
+  </div>
+</div>
+
+<!-- Model Picker Sheet (Bottom Sheet on phone, Modal on iPad) -->
+<div class="sheet-overlay" id="modelSheetOverlay" hidden>
+  <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="modelSheetTitle">
+    <div class="sheet-handle" aria-hidden="true"></div>
+    <div class="sheet-head">
+      <div>
+        <h2 id="modelSheetTitle">Choose model</h2>
+        <p class="sheet-sub" id="modelSheetSub">Local LLM (Ollama)</p>
+      </div>
+      <button type="button" class="icon-btn" id="btnCloseModelSheet" aria-label="Close model picker">✕</button>
+    </div>
+    <div class="sheet-body">
+      <div id="modelOptionList" class="model-option-list" role="radiogroup" aria-label="Available models"></div>
+    </div>
+  </div>
+</div>
+
+<!-- Settings Sheet (Bottom Sheet on phone, Modal on iPad) -->
+<div class="sheet-overlay" id="settingsSheetOverlay" hidden>
+  <div class="sheet sheet-tall" role="dialog" aria-modal="true" aria-labelledby="settingsSheetTitle">
+    <div class="sheet-handle" aria-hidden="true"></div>
+    <div class="sheet-head">
+      <div>
+        <h2 id="settingsSheetTitle">Wiki Assist Settings</h2>
+        <p class="sheet-sub">Lab Wiki RAG server &amp; model backend</p>
+      </div>
+      <button type="button" class="icon-btn" id="btnCloseSettings" aria-label="Close settings">✕</button>
+    </div>
+
+    <div class="sheet-body settings-body">
+      <div class="field">
+        <label for="cfgUrl">RAG server URL</label>
+        <input id="cfgUrl" type="url" placeholder="https://lab-wiki-rag.tagawa-lab.org" autocomplete="off" autocapitalize="off" spellcheck="false">
+        <div class="preset-row">
+          <button type="button" class="chip-btn" data-url="https://lab-wiki-rag.tagawa-lab.org">Lab server</button>
+          <button type="button" class="chip-btn" data-url="http://localhost:8000">localhost:8000</button>
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="cfgToken">Lab access token</label>
+        <div class="secret-input-wrap">
+          <input id="cfgToken" type="password" placeholder="Shared lab token" autocomplete="off" autocapitalize="off" spellcheck="false">
+          <button type="button" class="reveal-btn" data-target="cfgToken" aria-label="Show or hide token">Show</button>
+        </div>
+        <label class="toggle-row">
+          <input id="cfgRememberToken" type="checkbox">
+          <span>Remember token on this device <small>(recommended for Home Screen web app; off = cleared when tab closes)</small></span>
+        </label>
+      </div>
+
+      <hr class="sheet-divider">
+
+      <div class="field">
+        <label for="cfgProvider">Inference backend</label>
+        <select id="cfgProvider">
+          <option value="local">Local LLM (Ollama)</option>
+          <option value="elm">University ELM API</option>
+        </select>
+      </div>
+
+      <div class="field" id="elmKeyField" hidden>
+        <label for="cfgElmKey">ELM API key</label>
+        <div class="secret-input-wrap">
+          <input id="cfgElmKey" type="password" placeholder="elm-xxxxxxxx-…" autocomplete="off" autocapitalize="off" spellcheck="false">
+          <button type="button" class="reveal-btn" data-target="cfgElmKey" aria-label="Show or hide ELM key">Show</button>
+        </div>
+        <p class="field-hint" id="elmKeyHint">Passed over HTTPS to your Lab Wiki backend only when ELM is selected. Paste only the key itself (ASCII characters, no spaces).</p>
+        <label class="toggle-row">
+          <input id="cfgRememberElmKey" type="checkbox">
+          <span>Remember ELM key on this device <small>(off = cleared when tab closes)</small></span>
+        </label>
+      </div>
+
+      <div class="field">
+        <label for="cfgModelSelect">Model</label>
+        <select id="cfgModelSelect" aria-label="Wiki Assist model"></select>
+        <input id="cfgCustomModel" type="text" placeholder="Custom model ID (e.g. qwen2.5:14b)" autocomplete="off" autocapitalize="off" spellcheck="false" hidden>
+      </div>
+
+      <div class="field">
+        <label for="cfgTopK">Wiki passages retrieved per question</label>
+        <select id="cfgTopK">
+          <option value="8">8 passages (faster, focused)</option>
+          <option value="12">12 passages (balanced)</option>
+          <option value="16">16 passages (thorough — recommended for stock lists)</option>
+          <option value="20">20 passages (maximum coverage)</option>
+        </select>
+        <p class="field-hint">Higher values search more rows from large spreadsheets such as cell and plasmid databases.</p>
+      </div>
+
+      <label class="toggle-row campus-toggle">
+        <input id="cfgOnCampusOnly" type="checkbox">
+        <span>🏛 <strong>On-campus only</strong> <small>(allows Local Ollama and University-hosted ELM models only; blocks cloud ELM models)</small></span>
+      </label>
+
+      <div id="settingsDiag" class="diag-box" hidden></div>
+
+      <hr class="sheet-divider">
+
+      <div class="danger-zone">
+        <div class="danger-text">
+          <strong>Saved chats on this device</strong>
+          <small>Chat history stays in this browser only.</small>
+        </div>
+        <button type="button" class="btn danger small" id="btnClearAllChats">Clear all chats</button>
+      </div>
+    </div>
+
+    <div class="sheet-foot">
+      <button type="button" class="btn primary full-width" id="btnSaveSettings">Save &amp; test connection</button>
+    </div>
+  </div>
+</div>
+
+</body>
+</html>
