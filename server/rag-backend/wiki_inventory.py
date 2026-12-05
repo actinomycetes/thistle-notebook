@@ -23,6 +23,7 @@ STORAGE_QUERY = re.compile(
     r"\b(?:find|show|locate)\s+[^.!?]{0,60}\b(?:box(?:es)?|rack|slots?)\b", re.I,
 )
 DATE_TEXT = re.compile(r"\d{1,2}/\d{1,2}/\d{4}|\d{4}-\d{2}-\d{2}")
+INVENTORY_SECTION = "Inventory locations · "
 
 
 def inventory_scopes(page, pages_by_id):
@@ -38,6 +39,20 @@ def inventory_scopes(page, pages_by_id):
     return roots
 
 
+def _batch_date(value):
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    if not isinstance(value, str) or not DATE_TEXT.fullmatch(value.strip()):
+        return None
+    value = value.strip()
+    try:
+        return (datetime.strptime(value, "%d/%m/%Y").date() if "/" in value else date.fromisoformat(value)).isoformat()
+    except ValueError:
+        return None
+
+
 class BatchRows:
     """Carry an identifier over adjacent dated continuation rows within one sheet."""
 
@@ -47,9 +62,10 @@ class BatchRows:
 
     def add(self, index, values):
         first = str(values[0] or "").strip() if values else ""
+        second = values[1] if len(values) > 1 else None
         if first:
             self.item = first.upper() if ITEM_ID.fullmatch(first) else ""
-        elif len(values) > 1 and values[1] is not None and str(values[1]).strip():
+        elif second is not None and str(second).strip() and _batch_date(second) is None:
             self.item = ""
         if not any(value is not None and str(value).strip() for value in values):
             self.item = ""
@@ -57,12 +73,9 @@ class BatchRows:
             return
         cells = [str(value).strip() for value in values if value is not None]
         positions = [cell.upper() for cell in cells if LOCATION.fullmatch(cell)]
-        dates = [value.date().isoformat() if isinstance(value, datetime) else value.isoformat()
-                 for value in values if isinstance(value, date)]
-        if not dates:
-            dates = [cell for cell in cells if DATE_TEXT.fullmatch(cell)]
-        if positions and (first or dates):
-            batch = dates[0] if dates else "date unspecified"
+        batch = next((batch for value in values if (batch := _batch_date(value))), None)
+        if positions and (first or batch):
+            batch = batch or "date unspecified"
             restriction = " | Usage: Do not use" if any(re.search(r"\bdo not use\b", cell, re.I) for cell in cells) else ""
             for start in range(0, len(positions), 32):
                 self.lines.append(
@@ -81,10 +94,10 @@ def _page_ids(chunk):
 
 
 def inventory_scope(query, chunks):
-    """Resolve explicit page references to inventory pages, including descendants."""
+    """Return matched pages, an empty set for unresolved links, or None for unscoped searches."""
     linked = set(PAGE_LINK_ID.findall(query))
     if not linked and not (LOOKUP.search(query) or ITEM_ID.search(query)):
-        return set()
+        return None
     words = " " + " ".join(re.findall(r"\w+", query.casefold())) + " "
     linked_scopes = set()
     named_scopes = set()
@@ -102,11 +115,13 @@ def inventory_scope(query, chunks):
             if title and f" {title} " in words:
                 named_scopes.add(source_id)
                 named_ancestors.update(_page_ids(chunk) - {source_id})
-    return linked_scopes or (named_scopes - named_ancestors)
+    if linked:
+        return linked_scopes if linked_scopes == linked else set()
+    return named_scopes - named_ancestors or None
 
 
 def in_inventory_scope(chunk, scope):
-    return bool(chunk.get("inventory_scopes")) and (not scope or not scope.isdisjoint(_page_ids(chunk)))
+    return bool(chunk.get("inventory_scopes")) and (scope is None or not scope.isdisjoint(_page_ids(chunk)))
 
 
 def inventory_hits(query, chunks, sparse_scores, limit, *, scope=None):
@@ -122,7 +137,7 @@ def inventory_hits(query, chunks, sparse_scores, limit, *, scope=None):
         if not in_inventory_scope(chunk, scope):
             continue
         text = chunk["text"]
-        if ids and chunk["section"].startswith("Inventory locations ·"):
+        if ids and chunk["section"].startswith(INVENTORY_SECTION):
             if any(row[0] in ids for row in BATCH_LINE.findall(text)):
                 exact.append(index)
                 continue
@@ -142,7 +157,7 @@ def boxes_for_query(query, chunks):
     scope = inventory_scope(query, chunks)
     boxes = {}
     for hit in chunks:
-        if not in_inventory_scope(hit, scope) or not hit.get("parent_id") or not hit["section"].startswith("Inventory locations ·"):
+        if not in_inventory_scope(hit, scope) or not hit.get("parent_id") or not hit["section"].startswith(INVENTORY_SECTION):
             continue
         for item, _, batch, codes, restriction in BATCH_LINE.findall(hit["text"]):
             if item not in ids:

@@ -12,7 +12,7 @@ from io import BytesIO, StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
-from wiki_inventory import BatchRows
+from wiki_inventory import BatchRows, INVENTORY_SECTION
 
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".heic", ".heif"}
 DELIMITERS = {".csv": ",", ".tsv": "\t"}
@@ -350,7 +350,7 @@ def _sheet_sections(sheets, inventory):
         batches = BatchRows() if inventory else None
         text = _sheet_markdown(rows, batch_rows=batches)
         if batches and batches.lines:
-            yield f"Inventory locations · {name}", "\n\n".join(batches.lines)
+            yield f"{INVENTORY_SECTION}{name}", "\n\n".join(batches.lines)
         yield name, text
 
 
@@ -409,8 +409,13 @@ def extract_sections(filename, content, *, inventory=False):
                 truncated = True
                 break
             if len(part) > remaining:
-                parts.append(part[:remaining].rstrip())
-                total_chars = MAX_EXTRACTED_CHARS
+                if name.startswith(INVENTORY_SECTION):
+                    # Separators follow complete records, including any recorded restriction.
+                    cutoff = part.rfind("\n\n", 0, remaining + 2)
+                    if cutoff > part.find("\n\n"):
+                        parts.append(part[:cutoff])
+                else:
+                    parts.append(part[:remaining].rstrip())
                 truncated = True
                 break
             parts.append(part)

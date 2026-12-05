@@ -28,7 +28,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
-from wiki_inventory import boxes_for_query, in_inventory_scope, inventory_hits, inventory_scope
+from wiki_inventory import INVENTORY_SECTION, boxes_for_query, in_inventory_scope, inventory_hits, inventory_scope
 
 try:
     import httpx
@@ -359,7 +359,11 @@ def parse_and_chunk_markdown(
         raw_blocks = [b.strip() for b in re.split(r"\n{2,}", section_text) if b.strip()]
         blocks: list[str] = []
         for blk in raw_blocks:
-            blocks.extend(_split_long_block(blk, max_chars))
+            if section.startswith(INVENTORY_SECTION):
+                if len(blk) <= max_chars:
+                    blocks.append(blk)
+            else:
+                blocks.extend(_split_long_block(blk, max_chars))
 
         buf = ""
         for blk in blocks:
@@ -962,7 +966,7 @@ class HybridIndex:
 
         scope = inventory_scope(query, state.chunks)
         inventory = inventory_hits(query, state.chunks, bm25_scores, max(1, top_k // 2), scope=scope)
-        if scope:
+        if scope is not None:
             def belongs(index):
                 chunk = state.chunks[index]
                 return not chunk.get("inventory_scopes") or in_inventory_scope(chunk, scope)

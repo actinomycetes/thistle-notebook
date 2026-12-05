@@ -207,6 +207,70 @@ class AttachmentTests(unittest.TestCase):
 
         asyncio.run(check())
 
+    def test_inventory_truncation_drops_partial_slot_and_restriction(self):
+        data = b"Item,Date,Slot,Notes\nC9001,2025-12-01,RZ3_L05_10,Do not use\n"
+
+        def exported_boxes(markdown):
+            export = sync.render_markdown("Fixtures", "attachment-2", Wiki.base, markdown,
+                                          parent_id="100", scopes=("100",))
+            return boxes_for_query("Find C9001", rag.parse_and_chunk_markdown(export))
+
+        complete = extract_sections("fixtures.csv", data, inventory=True)
+        original = exported_boxes(complete)
+        self.assertEqual([(box["slots"], box["restricted"]) for box in original], [([10], True)])
+        end_of_slot = complete.index("RZ3_L05_10") + len("RZ3_L05_10")
+        for cutoff in (end_of_slot - 1, end_of_slot):
+            with self.subTest(cutoff=cutoff), patch("wiki_attachments.MAX_EXTRACTED_CHARS", cutoff):
+                result = extract_sections("fixtures.csv", data, inventory=True)
+                self.assertIn("[Truncated at", result)
+                self.assertEqual(exported_boxes(result), [])
+
+        extended = data + b",2025-12-02,RZ3_L05_11,\n"
+        end_of_first = complete.index(" | Usage: Do not use") + len(" | Usage: Do not use")
+        with patch("wiki_attachments.MAX_EXTRACTED_CHARS", end_of_first):
+            self.assertEqual(exported_boxes(extract_sections("fixtures.csv", extended, inventory=True)), original)
+
+    def test_inventory_continuation_supports_a_date_in_column_b(self):
+        data = (
+            b"Item,Date,Slot\nC9001,2025-12-01,RZ3_L05_10\n,02/12/2025,RZ3_L05_11\n"
+            b",,\n,03/12/2025,RZ3_L05_12\nC9002,2025-12-04,RZ3_L05_20\n,2025-12-05,RZ3_L05_21\n"
+            b",Other inventory,RZ3_L05_30\n,2025-12-06,RZ3_L05_31\n"
+        )
+        content = extract_sections("fixtures.csv", data, inventory=True)
+        export = sync.render_markdown("Fixtures", "attachment-2", Wiki.base, content,
+                                      parent_id="100", scopes=("100",))
+        chunks = rag.parse_and_chunk_markdown(export)
+        self.assertEqual([(box["batch"], box["slots"]) for box in boxes_for_query("Find C9001", chunks)],
+                         [("2025-12-01", [10]), ("2025-12-02", [11])])
+        self.assertEqual([box["slots"] for box in boxes_for_query("Find C9002", chunks)], [[20], [21]])
+
+    def test_explicit_inventory_links_do_not_fall_back_to_other_databases(self):
+        chunks = []
+        for title, page, slot in (("Alpha Database", "100", 10), ("Beta Database", "200", 20)):
+            chunks.extend(rag.parse_and_chunk_markdown(sync.render_markdown(
+                title, page, Wiki.base, "Inventory catalogue", scopes=(page,),
+            )))
+            chunks.extend(rag.parse_and_chunk_markdown(sync.render_markdown(
+                title + " fixture", f"attachment-{page}", Wiki.base + "/" + page,
+                f"## Inventory locations · Worksheet Fixtures\n\n"
+                f"Item C9001 | Worksheet row 2 | Batch 2025-12-01 | Locations: RZ3_L05_{slot}",
+                parent_id=page, scopes=(page,),
+            )))
+        for suffix, expected in (
+            ("", [10, 20]), (" in Alpha Database", [10]),
+            (" at https://example.invalid/wiki/pages/200", [20]),
+            (" at https://example.invalid/wiki/pages/999", []),
+            (" at https://example.invalid/wiki/pages/100 and https://example.invalid/wiki/pages/999", []),
+        ):
+            query = "Find C9001" + suffix
+            with self.subTest(query=query):
+                self.assertEqual([slot for box in boxes_for_query(query, chunks) for slot in box["slots"]], expected)
+                index = rag.HybridIndex()
+                index._state = rag.IndexState(chunks, None, rag.BM25Okapi(
+                    [rag.tokenize_for_bm25(chunk["text"]) for chunk in chunks]))
+                results = asyncio.run(index.search(query))
+                self.assertEqual([slot for box in boxes_for_query(query, results) for slot in box["slots"]], expected)
+
     def test_word_and_powerpoint_text_and_tables(self):
         doc = Document()
         doc.add_paragraph("Quarterly calendar")
