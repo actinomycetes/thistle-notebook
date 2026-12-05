@@ -2,6 +2,7 @@
 
 import re
 from datetime import date, datetime
+from urllib.parse import unquote, unquote_plus, urlsplit
 
 
 INVENTORY_TITLE = re.compile(r"database|\border\s+requests?\b|\bpurchased\s+items\b", re.I)
@@ -10,6 +11,8 @@ LOOKUP = re.compile(
     r"order request|where (?:can I |to )?find)\b", re.I,
 )
 PAGE_LINK_ID = re.compile(r"(?:/pages/|[?&]pageId=)(\d+)\b", re.I)
+DISPLAY_LINK = re.compile(r"""https?://[^\s<>()\[\]"']+|(?<![\w:/])/(?:[^\s<>()\[\]"']*/)?display/[^\s<>()\[\]"']+""", re.I)
+DISPLAY_PATH = re.compile(r"(?:^|/)display/([^/]+)/([^/]+)/?$")
 ITEM_ID = re.compile(r"\bC\d{4,}\b", re.I)
 LOCATION = re.compile(r"(?<![\w-])(RZ\d+)[_-]L(\d+)[_-](100|0[1-9]|[1-9]\d?)(?![\w-])", re.I)
 BATCH_LINE = re.compile(
@@ -93,13 +96,28 @@ def _page_ids(chunk):
     }
 
 
+def _display_key(url):
+    try:
+        parsed = urlsplit(url)
+        match = DISPLAY_PATH.search(parsed.path)
+        if match:
+            space, title = match.groups()
+            return parsed.netloc.casefold(), unquote(space), unquote_plus(title)
+    except ValueError:
+        pass
+    return None
+
+
 def inventory_scope(query, chunks):
     """Return matched pages, an empty set for unresolved links, or None for unscoped searches."""
     linked = set(PAGE_LINK_ID.findall(query))
-    if not linked and not (LOOKUP.search(query) or ITEM_ID.search(query)):
+    displays = {key for match in DISPLAY_LINK.finditer(query) if (key := _display_key(match.group()))}
+    if not linked and not displays and not (LOOKUP.search(query) or ITEM_ID.search(query)):
         return None
     words = " " + " ".join(re.findall(r"\w+", query.casefold())) + " "
     linked_scopes = set()
+    found_displays = set()
+    display_scopes = set()
     named_scopes = set()
     named_ancestors = set()
     seen = set()
@@ -111,12 +129,20 @@ def inventory_scope(query, chunks):
         source_id = chunk.get("source_id", "")
         if source_id.isdigit() and source_id not in seen:
             seen.add(source_id)
+            if displays and (key := _display_key(chunk["url"])):
+                relative = ("", *key[1:])
+                matches = displays.intersection({key, relative})
+                if matches:
+                    found_displays.update(matches)
+                    display_scopes.add(source_id)
             title = " ".join(re.findall(r"\w+", chunk["title"].casefold()))
             if title and f" {title} " in words:
                 named_scopes.add(source_id)
                 named_ancestors.update(_page_ids(chunk) - {source_id})
-    if linked:
-        return linked_scopes if linked_scopes == linked else set()
+    if linked or displays:
+        if linked_scopes == linked and found_displays == displays:
+            return linked_scopes | display_scopes
+        return set()
     return named_scopes - named_ancestors or None
 
 
@@ -127,9 +153,9 @@ def in_inventory_scope(chunk, scope):
 def inventory_hits(query, chunks, sparse_scores, limit, *, scope=None):
     """Reserve results for inventory evidence while retaining general experiment context."""
     ids = {match.group().upper() for match in ITEM_ID.finditer(query)}
-    if not ids and not PAGE_LINK_ID.search(query) and not LOOKUP.search(query):
-        return []
     scope = inventory_scope(query, chunks) if scope is None else scope
+    if scope is None and not ids and not LOOKUP.search(query):
+        return []
     storage = bool(STORAGE_QUERY.search(query))
     exact = []
     ranked = []

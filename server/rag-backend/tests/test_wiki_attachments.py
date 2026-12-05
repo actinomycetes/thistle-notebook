@@ -248,7 +248,8 @@ class AttachmentTests(unittest.TestCase):
         chunks = []
         for title, page, slot in (("Alpha Database", "100", 10), ("Beta Database", "200", 20)):
             chunks.extend(rag.parse_and_chunk_markdown(sync.render_markdown(
-                title, page, Wiki.base, "Inventory catalogue", scopes=(page,),
+                title, page, Wiki.base + "/display/TAG/" + title.replace(" ", "+"),
+                "Inventory catalogue", scopes=(page,),
             )))
             chunks.extend(rag.parse_and_chunk_markdown(sync.render_markdown(
                 title + " fixture", f"attachment-{page}", Wiki.base + "/" + page,
@@ -261,6 +262,11 @@ class AttachmentTests(unittest.TestCase):
             (" at https://example.invalid/wiki/pages/200", [20]),
             (" at https://example.invalid/wiki/pages/999", []),
             (" at https://example.invalid/wiki/pages/100 and https://example.invalid/wiki/pages/999", []),
+            (" at /display/TAG/Alpha+Database", [10]),
+            (" at [the source](https://example.invalid/wiki/display/TAG/Alpha%20Database#notes)", [10]),
+            (" at /display/TAG/Missing+Database", []),
+            (" at /display/OTHER/Alpha+Database", []),
+            (" at https://other.invalid/wiki/display/TAG/Alpha+Database", []),
         ):
             query = "Find C9001" + suffix
             with self.subTest(query=query):
