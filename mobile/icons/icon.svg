@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 180 180">
+  <rect width="180" height="180" rx="38" fill="#0f172a"/>
+  <g transform="translate(22 22) scale(4.25)">
+    <g transform="translate(-1 0) scale(1.08)">
+      <g stroke="#a855f7" stroke-width="1.6" stroke-linecap="round">
+        <path d="M12 10V2"/>
+        <path d="M12 10L7 3"/>
+        <path d="M12 10L17 3"/>
+        <path d="M12 10L4.5 6"/>
+        <path d="M12 10L19.5 6"/>
+        <path d="M12 10L9.5 2.3"/>
+        <path d="M12 10L14.5 2.3"/>
+      </g>
+      <ellipse cx="12" cy="13.5" rx="5" ry="4.2" fill="#22c55e"/>
+      <g fill="#15803d">
+        <circle cx="9.7" cy="12.7" r=".95"/>
+        <circle cx="12.3" cy="11.9" r=".95"/>
+        <circle cx="14.7" cy="13.3" r=".95"/>
+        <circle cx="10.8" cy="15.3" r=".95"/>
+        <circle cx="13.5" cy="15.5" r=".95"/>
+      </g>
+      <path d="M12 17.5V25" stroke="#16a34a" stroke-width="1.8" stroke-linecap="round"/>
+      <path d="M12 21.5c-2.5-.5-4.5-2-5.5-4M12 21c2.5-.5 4.3-1.8 5.3-3.8" stroke="#16a34a" stroke-width="1.4" fill="none" stroke-linecap="round"/>
+    </g>
+    <circle cx="22.5" cy="23" r="8" fill="#0f172a" stroke="#38bdf8" stroke-width="1.6"/>
+    <path d="M17.6 19.6q2.4-.9 4.9.7v6.6q-2.5-1.5-4.9-.7z" fill="#e0f2fe"/>
+    <path d="M27.4 19.6q-2.4-.9-4.9.7v6.6q-2.5-1.5 4.9-.7z" fill="#7dd3fc"/>
+    <path d="M19 21.6h2.2M19 23.2h2.2M23.8 21.6h2.2M23.8 23.2h2.2" stroke="#0f172a" stroke-width=".6" stroke-linecap="round"/>
+  </g>
+</svg>

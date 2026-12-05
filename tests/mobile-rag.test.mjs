@@ -1,0 +1,311 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import {
+  AUTO_MODEL_VALUE,
+  CFG_KEY,
+  CUSTOM_MODEL_VALUE,
+  DEFAULT_TOP_K,
+  ELM_KEY_STORAGE,
+  TOKEN_KEY,
+  buildCitationMarkdown,
+  buildModelOptions,
+  classifyElmModel,
+  createEmptySession,
+  dedupeSources,
+  deleteMessageFromSession,
+  flushSseBuffer,
+  loadConfig,
+  loadSessions,
+  localModelDisplayName,
+  normalizeInventoryBoxes,
+  normalizeServerUrl,
+  normalizeTaggedGemmaModel,
+  normalizeTopK,
+  parseSseLines,
+  sanitizeSourceUrl,
+  saveConfig,
+  saveSessions,
+  sessionToHistory,
+  validateHeaderSecret,
+  validateRagRequest,
+} from '../mobile/js/rag-core.js';
+
+function makeMemoryStorage() {
+  const map = new Map();
+  return {
+    getItem: k => (map.has(k) ? map.get(k) : null),
+    setItem: (k, v) => map.set(k, String(v)),
+    removeItem: k => map.delete(k),
+  };
+}
+
+test('normalizeServerUrl validates http/https and strips trailing slashes', () => {
+  assert.deepEqual(normalizeServerUrl('https://lab-wiki-rag.tagawa-lab.org///'), {
+    ok: true,
+    url: 'https://lab-wiki-rag.tagawa-lab.org',
+    error: '',
+  });
+  assert.equal(normalizeServerUrl('ftp://example.com').ok, false);
+  assert.equal(normalizeServerUrl('').ok, false);
+  assert.equal(normalizeServerUrl('not a url').ok, false);
+});
+
+test('sanitizeSourceUrl strips javascript: and non-http(s) URLs', () => {
+  assert.equal(sanitizeSourceUrl('https://www.wiki.ed.ac.uk/display/TAG/Cell+Lines'), 'https://www.wiki.ed.ac.uk/display/TAG/Cell+Lines');
+  assert.equal(sanitizeSourceUrl('javascript:alert(1)'), '');
+  assert.equal(sanitizeSourceUrl('data:text/html,<script>alert(1)</script>'), '');
+  assert.equal(sanitizeSourceUrl(''), '');
+});
+
+test('dedupeSources and buildCitationMarkdown deduplicate and format citations safely', () => {
+  const sources = [
+    { title: 'Cell Line Inventory', url: 'https://www.wiki.ed.ac.uk/p1', section: 'LN2 Stocks' },
+    { title: 'Cell Line Inventory', url: 'https://www.wiki.ed.ac.uk/p1', section: 'LN2 Stocks' },
+    { title: 'Malicious', url: 'javascript:alert(1)', section: 'Overview' },
+  ];
+  const deduped = dedupeSources(sources);
+  assert.equal(deduped.length, 2);
+  assert.equal(deduped[0].label, 'Cell Line Inventory · LN2 Stocks');
+  assert.equal(deduped[1].url, '');
+  assert.equal(deduped[1].label, 'Malicious');
+
+  const md = buildCitationMarkdown('**HEK293T** is in Box 4.', sources);
+  assert.ok(md.includes('[Cell Line Inventory (LN2 Stocks)](https://www.wiki.ed.ac.uk/p1)'));
+  assert.ok(!md.includes('javascript:'));
+  assert.ok(md.includes('Malicious'));
+});
+
+test('parseSseLines handles chunked streams, keepalive comments, errors, and done', () => {
+  const chunk1 = ': keepalive\n\ndata: {"type":"sources","model":"gemma4:26b","auto_model":true,"sources":[]}\n\ndata: {"type":"to';
+  const r1 = parseSseLines(chunk1);
+  assert.equal(r1.events.length, 1);
+  assert.equal(r1.events[0].type, 'sources');
+  assert.equal(r1.events[0].auto_model, true);
+
+  const chunk2 = `${r1.rest}ken","content":"Hello"}\n\ndata: [DONE]`;
+  const r2 = parseSseLines(chunk2);
+  assert.equal(r2.events.length, 1);
+  assert.equal(r2.events[0].content, 'Hello');
+
+  const flushed = flushSseBuffer(r2.rest);
+  assert.equal(flushed.length, 1);
+  assert.equal(flushed[0].type, 'done');
+});
+
+test('validateRagRequest enforces token, ELM key, and On-campus only guard', () => {
+  assert.equal(
+    validateRagRequest({ serverUrl: 'https://lab-wiki-rag.tagawa-lab.org', token: '' }).ok,
+    false,
+  );
+  assert.equal(
+    validateRagRequest({
+      serverUrl: 'https://lab-wiki-rag.tagawa-lab.org',
+      token: 'tok',
+      provider: 'elm',
+      model: 'gpt-4o',
+      elmKey: '',
+    }).ok,
+    false,
+  );
+  // Cloud ELM blocked in on-campus-only mode
+  assert.equal(
+    validateRagRequest({
+      serverUrl: 'https://lab-wiki-rag.tagawa-lab.org',
+      token: 'tok',
+      provider: 'elm',
+      model: 'gpt-4o',
+      elmKey: 'elm-123',
+      onCampusOnly: true,
+    }).ok,
+    false,
+  );
+  // University-hosted ELM allowed in on-campus-only mode
+  assert.equal(
+    validateRagRequest({
+      serverUrl: 'https://lab-wiki-rag.tagawa-lab.org',
+      token: 'tok',
+      provider: 'elm',
+      model: 'Qwen/Qwen3.5-397B-A17B-FP8',
+      elmKey: 'elm-123',
+      onCampusOnly: true,
+    }).ok,
+    true,
+  );
+  // Local Ollama allowed in on-campus-only mode
+  assert.equal(
+    validateRagRequest({
+      serverUrl: 'https://lab-wiki-rag.tagawa-lab.org',
+      token: 'tok',
+      provider: 'local',
+      model: 'auto',
+      onCampusOnly: true,
+    }).ok,
+    true,
+  );
+});
+
+test('buildModelOptions formats local Auto, plain-English labels, and ELM residency rules', () => {
+  const localOpts = buildModelOptions({
+    provider: 'local',
+    localModels: ['qwen2.5:7b', 'gemma4:26b-a4b-it-mtp-q4_K_M', 'phi4:latest'],
+    defaultLocalModel: 'qwen2.5:7b',
+    localAuto: true,
+  });
+  assert.equal(localOpts[0].value, AUTO_MODEL_VALUE);
+  assert.ok(localOpts[1].label.includes('Faster — daily bench lookups'));
+  assert.ok(localOpts[1].label.includes('Server default'));
+  assert.ok(localOpts[2].label.includes('MoE'));
+  assert.ok(localOpts[3].label.includes('STEM reasoning'));
+  assert.equal(localOpts.at(-1).value, CUSTOM_MODEL_VALUE);
+
+  assert.equal(localModelDisplayName('gemma4:26b-a4b-it-mtp-q4_K_M'), 'Gemma 4 26B');
+  assert.equal(localModelDisplayName('qwen2.5:14b'), 'Qwen 2.5 14B');
+  assert.equal(localModelDisplayName('phi4:latest'), 'Phi-4 14B');
+
+  const elmOpts = buildModelOptions({
+    provider: 'elm',
+    elmModels: ['gpt-4o', 'Qwen/Qwen3.5-397B-A17B-FP8'],
+    onCampusOnly: true,
+  });
+  assert.equal(elmOpts[0].value, 'Qwen/Qwen3.5-397B-A17B-FP8');
+  assert.equal(elmOpts[0].disabled, false);
+  assert.equal(elmOpts[1].value, 'gpt-4o');
+  assert.equal(elmOpts[1].disabled, true);
+  assert.equal(classifyElmModel('Qwen/Qwen3.5-397B-A17B-FP8').local, true);
+});
+
+test('normalizeTaggedGemmaModel maps untagged gemma4:12b/26b to installed quantized tag', () => {
+  assert.equal(
+    normalizeTaggedGemmaModel('gemma4:26b', ['qwen2.5:7b', 'gemma4:26b-a4b-it-mtp-q4_K_M'], true),
+    'gemma4:26b-a4b-it-mtp-q4_K_M',
+  );
+  assert.equal(
+    normalizeTaggedGemmaModel('gemma4:12b', ['qwen2.5:7b'], true),
+    AUTO_MODEL_VALUE,
+  );
+  assert.equal(
+    normalizeTaggedGemmaModel('gemma4:12b', ['qwen2.5:7b', 'gemma4:12b'], true),
+    null,
+  );
+});
+
+test('session history excludes incomplete/errored turns and message deletion removes pair', () => {
+  const sess = createEmptySession(1000, 's1');
+  sess.messages.push(
+    { id: 'u1', role: 'user', content: 'Where is pLV-123?' },
+    { id: 'a1', role: 'assistant', content: 'Box 2.', incomplete: false, error: '' },
+    { id: 'u2', role: 'user', content: 'Broken question' },
+    { id: 'a2', role: 'assistant', content: 'Partial', incomplete: true, error: 'Timeout' },
+  );
+  const hist = sessionToHistory(sess, 10);
+  assert.equal(hist.length, 2);
+  assert.equal(hist[0].content, 'Where is pLV-123?');
+  assert.equal(hist[1].content, 'Box 2.');
+
+  const { removedCount } = deleteMessageFromSession(sess, 'u1');
+  assert.equal(removedCount, 2);
+  assert.equal(sess.messages.length, 2);
+  assert.equal(sess.title, 'Broken question');
+});
+
+test('config and session storage keep tokens session-only unless Remember is enabled', () => {
+  const local = makeMemoryStorage();
+  const session = makeMemoryStorage();
+
+  saveConfig({
+    serverUrl: 'https://lab-wiki-rag.tagawa-lab.org',
+    token: 'secret-token',
+    rememberToken: false,
+    provider: 'elm',
+    elmKey: 'elm-secret',
+    rememberElmKey: false,
+    onCampusOnly: true,
+    model: 'Qwen/Qwen3.5-397B-A17B-FP8',
+  }, local, session);
+
+  assert.equal(local.getItem(TOKEN_KEY), null);
+  assert.equal(session.getItem(TOKEN_KEY), 'secret-token');
+  assert.equal(local.getItem(ELM_KEY_STORAGE), null);
+  assert.equal(session.getItem(ELM_KEY_STORAGE), 'elm-secret');
+  assert.ok(local.getItem(CFG_KEY));
+
+  const loaded = loadConfig(local, session);
+  assert.equal(loaded.token, 'secret-token');
+  assert.equal(loaded.elmKey, 'elm-secret');
+  assert.equal(loaded.onCampusOnly, true);
+  assert.equal(loaded.topK, DEFAULT_TOP_K);
+
+  // Round-trip sessions
+  const s = createEmptySession(1000, 'chat-1');
+  s.title = 'Plasmid query';
+  s.messages.push({ id: 'm1', role: 'user', content: 'Plasmid query', t: 1000 });
+  saveSessions({ activeId: s.id, sessions: [s] }, local);
+  const reloaded = loadSessions(local);
+  assert.equal(reloaded.activeId, 'chat-1');
+  assert.equal(reloaded.sessions[0].title, 'Plasmid query');
+});
+
+test('validateHeaderSecret rejects non-ASCII characters (like middle dot U+00B7) and spaces', () => {
+  const withDot = validateHeaderSecret('elm-abc\u00b7def', 'ELM API key');
+  assert.equal(withDot.ok, false);
+  assert.ok(withDot.error.includes('U+00B7'));
+
+  const withSpace = validateHeaderSecret('elm-abc def', 'ELM API key');
+  assert.equal(withSpace.ok, false);
+
+  const valid = validateHeaderSecret('  elm-12345678-abcdef  ', 'ELM API key');
+  assert.equal(valid.ok, true);
+  assert.equal(valid.value, 'elm-12345678-abcdef');
+
+  const reqWithBadElmKey = validateRagRequest({
+    serverUrl: 'https://lab-wiki-rag.tagawa-lab.org',
+    token: 'tok-ok',
+    provider: 'elm',
+    model: 'Qwen/Qwen3.5-397B-A17B-FP8',
+    elmKey: 'copied text · with middle dot',
+  });
+  assert.equal(reqWithBadElmKey.ok, false);
+});
+
+test('normalizeTopK clamps values to backend range 1..20 and persists in config', () => {
+  assert.equal(normalizeTopK(16), 16);
+  assert.equal(normalizeTopK(0), 1);
+  assert.equal(normalizeTopK(99), 20);
+  assert.equal(normalizeTopK('bad'), DEFAULT_TOP_K);
+
+  const local = makeMemoryStorage();
+  const session = makeMemoryStorage();
+  saveConfig({ serverUrl: 'https://lab-wiki-rag.tagawa-lab.org', token: 't', topK: 20 }, local, session);
+  assert.equal(loadConfig(local, session).topK, 20);
+});
+
+test('normalizeInventoryBoxes validates 1..100 slots, formats Tank/Rack, and sanitizes URLs', () => {
+  const boxes = normalizeInventoryBoxes([
+    {
+      item: 'C0083',
+      rack: 'RZ4',
+      level: 6,
+      batch: '2025-07-01',
+      url: 'https://www.wiki.ed.ac.uk/pages/viewpage.action?pageId=1',
+      sheet: 'Inventory locations · Cell_List',
+      restricted: false,
+      slots: [42, 41, 42, 0, 101, 'bad'],
+    },
+    {
+      item: 'C0108',
+      rack: 'RZ4',
+      level: 7,
+      batch: '2025-12-15',
+      url: 'javascript:alert(1)',
+      restricted: true,
+      slots: [81],
+    },
+    { item: 'EMPTY', rack: 'RZ1', level: 1, slots: [] },
+  ]);
+  assert.equal(boxes.length, 2);
+  assert.equal(boxes[0].location, 'Tank RZ · Rack 4');
+  assert.deepEqual(boxes[0].slots, [41, 42]);
+  assert.equal(boxes[1].url, '');
+  assert.equal(boxes[1].restricted, true);
+});
