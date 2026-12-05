@@ -2,6 +2,17 @@
 
 Companion FastAPI + Playwright hybrid RAG service for the **📘 AI Assist** drawer in Thistle Notebook.
 
+## Wiki PAT activation pilot
+
+Run the pilot separately from the production RAG service. It checks an Edinburgh wiki personal access token using the current-user REST endpoint and exchanges it for a 15-minute in-memory pilot session. Desktop and mobile AI Assist are locked until verification. The pilot chat uses a synthetic answer, and the pilot server does not load the wiki index or use an inference provider.
+
+```bash
+cd server/rag-backend
+python -m uvicorn pat_pilot:app --host 127.0.0.1 --port 8766
+```
+
+Open the [desktop pilot](http://127.0.0.1:8766/?wiki-pat-pilot=1) or the [mobile pilot](http://127.0.0.1:8766/mobile/?wiki-pat-pilot=1) in a browser on the machine running the server. Enter the university wiki PAT in AI Assist Settings. The browser does not save the PAT, pilot session, or pilot chat. Reloading the tab requires verification again.
+
 ## Architecture
 
 - **`sync_wiki.py`** — Exports Confluence wiki pages (via an authenticated browser session saved in `auth_state.json`), linearizes HTML tables into self-contained `- **Column**: Value | ...` records so plasmid/cell-line rows stay paired with their headers across chunks, writes Markdown with frontmatter under `wiki_export/`, and triggers `POST /api/reindex`.

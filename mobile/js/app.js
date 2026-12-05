@@ -5,6 +5,7 @@ import {
   $, $$, h, toast, copyText, maskSecret, IS_COARSE_POINTER, formatRelativeDay, formatTimeShort,
 } from './util.js';
 import { renderMarkdown } from './md.js';
+import { PAT_PILOT, exchangeWikiPat, pilotRequest, preparePatFields } from './wiki-pat-pilot.js';
 import {
   AUTO_MODEL_VALUE,
   CUSTOM_MODEL_VALUE,
@@ -26,8 +27,8 @@ import {
   normalizeTaggedGemmaModel,
   normalizeTopK,
   parseSseLines,
-  saveConfig,
-  saveSessions,
+  saveConfig as storeConfig,
+  saveSessions as storeSessions,
   sessionToHistory,
   testElmKey,
   validateHeaderSecret,
@@ -66,8 +67,10 @@ const STARTER_PROMPTS = [
 document.title = `${APP_NAME} v${APP_VERSION} (Beta)`;
 
 // ---- App State ----
-let cfg = loadConfig();
-let store = loadSessions();
+let cfg = PAT_PILOT ? { ...loadConfig(null, null), serverUrl: location.origin } : loadConfig();
+let store = PAT_PILOT ? loadSessions(null) : loadSessions();
+const saveConfig = value => { if (!PAT_PILOT) storeConfig(value); };
+const saveSessions = value => { if (!PAT_PILOT) storeSessions(value); };
 let elmModels = [];
 let serverModels = {
   defaultLocal: 'qwen2.5:7b',
@@ -235,10 +238,11 @@ function autoResizeInput() {
 
 function syncSendButton() {
   const busy = !!inFlight;
+  const locked = PAT_PILOT && !cfg.token;
   btnSend.hidden = busy;
   btnStop.hidden = !busy;
-  btnSend.disabled = busy || !chatInputEl.value.trim();
-  chatInputEl.disabled = busy;
+  btnSend.disabled = busy || locked || !chatInputEl.value.trim();
+  chatInputEl.disabled = busy || locked;
   btnModelPicker.disabled = busy;
   btnTopNew.disabled = busy;
   btnSidebarNew.disabled = busy;
@@ -348,12 +352,16 @@ async function refreshElmModelsIfNeeded() {
 async function checkHealth(quiet = false, poll = false) {
   clearTimeout(healthTimer);
   const reqId = ++healthRequest;
-  const norm = normalizeServerUrl(cfg.serverUrl);
+  const norm = PAT_PILOT ? { ok: true, url: location.origin } : normalizeServerUrl(cfg.serverUrl);
   if (!norm.ok) {
     setConnectionStatus('Not configured', 'Open Settings to enter server URL', 'err');
     return { ok: false, message: norm.error };
   }
   if (!cfg.token) {
+    if (PAT_PILOT) {
+      expirePatSession();
+      return { ok: false, message: 'Verify your wiki PAT in Settings to unlock AI Assist.' };
+    }
     setConnectionStatus('Token needed', 'Open Settings to enter lab token', 'warn');
     return { ok: false, message: 'Enter the Lab access token in Settings.' };
   }
@@ -365,6 +373,10 @@ async function checkHealth(quiet = false, poll = false) {
     const res = await fetch(`${norm.url}/api/health`, { method: 'GET', headers });
     if (reqId !== healthRequest) return { ok: false, message: 'Superseded' };
     if (!res.ok) {
+      if (PAT_PILOT && res.status === 401) {
+        expirePatSession();
+        return { ok: false, message: 'Verify your wiki PAT again.' };
+      }
       const label = res.status === 401 ? 'Unauthorised' : `HTTP ${res.status}`;
       setConnectionStatus(label, res.status === 401 ? 'Check your lab access token' : norm.url, 'err');
       const msg = res.status === 401
@@ -400,7 +412,7 @@ async function checkHealth(quiet = false, poll = false) {
     if (!poll) {
       await Promise.all([
         refreshServerModels(norm.url, headers, reqId),
-        refreshElmModelsIfNeeded(),
+        PAT_PILOT ? Promise.resolve() : refreshElmModelsIfNeeded(),
       ]);
     }
     return { ok: true, message: `Connected (${chunkText}${reindexing ? ', reindexing in progress' : ''}, ${latencyMs} ms).` };
@@ -515,7 +527,8 @@ function renderEmptyState() {
   });
 
   const setupCard = needsSetup ? h('div', { class: 'setup-callout' },
-    h('p', {}, 'Enter your Lab Wiki RAG server URL and lab access token to start asking questions from your phone or iPad.'),
+    h('p', {}, PAT_PILOT ? 'Verify your university wiki PAT to try the synthetic search.'
+      : 'Enter your Lab Wiki RAG server URL and lab access token to start asking questions from your phone or iPad.'),
     h('button', {
       type: 'button',
       class: 'btn primary full-width',
@@ -832,7 +845,7 @@ async function sendQuery(rawQuery) {
   const query = String(rawQuery || '').trim();
   if (!query || inFlight) return;
 
-  const check = validateRagRequest({
+  const check = PAT_PILOT ? pilotRequest(cfg.token) : validateRagRequest({
     serverUrl: cfg.serverUrl,
     token: cfg.token,
     provider: cfg.provider,
@@ -976,6 +989,7 @@ async function sendQuery(rawQuery) {
     });
 
     if (!res.ok) {
+      if (PAT_PILOT && res.status === 401) expirePatSession();
       let detail = `HTTP ${res.status}`;
       try {
         const errJson = await res.json();
@@ -1170,7 +1184,7 @@ function syncSettingsProviderUi() {
 function openSettingsSheet() {
   closeMobileSidebar();
   cfgUrl.value = cfg.serverUrl;
-  cfgToken.value = cfg.token;
+  cfgToken.value = PAT_PILOT ? '' : cfg.token;
   cfgRememberToken.checked = !!cfg.rememberToken;
   cfgProvider.value = cfg.provider === 'elm' ? 'elm' : 'local';
   cfgElmKey.value = cfg.elmKey;
@@ -1187,7 +1201,36 @@ function closeSettingsSheet() {
   settingsSheetOverlay.hidden = true;
 }
 
+function expirePatSession() {
+  cfg.token = '';
+  setConnectionStatus('Wiki PAT required', 'Verify your PAT in Settings', 'warn');
+  syncSendButton();
+}
+
+async function handlePatSettings() {
+  const pat = cfgToken.value;
+  cfgToken.value = '';
+  btnSaveSettings.disabled = true;
+  expirePatSession();
+  showSettingsDiag('Verifying wiki PAT…');
+  try {
+    cfg.token = await exchangeWikiPat(pat);
+    const result = await checkHealth(true);
+    if (!result.ok) throw new Error(result.message);
+    syncSendButton();
+    if (!activeSession().messages.length) renderEmptyState();
+    closeSettingsSheet();
+    toast('Wiki PAT verified');
+  } catch (err) {
+    expirePatSession();
+    showSettingsDiag(err.message, 'err');
+  } finally {
+    btnSaveSettings.disabled = false;
+  }
+}
+
 async function handleSaveSettings() {
+  if (PAT_PILOT) return handlePatSettings();
   const norm = normalizeServerUrl(cfgUrl.value);
   if (!norm.ok) {
     showSettingsDiag(norm.error, 'err');
@@ -1396,6 +1439,11 @@ function init() {
   $('#appVersion').textContent = `v${APP_VERSION}`;
   initTheme();
   initViewportSync();
+  if (PAT_PILOT) {
+    preparePatFields(cfgToken, cfgRememberToken, cfgProvider, btnSaveSettings);
+    cfgUrl.readOnly = true;
+    cfgUrl.parentElement.querySelector('.preset-row').hidden = true;
+  }
   wireEvents();
   renderPrivacyBanner();
   renderModelPillAndHint();
@@ -1403,7 +1451,7 @@ function init() {
   renderActiveSession();
   syncSendButton();
   checkHealth(true);
-  registerServiceWorker();
+  if (!PAT_PILOT) registerServiceWorker();
 }
 
 init();

@@ -3,13 +3,14 @@
 // never deletes sibling app caches and never intercepts or stores non-shell requests.
 
 const CACHE_PREFIX = 'thistle-wiki-assist-';
-const CACHE_NAME = `${CACHE_PREFIX}v0.2.1`;
+const CACHE_NAME = `${CACHE_PREFIX}v0.2.2`;
 const SHELL_ASSETS = [
   './',
   './index.html',
   './css/mobile.css',
   './js/app.js',
   './js/rag-core.js',
+  './js/wiki-pat-pilot.js',
   './js/md.js',
   './js/util.js',
   './js/version.js',
