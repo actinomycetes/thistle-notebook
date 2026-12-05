@@ -1,6 +1,7 @@
 """Inventory provenance and deterministic freezer-box coordinates."""
 
 import re
+import unicodedata
 from datetime import date, datetime
 from urllib.parse import unquote, unquote_plus, urlsplit
 
@@ -65,6 +66,7 @@ _SELF_CONTAINED_QUESTION = re.compile(
     re.I,
 )
 _BIO_ID_SHAPE = re.compile(r"\d|[-_]|[A-Z]{2,}")
+_QUERY_TOKEN_RE = re.compile(r"[^\W_](?:[^\W_]|[-_.])*")
 _QUERY_STOPWORDS = frozenset({
     "a", "an", "and", "any", "are", "at", "box", "boxes", "can", "cell", "cells", "database", "databases",
     "details", "do", "does", "entries", "entry", "find", "for", "freezer", "from", "full", "genes", "have",
@@ -78,11 +80,13 @@ _QUERY_STOPWORDS = frozenset({
 
 
 def _compact_id(text):
-    return re.sub(r"[-_\s]+", "", str(text or "")).casefold()
+    normalized = unicodedata.normalize("NFKC", str(text or ""))
+    return re.sub(r"[-_\s]+", "", normalized).casefold()
 
 
 def _query_tokens(text):
-    return [tok.strip("._-") for tok in re.findall(r"[A-Za-z0-9][A-Za-z0-9._-]*", text or "") if tok.strip("._-")]
+    normalized = unicodedata.normalize("NFKC", str(text or ""))
+    return [tok.strip("._-") for tok in _QUERY_TOKEN_RE.findall(normalized) if tok.strip("._-")]
 
 
 def _matched_entity_spans(text, target_entities, max_words=6):

@@ -886,3 +886,74 @@ class AttachmentTests(unittest.TestCase):
                 self.assertIsNone(scope)
                 ev = asyncio.run(run_chat(unrelated))
                 self.assertEqual([s["title"] for s in ev["sources"]], ["Golden Export Guide"])
+
+    def test_unicode_inventory_name_followup_keeps_scope_and_rejects_partial_match(self):
+        # Competing Beta Database indexed first; non-ASCII Name "Café Daisy" must match consistently
+        chunks = []
+        for title, page, slot in (("Beta Database", "200", 20), ("Alpha Database", "100", 10)):
+            chunks.extend(rag.parse_and_chunk_markdown(sync.render_markdown(
+                title, page, f"{Wiki.base}/display/TAG/{title.replace(' ', '+')}",
+                "Inventory catalogue", scopes=(page,),
+            )))
+            chunks.extend(rag.parse_and_chunk_markdown(sync.render_markdown(
+                f"{title} stock", f"attachment-{page}", f"{Wiki.base}/pages/viewpage.action?pageId={page}",
+                (
+                    f"## Worksheet Cell_List\n\n"
+                    f"Row 2 | A (ID): C9020 | B (Name): Café Daisy | C (Alias): Copper Bell | "
+                    f"D (Document format): PDF | E (Stored locations): RZ3_L05_{slot}"
+                ),
+                parent_id=page, scopes=(page,),
+            )))
+        chunks.append({
+            "title": "Café Export Guide",
+            "url": f"{Wiki.base}/pages/viewpage.action?pageId=302",
+            "section": "Overview",
+            "text": "How to describe Café notebook export templates as PDF.",
+        })
+
+        state = rag.IndexState(chunks, None, rag.BM25Okapi([rag.tokenize_for_bm25(c["text"]) for c in chunks]))
+        self.assertIn("cafédaisy", state.inventory_entities)
+        self.assertIn("copperbell", state.inventory_entities)
+        self.assertNotIn("café", state.inventory_entities)
+        self.assertNotIn("daisy", state.inventory_entities)
+        self.assertNotIn("pdf", state.inventory_entities)
+
+        history = [
+            rag.ChatMessage(role="user", content="Find Café Daisy in Alpha Database"),
+            rag.ChatMessage(role="assistant", content="Café Daisy is in Alpha Database at RZ3_L05_10."),
+        ]
+
+        async def run_chat(query):
+            async def model(messages, **options):
+                yield "OK"
+
+            with patch.object(rag.rag_index, "_state", state), patch.object(rag, "stream_ollama", model):
+                response = await rag.chat(rag.ChatRequest(query=query, history=history, top_k=1))
+                events = [
+                    json.loads(part.removeprefix("data: "))
+                    async for part in response.body_iterator
+                    if part.startswith("data: ")
+                ]
+                return events[0]
+
+        # Complete non-ASCII name (precomposed NFC and decomposed NFD) preserves Alpha scope
+        for phrasing in ("Describe Café Daisy", "Describe Cafe\u0301 Daisy"):
+            with self.subTest(phrasing=phrasing):
+                rq, scope = resolve_inventory_context(
+                    phrasing, history, chunks, indexed_entities=state.inventory_entities
+                )
+                self.assertEqual(scope, {"100"})
+                self.assertIn("stock", rq.lower())
+                ev = asyncio.run(run_chat(phrasing))
+                self.assertEqual([s["title"] for s in ev["sources"]], ["Alpha Database stock"])
+
+        # Partial non-ASCII or ASCII component alone does NOT inherit Alpha
+        for partial in ("Describe Café", "Describe Daisy", "Describe Café notebook export"):
+            with self.subTest(partial=partial):
+                rq, scope = resolve_inventory_context(
+                    partial, history, chunks, indexed_entities=state.inventory_entities
+                )
+                self.assertEqual(rq, partial)
+                self.assertIsNone(scope)
+        ev_export = asyncio.run(run_chat("Describe Café notebook export"))
+        self.assertEqual([s["title"] for s in ev_export["sources"]], ["Café Export Guide"])
