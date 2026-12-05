@@ -20,6 +20,7 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Iterable, Literal, Sequence
 
@@ -27,6 +28,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
+from wiki_inventory import INVENTORY_SECTION, boxes_for_query, in_inventory_scope, inventory_hits, inventory_scope
 
 try:
     import httpx
@@ -147,6 +149,8 @@ SYSTEM_PROMPT_TEMPLATE = """You are the Lab Wiki Assistant for a biological rese
 Answer the researcher's question strictly using the Lab Wiki excerpts provided below.
 - Preserve exact plasmid IDs, cell line names, strain identifiers, storage boxes, freezer locations, concentrations, and protocol steps verbatim.
 - Cite the relevant wiki page titles in your answer.
+- For storage and orders, use inventory rows as evidence and cite the worksheet or page containing them. A storage entry alone does not establish experimental use or performance.
+- Keep batches and their recorded dates separate and preserve explicit restrictions on use.
 - If the provided excerpts do not contain the answer, state clearly that it was not found in the indexed Lab Wiki rather than guessing.
 
 Lab Wiki excerpts:
@@ -323,7 +327,7 @@ def parse_and_chunk_markdown(
         raise ValueError("max_chars must be >= 100")
     safe_overlap = max(0, min(overlap_chars, max_chars // 2))
     meta, body = parse_frontmatter(md_text)
-    title, url, _page_id = resolve_source_metadata(
+    title, url, source_id = resolve_source_metadata(
         title=meta.get("title", ""),
         url=meta.get("url", ""),
         page_id=meta.get("id", ""),
@@ -355,7 +359,11 @@ def parse_and_chunk_markdown(
         raw_blocks = [b.strip() for b in re.split(r"\n{2,}", section_text) if b.strip()]
         blocks: list[str] = []
         for blk in raw_blocks:
-            blocks.extend(_split_long_block(blk, max_chars))
+            if section.startswith(INVENTORY_SECTION):
+                if len(blk) <= max_chars:
+                    blocks.append(blk)
+            else:
+                blocks.extend(_split_long_block(blk, max_chars))
 
         buf = ""
         for blk in blocks:
@@ -388,6 +396,10 @@ def parse_and_chunk_markdown(
                     "text": f"# {title} — {section}\n{buf}",
                 }
             )
+    relationship = {key: meta[key] for key in ("parent_id", "inventory_scopes", "ancestor_ids") if meta.get(key)}
+    if relationship:
+        for chunk in chunks:
+            chunk.update(relationship, source_id=source_id)
     return chunks
 
 
@@ -902,6 +914,9 @@ class HybridIndex:
             )
             return len(chunks)
 
+    def inventory_boxes(self, query):
+        return boxes_for_query(query, self._state.chunks)
+
     async def search(
         self,
         query: str,
@@ -917,6 +932,7 @@ class HybridIndex:
         pool = min(n, max(top_k * 4, 24))
         dense_order: list[int] = []
         sparse_order: list[int] = []
+        bm25_scores = None
 
         if state.embeddings is not None:
             q_embs = await embed_fn([query])
@@ -948,10 +964,21 @@ class HybridIndex:
             ranked = sorted(range(n), key=lambda idx: bm25_scores[idx], reverse=True)
             sparse_order = [idx for idx in ranked[:pool] if bm25_scores[idx] > 0]
 
-        if not dense_order and not sparse_order:
-            return state.chunks[:top_k]
+        scope = inventory_scope(query, state.chunks)
+        inventory = inventory_hits(query, state.chunks, bm25_scores, max(1, top_k // 2), scope=scope)
+        if scope is not None:
+            def belongs(index):
+                chunk = state.chunks[index]
+                return not chunk.get("inventory_scopes") or in_inventory_scope(chunk, scope)
 
-        top_indices = fuse_rrf_rankings(dense_order, sparse_order, top_k=top_k)
+            dense_order = [i for i in dense_order if belongs(i)]
+            sparse_order = [i for i in sparse_order if belongs(i)]
+            fallback = (i for i in range(n) if belongs(i))
+        else:
+            fallback = iter(range(n))
+        general = (fuse_rrf_rankings(dense_order, sparse_order, top_k=top_k)
+                   if dense_order or sparse_order else list(islice(fallback, top_k)))
+        top_indices = list(dict.fromkeys([*inventory, *general]))[:top_k]
         return [state.chunks[i] for i in top_indices]
 
 
@@ -1279,6 +1306,7 @@ async def chat(req: ChatRequest, _auth: None = Depends(verify_token)) -> Streami
 
     async def event_generator() -> AsyncIterator[str]:
         try:
+            boxes = rag_index.inventory_boxes(req.query)
             hits = await rag_index.search(req.query, top_k=req.top_k)
             sources = [
                 {
@@ -1293,7 +1321,10 @@ async def chat(req: ChatRequest, _auth: None = Depends(verify_token)) -> Streami
                 model = (req.model or "").strip() or DEFAULT_ELM_MODEL
             else:
                 model = await resolve_local_model(req.model, req.query, hits)
-            yield _sse({"type": "sources", "sources": sources, "model": model, "auto_model": auto_selected})
+            event = {"type": "sources", "sources": sources, "model": model, "auto_model": auto_selected}
+            if boxes:
+                event["inventory_boxes"] = boxes
+            yield _sse(event)
 
             context = "\n\n---\n\n".join(c.get("text", "") for c in hits) or "(No indexed Lab Wiki pages found.)"
             system_prompt = SYSTEM_PROMPT_TEMPLATE.format(context=context)

@@ -281,6 +281,42 @@
   border-bottom: 1px solid var(--border);
 }
 
+.wiki-rag-box {
+  margin: .7rem 0;
+}
+
+.wiki-rag-box figcaption {
+  font-weight: 600;
+  margin-bottom: .35rem;
+}
+
+.wiki-rag-box-grid {
+  display: grid;
+  grid-template-columns: repeat(10, minmax(0, 1fr));
+  gap: 2px;
+  max-width: 25rem;
+  font: .72rem/1.35 monospace;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+.wiki-rag-box-grid span {
+  border: 1px solid currentColor;
+  border-radius: 2px;
+  opacity: .55;
+}
+
+.wiki-rag-box-grid .occupied {
+  background: #175ab2;
+  color: #fff;
+  font-weight: 700;
+  opacity: 1;
+}
+
+.wiki-rag-box p {
+  margin: .35rem 0;
+}
+
 .wiki-rag-source-pill {
   display: inline-flex;
   align-items: center;

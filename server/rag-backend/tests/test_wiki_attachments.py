@@ -1,12 +1,13 @@
 """Generated office documents and a fake Confluence session exercise the attachment sync path."""
 
 import asyncio
+import json
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote_plus, urlparse
 
 try:
     from docx import Document
@@ -24,6 +25,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import rag_server as rag
 import sync_wiki as sync
 from wiki_attachments import extract_sections
+from wiki_inventory import boxes_for_query, inventory_hits, inventory_scopes
 
 
 def saved(document):
@@ -86,6 +88,244 @@ class Wiki:
 
 @unittest.skipUnless(readers_installed, "Install the backend document readers to test attachments")
 class AttachmentTests(unittest.TestCase):
+    def test_inventory_database_relationships_and_batch_coordinates(self):
+        root = {"id": "100", "title": "Parts Database"}
+        child = {"id": "101", "title": "Reference cases", "ancestors": [root]}
+        self.assertEqual(inventory_scopes(child, {"100": root, "101": child}), ["100"])
+        order_child = {"id": "102", "title": "December", "ancestors": [{"id": "200", "title": "Order Request / Purchased Items"}]}
+        self.assertEqual(inventory_scopes(order_child, {}), ["200"])
+        self.assertEqual(inventory_scopes({"id": "103", "title": "Notes"}, {}), [])
+
+        book = Workbook()
+        sheet = book.active
+        sheet.title = "Fixtures"
+        sheet.append(["Record", "Name", "Notes", "Batch", "Slots"])
+        sheet.append(["C9001", "Marigold", "Do not use", "2025-12-01", "RZ4_L01_10"])
+        sheet.append([None, None, None, "2025-12-02", "RZ3-L05-11", "RZ3_L05_100"])
+        sheet.append([None, None, None, "2025-12-03", "RZ3_L05_01"])
+        sheet.append([])
+        sheet.append([None, None, None, "2025-12-04", "RZ3_L05_44"])
+        sheet.append(["C9002", "Orchid", None, "2025-12-05", "RZ3_L05_30"])
+        with patch("wiki_attachments.MAX_SHEET_ROWS", 3):
+            content = extract_sections("fixtures.xlsx", saved(book), inventory=True)
+        self.assertIn("raw rows omitted", content)
+        self.assertNotIn("RZ3_L05_44", content)
+        export = sync.render_markdown("Reference cases — fixtures.xlsx", "attachment-92", Wiki.base + "/fixture",
+                                      content, parent_id="101", scopes=("100",))
+        chunks = rag.parse_and_chunk_markdown(export)
+        self.assertTrue(all(ch["parent_id"] == "101" for ch in chunks))
+        hits = inventory_hits("Where is C9001 stored?", chunks, None, 4)
+        self.assertTrue(hits)
+        boxes = boxes_for_query("Where is C9001 stored?", chunks)
+        self.assertEqual({box["batch"]: box["slots"] for box in boxes},
+                         {"2025-12-01": [10], "2025-12-02": [11, 100], "2025-12-03": [1]})
+        self.assertEqual([box["batch"] for box in boxes if box["restricted"]], ["2025-12-01"])
+        self.assertEqual(boxes_for_query("no identifier", chunks), [])
+
+        async def exercise_chat():
+            async def model(messages, **options):
+                yield "Fixture found"
+
+            state = rag.IndexState(chunks, None, None)
+            with patch.object(rag.rag_index, "_state", state), patch.object(rag, "stream_ollama", model):
+                response = await rag.chat(rag.ChatRequest(query="Where is C9001 stored?"))
+                events = [json.loads(part.removeprefix("data: ")) async for part in response.body_iterator
+                          if part.startswith("data: ")]
+            self.assertEqual(events[0]["inventory_boxes"], boxes)
+            self.assertEqual(events[-1]["type"], "done")
+
+        asyncio.run(exercise_chat())
+
+    def test_named_inventory_prefers_attachment_evidence(self):
+        def chunk(title, body, *, source_id, scope, parent=""):
+            markdown = sync.render_markdown(title, source_id, Wiki.base, body, parent_id=parent, scopes=(scope,))
+            return rag.parse_and_chunk_markdown(markdown)[0]
+
+        chunks = [
+            chunk("Parts Database", "## Wiki attachments\n\nParts register.xlsx", source_id="100", scope="100"),
+            chunk("Other Database", "Box 9 — Marigold", source_id="200", scope="200"),
+            chunk("Parts workbook", "Marigold | Box 2", source_id="attachment-2", scope="100", parent="101"),
+        ]
+        self.assertEqual(inventory_hits("Which box holds Marigold in the Parts Database?", chunks, [9, 100, 1], 2), [2, 0])
+        self.assertEqual(inventory_hits("Find Marigold's box on https://example.invalid/wiki/pages/100", chunks, [9, 100, 1], 2), [2, 0])
+
+    def test_child_inventory_excludes_siblings_and_keeps_descendants(self):
+        def source(title, body, source_id, ancestors=(), parent=""):
+            text = sync.render_markdown(title, source_id, Wiki.base, body, parent_id=parent,
+                                        scopes=("100",), ancestor_ids=ancestors)
+            return rag.parse_and_chunk_markdown(text)[0]
+
+        chunks = [
+            source("Parts Database", "Index", "100"),
+            source("Green cabinet", "Overview", "101", ("100",), "100"),
+            source("Green cabinet stock", "Marigold | Box 2", "attachment-90", ("100", "101", "102"), "102"),
+            source("Blue cabinet stock", "Marigold | Box 9", "attachment-91", ("100", "103"), "103"),
+            {"title": "Workshop notes", "url": "", "section": "", "text": "Marigold was tested."},
+        ]
+        for query in ("Find Marigold's box at https://example.invalid/wiki/pages/101",
+                      "Which box in the Parts Database Green cabinet holds Marigold?"):
+            with self.subTest(query=query):
+                self.assertEqual(inventory_hits(query, chunks, [10, 1, 4, 100, 0], 1), [2])
+                index = rag.HybridIndex()
+                index._state = rag.IndexState(chunks, None, rag.BM25Okapi(
+                    [rag.tokenize_for_bm25(chunk["text"]) for chunk in chunks]))
+                results = asyncio.run(index.search(query))
+                self.assertNotIn(chunks[3], results)
+                self.assertIn(chunks[4], results)
+
+    def test_purchase_queries_rank_relevance_ahead_of_box_mentions(self):
+        locations = {"text": "Cabinet in Box 7", "inventory_scopes": "100", "section": "Overview"}
+        orders = {"text": "Cabinet warranty and purchase record", "inventory_scopes": "100", "section": "Overview"}
+        chunks = [locations, orders]
+        self.assertEqual(inventory_hits("What is the warranty for the purchased cabinet?", chunks, [1, 10], 1), [1])
+        self.assertEqual(inventory_hits("When was the freezer purchased?", chunks, [1, 10], 1), [1])
+        self.assertEqual(inventory_hits("Where is the cabinet stored?", chunks, [1, 10], 1), [0])
+
+    def test_box_graphs_include_batches_beyond_the_chat_context_budget(self):
+        chunks = []
+        for i in range(1, 10):
+            text = sync.render_markdown(
+                "Fixture workbook", "attachment-90", Wiki.base,
+                f"## Inventory locations · Worksheet Fixtures\n\n"
+                f"Item C9001 | Worksheet row {i} | Batch 2025-12-{i:02} | Locations: RZ3_L05_{i:02}",
+                parent_id="101", scopes=("100",),
+            )
+            chunks.extend(rag.parse_and_chunk_markdown(text))
+
+        async def check():
+            async def model(messages, **options):
+                yield "Fixture found"
+
+            with patch.object(rag.rag_index, "_state", rag.IndexState(chunks, None, None)), \
+                 patch.object(rag, "stream_ollama", model):
+                response = await rag.chat(rag.ChatRequest(query="Find C9001", top_k=1))
+                events = [json.loads(part.removeprefix("data: ")) async for part in response.body_iterator
+                          if part.startswith("data: ")]
+                event = events[0]
+                self.assertEqual(len(event["sources"]), 1)
+                self.assertEqual([box["slots"] for box in event["inventory_boxes"]], [[i] for i in range(1, 10)])
+
+        asyncio.run(check())
+
+    def test_inventory_truncation_drops_partial_slot_and_restriction(self):
+        data = b"Item,Date,Slot,Notes\nC9001,2025-12-01,RZ3_L05_10,Do not use\n"
+
+        def exported_boxes(markdown):
+            export = sync.render_markdown("Fixtures", "attachment-2", Wiki.base, markdown,
+                                          parent_id="100", scopes=("100",))
+            return boxes_for_query("Find C9001", rag.parse_and_chunk_markdown(export))
+
+        complete = extract_sections("fixtures.csv", data, inventory=True)
+        original = exported_boxes(complete)
+        self.assertEqual([(box["slots"], box["restricted"]) for box in original], [([10], True)])
+        end_of_slot = complete.index("RZ3_L05_10") + len("RZ3_L05_10")
+        for cutoff in (end_of_slot - 1, end_of_slot):
+            with self.subTest(cutoff=cutoff), patch("wiki_attachments.MAX_EXTRACTED_CHARS", cutoff):
+                result = extract_sections("fixtures.csv", data, inventory=True)
+                self.assertIn("[Truncated at", result)
+                self.assertEqual(exported_boxes(result), [])
+
+        extended = data + b",2025-12-02,RZ3_L05_11,\n"
+        end_of_first = complete.index(" | Usage: Do not use") + len(" | Usage: Do not use")
+        with patch("wiki_attachments.MAX_EXTRACTED_CHARS", end_of_first):
+            self.assertEqual(exported_boxes(extract_sections("fixtures.csv", extended, inventory=True)), original)
+
+    def test_inventory_continuation_supports_a_date_in_column_b(self):
+        data = (
+            b"Item,Date,Slot\nC9001,2025-12-01,RZ3_L05_10\n,02/12/2025,RZ3_L05_11\n"
+            b",,\n,03/12/2025,RZ3_L05_12\nC9002,2025-12-04,RZ3_L05_20\n,2025-12-05,RZ3_L05_21\n"
+            b",Other inventory,RZ3_L05_30\n,2025-12-06,RZ3_L05_31\n"
+        )
+        content = extract_sections("fixtures.csv", data, inventory=True)
+        export = sync.render_markdown("Fixtures", "attachment-2", Wiki.base, content,
+                                      parent_id="100", scopes=("100",))
+        chunks = rag.parse_and_chunk_markdown(export)
+        self.assertEqual([(box["batch"], box["slots"]) for box in boxes_for_query("Find C9001", chunks)],
+                         [("2025-12-01", [10]), ("2025-12-02", [11])])
+        self.assertEqual([box["slots"] for box in boxes_for_query("Find C9002", chunks)], [[20], [21]])
+
+    def test_explicit_inventory_links_do_not_fall_back_to_other_databases(self):
+        chunks = []
+        for title, page, slot in (("Alpha Database", "100", 10), ("Alpha Database(Archive)", "200", 20)):
+            chunks.extend(rag.parse_and_chunk_markdown(sync.render_markdown(
+                title, page, Wiki.base + "/display/TAG/" + title.replace(" ", "+"),
+                "Inventory catalogue", scopes=(page,),
+            )))
+            chunks.extend(rag.parse_and_chunk_markdown(sync.render_markdown(
+                title + " fixture", f"attachment-{page}", Wiki.base + "/" + page,
+                f"## Inventory locations · Worksheet Fixtures\n\n"
+                f"Item C9001 | Worksheet row 2 | Batch 2025-12-01 | Locations: RZ3_L05_{slot}",
+                parent_id=page, scopes=(page,),
+            )))
+        for suffix, expected in (
+            ("", [10, 20]), (" in Alpha Database", [10]),
+            (" at https://example.invalid/wiki/pages/200", [20]),
+            (" at https://example.invalid/wiki/pages/999", []),
+            (" at https://example.invalid/wiki/pages/100 and https://example.invalid/wiki/pages/999", []),
+            (" at /display/TAG/Alpha+Database", [10]),
+            (" at [the source](https://example.invalid/wiki/display/TAG/Alpha%20Database#notes)", [10]),
+            (" at /display/TAG/Alpha+Database(Archive)", [20]),
+            (" at /display/TAG/Alpha+Database%28Archive%29", [20]),
+            (" at [the archive](https://example.invalid/wiki/display/TAG/Alpha+Database(Archive))", [20]),
+            (" at [/display/TAG/Alpha+Database(Archive)](/display/TAG/Alpha+Database(Archive))", [20]),
+            (" at /display/TAG/Alpha+Database(Deleted)", []),
+            (" at [the deleted page](/display/TAG/Alpha+Database(Deleted))", []),
+            (" at /display/TAG/Missing+Database", []),
+            (" at /display/OTHER/Alpha+Database", []),
+            (" at https://other.invalid/wiki/display/TAG/Alpha+Database", []),
+        ):
+            query = "Find C9001" + suffix
+            with self.subTest(query=query):
+                self.assertEqual([slot for box in boxes_for_query(query, chunks) for slot in box["slots"]], expected)
+                index = rag.HybridIndex()
+                index._state = rag.IndexState(chunks, None, rag.BM25Okapi(
+                    [rag.tokenize_for_bm25(chunk["text"]) for chunk in chunks]))
+                results = asyncio.run(index.search(query))
+                self.assertEqual([slot for box in boxes_for_query(query, results) for slot in box["slots"]], expected)
+
+    def test_display_url_punctuation_preserves_the_full_inventory_title(self):
+        chunks = []
+        titles = [
+            ("Parts Database", 10),
+            ("Parts Database's Archive", 20),
+            ("Parts Database's:Archive;version=3,final!", 30),
+            ("Parts Database)Archive", 40),
+        ]
+        root = Wiki.base + "/display/TAG/"
+        for title, slot in titles:
+            page = str(slot)
+            chunks.extend(rag.parse_and_chunk_markdown(sync.render_markdown(
+                title, page, root + quote_plus(title), "Inventory catalogue", scopes=(page,),
+            )))
+            chunks.extend(rag.parse_and_chunk_markdown(sync.render_markdown(
+                "Fixtures", f"attachment-{page}", f"{Wiki.base}/fixture/{page}",
+                f"## Inventory locations · Worksheet Fixtures\n\n"
+                f"Item C9001 | Worksheet row 2 | Batch 2025-12-01 | Locations: RZ3_L05_{slot}",
+                parent_id=page, scopes=(page,),
+            )))
+        index = rag.HybridIndex()
+        index._state = rag.IndexState(chunks, None, rag.BM25Okapi(
+            [rag.tokenize_for_bm25(chunk["text"]) for chunk in chunks]))
+        cases = [
+            (root + quote_plus(title, safe="':;=,!)"), [slot]) for title, slot in titles
+        ] + [
+            (root + quote_plus(title), [slot]) for title, slot in titles
+        ] + [
+            (f"[link]({root}Parts+Database's+Archive)", [20]),
+            (f"'{root}Parts+Database's+Archive',", [20]),
+            (f"[link](<{root}Parts+Database)Archive>)", [40]),
+            (root + "Parts+Database's+Missing", []),
+            (root + "Parts+Database%27s+Missing", []),
+            (root + "Parts+Database)Missing", []),
+            (f"[link]({root}Parts+Database's+Missing)", []),
+        ]
+        for target, expected in cases:
+            with self.subTest(target=target):
+                query = "Find C9001 at " + target
+                for results in (chunks, asyncio.run(index.search(query))):
+                    self.assertEqual([slot for box in boxes_for_query(query, results) for slot in box["slots"]],
+                                     expected)
+
     def test_word_and_powerpoint_text_and_tables(self):
         doc = Document()
         doc.add_paragraph("Quarterly calendar")
@@ -126,6 +366,7 @@ class AttachmentTests(unittest.TestCase):
         report = sync.AttachmentReport()
         docs = sync.crawl_with_attachments(wiki, wiki.base, "CAL", 1, report=report)
         self.assertEqual([item["id"] for item in docs], ["1"])
+        self.assertIn("extraction failed", docs[0]["attachment_manifest"][0])
         report.record("Blank.png", "https://example.invalid/wiki/image", "No OCR text")
         report.record("<Invalid>.png", "https://example.invalid/wiki/attachment", "Unreadable", "Check format.")
         with TemporaryDirectory() as directory:

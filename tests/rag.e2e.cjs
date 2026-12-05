@@ -95,6 +95,12 @@ const ok = (c, m) => { log.push((c ? 'PASS ' : 'FAIL ') + m); if (!c) process.ex
           type: 'sources',
           model: body.model === 'auto' ? 'gemma4:26b-a4b-it-mtp-q4_K_M' : body.model || 'qwen2.5:7b',
           auto_model: body.model === 'auto',
+          ...(q.includes('C9001') ? {
+            inventory_boxes: [{
+              item: 'C9001', rack: 'RZ3', level: 5, batch: '2025-12-02', slots: [10, 11, 100],
+              restricted: true, url: 'https://www.wiki.ed.ac.uk/display/TAG/Fixtures', sheet: 'Worksheet Fixtures',
+            }],
+          } : {}),
           sources: [
             { title: 'Cell Line Inventory', url: 'https://www.wiki.ed.ac.uk/display/TAG/Cell+Lines', section: 'LN2 Stocks' },
             { title: 'Malicious Link', url: 'javascript:alert(1)', section: 'Injected' },
@@ -389,6 +395,21 @@ const ok = (c, m) => { log.push((c ? 'PASS ' : 'FAIL ') + m); if (!c) process.ex
   await page.click('#wikiRagSubmit');
   await page.waitForFunction(() => !document.querySelector('#wikiRagSubmit')?.disabled);
   ok(ragRequests.at(-1)?.model === 'gemma4:12b-it-q4_K_M', 'a saved short Gemma tag is updated to the exact available build before sending');
+  await page.fill('#wikiRagInput', 'Show the storage box for fictional item C9001.');
+  await page.click('#wikiRagSubmit');
+  await page.waitForSelector('.wiki-rag-box-grid .occupied');
+  const grid = page.locator('.wiki-rag-box-grid > span');
+  ok(await grid.count() === 100 && await grid.nth(0).textContent() === '1'
+    && await grid.nth(1).textContent() === '11' && await grid.nth(90).textContent() === '10',
+  'the inventory figure numbers each column top to bottom');
+  ok((await page.locator('.wiki-rag-box-grid .occupied').allTextContents()).join(', ') === '11, 10, 100'
+    && (await page.textContent('.wiki-rag-box p')).includes('Do not use'),
+  'only recorded slots are highlighted and restrictions remain visible');
+  await page.waitForFunction(() => !document.querySelector('#wikiRagSubmit')?.disabled);
+  await page.reload();
+  await page.click('#btnWikiRag');
+  await page.waitForSelector('.wiki-rag-box-grid .occupied');
+  ok((await page.locator('.wiki-rag-box-grid .occupied').count()) === 3, 'the inventory figure survives reload');
   ok(errors.length === 0, `no uncaught page errors (${errors.join('; ') || 'none'})`);
 
   console.log(log.join('\n'));

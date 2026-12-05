@@ -67,6 +67,7 @@ _load_dotenv_file(resolve_env_file())
 
 # The extractor reads its worksheet and document limits at import time.
 from wiki_attachments import IMAGE_SUFFIXES, MAX_BYTES, SUPPORTED, extract_sections
+from wiki_inventory import inventory_scopes
 
 WIKI_BASE_URL = os.getenv("WIKI_BASE_URL", "https://www.wiki.ed.ac.uk").rstrip("/")
 WIKI_SPACE_KEY = os.getenv("WIKI_SPACE_KEY", "TAG")
@@ -216,13 +217,17 @@ def render_page_markdown(title: str, page_id: str, url: str, body_html: str) -> 
     return render_markdown(title, page_id, url, linearize_html_tables(body_html))
 
 
-def render_markdown(title: str, page_id: str, url: str, body_md: str) -> str:
+def render_markdown(title: str, page_id: str, url: str, body_md: str, *, parent_id="", scopes=(), ancestor_ids=()) -> str:
     clean_title = (title or "Untitled").replace('"', "'").replace("\n", " ").strip()
+    parent = f'parent_id: "{parent_id}"\n' if parent_id else ""
+    inventory = f'inventory_scopes: "{",".join(scopes)}"\n' if scopes else ""
+    lineage = f'ancestor_ids: "{",".join(ancestor_ids)}"\n' if ancestor_ids else ""
     return (
         "---\n"
         f'title: "{clean_title}"\n'
         f'id: "{page_id}"\n'
         f'url: "{url}"\n'
+        f"{parent}{inventory}{lineage}"
         "---\n\n"
         f"{body_md}\n"
     )
@@ -386,9 +391,13 @@ def reconcile_export_dir(
         )
         fname = safe_filename(title, page_id)
         if "attachment_text" in item:
-            md_content = render_markdown(title, page_id, page_url, item["attachment_text"])
+            body_md = item["attachment_text"]
         else:
-            md_content = render_page_markdown(title, page_id, page_url, body_html)
+            body_md = linearize_html_tables(body_html)
+            if item.get("attachment_manifest"):
+                body_md += "\n\n## Wiki attachments\n\n" + "\n".join(item["attachment_manifest"])
+        md_content = render_markdown(title, page_id, page_url, body_md, parent_id=item.get("parent_id", ""),
+                                     scopes=item.get("inventory_scopes", ()), ancestor_ids=item.get("ancestor_ids", ()))
         key = page_id or fname
         rendered_by_id[key] = (fname, md_content)
 
@@ -426,7 +435,7 @@ def crawl_confluence_pages(
     start = 0
     endpoint: str | None = collection_url or (
         f"{base_url.rstrip('/')}/rest/api/content"
-        f"?spaceKey={space_key}&type=page&expand=body.view&start={start}&limit={limit}"
+        f"?spaceKey={space_key}&type=page&expand=body.view,ancestors&start={start}&limit={limit}"
     )
     seen_endpoints: set[str] = set()
     while endpoint:
@@ -575,21 +584,33 @@ def crawl_with_attachments(api, base_url: str, space_key: str, limit: int, repor
         return api.get(url, max_redirects=0)
 
     pages = crawl_confluence_pages(get_listing, base_url, space_key, limit)
+    pages_by_id = {str(page["id"]): page for page in pages}
     documents = list(pages)
     for page in pages:
         page_id = str(page["id"])
+        scopes = inventory_scopes(page, pages_by_id)
+        page["inventory_scopes"] = scopes
+        ancestors = page.get("ancestors") or []
+        ancestor_ids = [str(node["id"]) for node in ancestors if str(node.get("id", "")).isdigit()]
+        page["ancestor_ids"] = ancestor_ids
+        if ancestor_ids:
+            page["parent_id"] = ancestor_ids[-1]
+        manifest = page["attachment_manifest"] = []
         parent = f"{base_url.rstrip('/')}/rest/api/content/{quote(page_id, safe='')}"
         listing = f"{parent}/child/attachment?start=0&limit={limit}"
         attachments = crawl_confluence_pages(get_listing, base_url, space_key, limit, listing)
-        for item in attachments:
+        for item in sorted(attachments, key=lambda entry: (entry["title"].casefold(), str(entry["id"]))):
             filename = item["title"]
-            if Path(filename).suffix.lower() not in SUPPORTED:
-                continue
             attachment_id = str(item["id"])
             if not re.fullmatch(r"[A-Za-z0-9_-]+", attachment_id):
                 raise ValueError("Invalid Confluence attachment ID")
             preview = urlencode({"pageId": page_id, "preview": f"/{page_id}/{attachment_id}/{filename}"})
             preview_url = _wiki_url(base_url, f"pages/viewpage.action?{preview}")
+            label = " ".join(filename.split()).replace("[", "\\[").replace("]", "\\]")
+            entry = f"- [{label}]({preview_url})"
+            if Path(filename).suffix.lower() not in SUPPORTED:
+                manifest.append(f"{entry} — format is not extracted")
+                continue
             size = (item.get("extensions") or {}).get("fileSize")
             link = _wiki_url(base_url, item["_links"]["download"])
             try:
@@ -597,13 +618,15 @@ def crawl_with_attachments(api, base_url: str, space_key: str, limit: int, repor
                     raise AttachmentTooLarge()
                 content = _download_attachment(api, link, base_url)
             except AttachmentTooLarge:
+                manifest.append(f"{entry} — above the import size limit")
                 logger.warning("Skipping oversized attachment %s (%s)", attachment_id, filename)
                 if report is not None:
                     report.record(filename, preview_url, "Over size limit", "Download exceeds the 64 MiB limit.")
                 continue
             try:
-                text = extract_sections(filename, content)
+                text = extract_sections(filename, content, inventory=bool(scopes))
             except Exception as exc:
+                manifest.append(f"{entry} — extraction failed")
                 logger.warning("Skipping unreadable attachment %s (%s): %s", attachment_id, filename, type(exc).__name__)
                 if report is not None:
                     report.record(filename, preview_url, "Unreadable", f"Extractor returned {type(exc).__name__}. Check the file or its extension.")
@@ -618,12 +641,23 @@ def crawl_with_attachments(api, base_url: str, space_key: str, limit: int, repor
                 else:
                     report.record(filename, preview_url, "No searchable text", "The extractor found no searchable text.")
             if text:
+                headings = re.findall(r"^## (.+)$", text, re.M)
+                worksheets = [heading for heading in headings if heading.startswith(("Worksheet ", "Table"))]
+                summary = f"searchable text, {len(headings)} sections"
+                if worksheets:
+                    summary += " (" + ", ".join(worksheets[:4]) + ("…" if len(worksheets) > 4 else "") + ")"
+                manifest.append(f"{entry} — {summary}")
                 documents.append({
                     "id": f"attachment-{attachment_id}",
                     "title": f"{page['title']} — {filename}",
                     "url": preview_url,
                     "attachment_text": text,
+                    "parent_id": page_id,
+                    "inventory_scopes": scopes,
+                    "ancestor_ids": [*ancestor_ids, page_id],
                 })
+            else:
+                manifest.append(f"{entry} — no searchable text extracted")
     return documents
 
 
