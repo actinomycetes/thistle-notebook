@@ -481,6 +481,203 @@ class ProtocolAndStockSolutionTests(unittest.TestCase):
         self.assertEqual(by_id["attachment-99"]["protocol_scopes"], ["500"])
         self.assertEqual(by_id["attachment-99"]["ancestor_ids"], ["500", "520"])
 
+    def test_non_protocol_ancestor_link_does_not_activate_protocol_retrieval(self):
+        """Linking to an ordinary ancestor above Protocols (Office Home -> Protocols -> Printer Setup) must not activate protocol mode."""
+        for mode_label, include_protocol_scopes in (("exported", True), ("legacy_ancestors_only", False)):
+            with self.subTest(index_mode=mode_label):
+                chunks = [
+                    *rag.parse_and_chunk_markdown(sync.render_markdown(
+                        "Office Home",
+                        "100",
+                        "https://example.test/pages/100",
+                        "Welcome to the main office landing page and shared calendar.",
+                    )),
+                    *rag.parse_and_chunk_markdown(sync.render_markdown(
+                        "Protocols",
+                        "500",
+                        "https://example.test/pages/500",
+                        "Standard operating procedures index.",
+                        parent_id="100",
+                        ancestor_ids=("100",),
+                        protocol_scopes=("500",) if include_protocol_scopes else (),
+                    )),
+                    *rag.parse_and_chunk_markdown(sync.render_markdown(
+                        "Printer Setup",
+                        "501",
+                        "https://example.test/pages/501",
+                        "Connect the label printer via USB and calibrate paper alignment.",
+                        parent_id="500",
+                        ancestor_ids=("100", "500"),
+                        protocol_scopes=("500",) if include_protocol_scopes else (),
+                    )),
+                    *rag.parse_and_chunk_markdown(sync.render_markdown(
+                        "Printer Setup — Guide.pdf",
+                        "attachment-501",
+                        "https://example.test/pages/viewpage.action?pageId=501&preview=%2F501%2F501%2FGuide.pdf",
+                        "## Page 1\n\nStep-by-step label printer driver installation.",
+                        parent_id="501",
+                        ancestor_ids=("100", "500", "501"),
+                        protocol_scopes=("500",) if include_protocol_scopes else (),
+                    )),
+                ]
+                state = rag.IndexState(chunks, None, rag.BM25Okapi([rag.tokenize_for_bm25(c["text"]) for c in chunks]))
+                p_index = state.protocol_index
+                self.assertNotIn(0, p_index.protocol_chunks)
+                self.assertEqual(p_index.protocol_chunks, frozenset({1, 2, 3}))
+
+                # Ordinary indexed ancestor (100) must NOT activate protocol retrieval
+                q_home = "Summarize https://example.test/pages/100"
+                ctx_home = resolve_protocol_context(q_home, (), chunks, protocol_index=p_index)
+                self.assertIsNone(ctx_home.mode)
+                self.assertIsNone(ctx_home.scope)
+                self.assertEqual(ctx_home.retrieval_query, q_home)
+
+                # Protocol child (501) activates protocol scope 501 (and matches its page + attachment)
+                ctx_child = resolve_protocol_context(
+                    "Summarize https://example.test/pages/501", (), chunks, protocol_index=p_index
+                )
+                self.assertEqual(ctx_child.mode, "protocol")
+                self.assertEqual(ctx_child.scope, frozenset({"501"}))
+
+                # Protocols root (500) activates protocol scope 500
+                ctx_root = resolve_protocol_context(
+                    "Summarize https://example.test/pages/500", (), chunks, protocol_index=p_index
+                )
+                self.assertEqual(ctx_root.mode, "protocol")
+                self.assertEqual(ctx_root.scope, frozenset({"500"}))
+
+                # Unknown page (999) gives no protocol mode
+                ctx_unknown = resolve_protocol_context(
+                    "Summarize https://example.test/pages/999", (), chunks, protocol_index=p_index
+                )
+                self.assertIsNone(ctx_unknown.mode)
+
+                # End-to-end search for Printer Setup link returns Printer Setup, not Office Home
+                index = rag.HybridIndex()
+                index._state = state
+                hits_501 = asyncio.run(index.search("Summarize https://example.test/pages/501", top_k=2))
+                self.assertTrue(all(h["title"].startswith("Printer Setup") for h in hits_501), hits_501)
+
+    def test_nested_excluded_pages_and_attachments_stay_out_of_protocol_pool(self):
+        """Dated notes, inventory databases, and Health & Safety nested under Protocols (plus children/attachments) are excluded consistently."""
+        home = {"id": "100", "title": "Office Home", "ancestors": []}
+        proto = {"id": "500", "title": "Protocols", "ancestors": [home]}
+        printer = {"id": "501", "title": "Printer Setup", "ancestors": [home, proto]}
+        dated = {"id": "502", "title": "2026-01-10 Printer Check", "ancestors": [home, proto]}
+        dated_child = {"id": "5021", "title": "Follow-up Log", "ancestors": [home, proto, dated]}
+        cell_db = {"id": "503", "title": "Cell Database", "ancestors": [home, proto]}
+        cell_child = {"id": "5031", "title": "Reference Lines", "ancestors": [home, proto, cell_db]}
+        safety = {"id": "504", "title": "Health & Safety", "ancestors": [home, proto]}
+        safety_child = {"id": "5041", "title": "PPE Checklist", "ancestors": [home, proto, safety]}
+        all_pages = [home, proto, printer, dated, dated_child, cell_db, cell_child, safety, safety_child]
+        pages_by_id = {p["id"]: p for p in all_pages}
+
+        # 1. Export-time protocol_scopes excludes nested dated, inventory, and Health & Safety pages and their descendants
+        self.assertEqual(protocol_scopes(home, pages_by_id), [])
+        self.assertEqual(protocol_scopes(proto, pages_by_id), ["500"])
+        self.assertEqual(protocol_scopes(printer, pages_by_id), ["500"])
+        for excluded_page in (dated, dated_child, cell_db, cell_child, safety, safety_child):
+            with self.subTest(export_excluded=excluded_page["title"]):
+                self.assertEqual(protocol_scopes(excluded_page, pages_by_id), [])
+
+        # 2. crawl_with_attachments propagates empty protocol_scopes to attachments of nested excluded pages
+        class FakeResp:
+            def __init__(self, payload):
+                self.payload = payload
+                self.status = 200
+                self.ok = True
+                self.headers = {}
+
+            def json(self):
+                return self.payload
+
+            def body(self):
+                return self.payload
+
+            def dispose(self):
+                pass
+
+        att_map = {
+            "501": ("61", "PrinterGuide.txt", b"Calibrate printer before use."),
+            "502": ("62", "CheckLog.txt", b"Checked printer alignment on Jan 10."),
+            "503": ("63", "CellList.txt", b"Row 1 | ID: C9001 | Name: AlphaLine"),
+            "504": ("64", "COSHH.txt", b"Wear gloves and goggles in the wet lab."),
+        }
+
+        class FakeApi:
+            def get(self, url, *, max_redirects=0):
+                if "/rest/api/content?" in url:
+                    return FakeResp({
+                        "results": [
+                            {**p, "body": {"view": {"value": f"<p>{p['title']} body</p>"}}}
+                            for p in all_pages
+                        ],
+                        "_links": {},
+                    })
+                for pid, (aid, fname, _) in att_map.items():
+                    if f"/{pid}/child/attachment" in url:
+                        return FakeResp({
+                            "results": [{"id": aid, "title": fname, "_links": {"download": f"/wiki/dl/{aid}"}}],
+                            "_links": {},
+                        })
+                    if url.endswith(f"/wiki/dl/{aid}"):
+                        return FakeResp(att_map[pid][2])
+                if "/child/attachment" in url:
+                    return FakeResp({"results": [], "_links": {}})
+                raise AssertionError(url)
+
+        docs = sync.crawl_with_attachments(FakeApi(), WIKI_BASE, "TAG", limit=50)
+        by_id = {str(d["id"]): d for d in docs}
+        self.assertEqual(by_id["501"]["protocol_scopes"], ["500"])
+        self.assertEqual(by_id["attachment-61"]["protocol_scopes"], ["500"])
+        for excluded_id in ("502", "5021", "attachment-62", "503", "5031", "attachment-63", "504", "5041", "attachment-64"):
+            with self.subTest(crawled_excluded=excluded_id):
+                self.assertEqual(by_id[excluded_id]["protocol_scopes"], [])
+        # Inventory database & its child/attachment still keep inventory_scopes
+        self.assertEqual(by_id["503"]["inventory_scopes"], ["503"])
+        self.assertEqual(by_id["5031"]["inventory_scopes"], ["503"])
+        self.assertEqual(by_id["attachment-63"]["inventory_scopes"], ["503"])
+
+        # 3. Runtime build_protocol_index excludes all nested excluded pages/children/attachments
+        #    BOTH on fresh exported markdown AND on legacy exports (no protocol_scopes / stale scope 500)
+        for label, force_legacy in (("exported_roundtrip", False), ("legacy_and_stale_scopes", True)):
+            with self.subTest(index_variant=label):
+                chunks = []
+                for doc in docs:
+                    body = doc.get("attachment_text", f"{doc['title']} content")
+                    p_scopes = ("500",) if (force_legacy and "500" in doc.get("ancestor_ids", ())) else doc.get("protocol_scopes", ())
+                    if force_legacy and doc["id"] in ("500", "501", "attachment-61"):
+                        p_scopes = ()
+                    md = sync.render_markdown(
+                        doc["title"],
+                        str(doc["id"]),
+                        doc.get("url") or f"{WIKI_BASE}/pages/{doc['id']}",
+                        body,
+                        parent_id=doc.get("parent_id", ""),
+                        scopes=doc.get("inventory_scopes", ()),
+                        ancestor_ids=doc.get("ancestor_ids", ()),
+                        protocol_scopes=p_scopes,
+                    )
+                    chunks.extend(rag.parse_and_chunk_markdown(md))
+
+                p_index = build_protocol_index(chunks)
+                included_ids = {chunks[i].get("source_id") for i in p_index.protocol_chunks}
+                self.assertIn("501", included_ids)
+                self.assertIn("attachment-61", included_ids)
+                for excluded_id in ("100", "502", "5021", "attachment-62", "503", "5031", "attachment-63", "504", "5041", "attachment-64"):
+                    self.assertNotIn(excluded_id, included_ids)
+
+                # Safety root, its child, and its attachment are tracked in safety_chunks
+                safety_ids = {chunks[i].get("source_id") for i in p_index.safety_chunks}
+                self.assertTrue({"504", "5041", "attachment-64"}.issubset(safety_ids), safety_ids)
+
+                # Linking directly to any nested excluded page or ordinary ancestor must NOT trigger protocol mode
+                for non_proto_id in ("100", "502", "503", "504"):
+                    ctx = resolve_protocol_context(
+                        f"Summarize {WIKI_BASE}/pages/{non_proto_id}", (), chunks, protocol_index=p_index
+                    )
+                    self.assertIsNone(ctx.mode, f"page {non_proto_id} should not activate protocol mode")
+
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

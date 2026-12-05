@@ -1054,11 +1054,12 @@ class HybridIndex:
             else inventory_hits(query, state.chunks, bm25_scores, max(1, top_k // 2), scope=resolved_scope)
         )
 
-        proto_limit = (
-            min(top_k, max(2, (top_k * 2) // 3))
-            if proto_ctx.mode == "solution_prep"
-            else max(1, top_k // 2)
-        )
+        if proto_ctx.scope:
+            proto_limit = top_k
+        elif proto_ctx.mode == "solution_prep":
+            proto_limit = min(top_k, max(2, (top_k * 2) // 3))
+        else:
+            proto_limit = max(1, top_k // 2)
         protocols = protocol_hits(
             query,
             state.chunks,
@@ -1081,7 +1082,11 @@ class HybridIndex:
             fallback = iter(range(n))
         if proto_ctx.scope:
             def proto_belongs(index):
-                return index not in proto_index.protocol_chunks or _in_protocol_scope(state.chunks[index], proto_ctx.scope)
+                return index not in proto_index.protocol_chunks or _in_protocol_scope(
+                    state.chunks[index],
+                    proto_ctx.scope,
+                    eligible_ids=proto_index.chunk_eligible_ids.get(index),
+                )
 
             dense_order = [i for i in dense_order if proto_belongs(i)]
             sparse_order = [i for i in sparse_order if proto_belongs(i)]

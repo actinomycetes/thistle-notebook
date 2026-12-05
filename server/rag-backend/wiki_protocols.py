@@ -143,27 +143,41 @@ _BASE_SOLVENTS_AND_MEDIA = frozenset({
 })
 
 
-def is_protocol_root_title(title: str) -> bool:
+def is_protocol_excluded_title(title: str) -> bool:
+    """Return True for page/attachment titles that must never enter the canonical protocol pool."""
     clean = str(title or "").strip()
     if not clean:
         return False
-    if DATED_NOTE_TITLE.search(clean) or SAFETY_TITLE.search(clean) or INVENTORY_TITLE.search(clean):
+    page_title = clean.split(" — ", 1)[0].strip()
+    return bool(
+        DATED_NOTE_TITLE.search(page_title)
+        or SAFETY_TITLE.search(clean)
+        or INVENTORY_TITLE.search(page_title)
+    )
+
+
+def is_protocol_root_title(title: str) -> bool:
+    clean = str(title or "").strip()
+    if not clean or is_protocol_excluded_title(clean):
         return False
     return bool(PROTOCOL_TITLE.search(clean))
 
 
 def is_stock_solution_title(title: str) -> bool:
     clean = str(title or "").strip()
-    if not clean:
-        return False
-    if DATED_NOTE_TITLE.search(clean) or SAFETY_TITLE.search(clean) or INVENTORY_TITLE.search(clean):
+    if not clean or is_protocol_excluded_title(clean):
         return False
     return bool(STOCK_SOLUTION_TITLE.search(clean))
 
 
 def protocol_scopes(page: dict, pages_by_id: dict) -> list[str]:
-    """List applicable protocol roots from most specific to most general."""
+    """List applicable protocol roots from most specific to most general, respecting nested exclusions."""
     candidates = [page, *reversed(page.get("ancestors") or [])]
+    for node in candidates:
+        key = str(node.get("id", ""))
+        title = pages_by_id.get(key, node).get("title", "")
+        if is_protocol_excluded_title(title):
+            return []
     roots: list[str] = []
     for node in candidates:
         key = str(node.get("id", ""))
@@ -182,13 +196,41 @@ def _chunk_source_id(chunk: dict) -> str:
     return match.group(1) if match else ""
 
 
-def _page_ids(chunk: dict) -> set[str]:
+def _all_lineage_ids(chunk: dict) -> set[str]:
     return {
         _chunk_source_id(chunk),
         chunk.get("parent_id", ""),
         *chunk.get("ancestor_ids", "").split(","),
         *chunk.get("protocol_scopes", "").split(","),
     } - {""}
+
+
+def _eligible_protocol_ids(
+    chunk: dict,
+    *,
+    protocol_roots: frozenset[str] = frozenset(),
+    protocol_page_ids: frozenset[str] = frozenset(),
+) -> set[str]:
+    """Return IDs for a protocol chunk that are themselves protocol roots or descendants (never ordinary ancestors)."""
+    ids: set[str] = set()
+    source_id = _chunk_source_id(chunk)
+    if source_id:
+        ids.add(source_id)
+    explicit_scopes = [s.strip() for s in str(chunk.get("protocol_scopes", "")).split(",") if s.strip()]
+    ids.update(explicit_scopes)
+    roots = protocol_roots | set(explicit_scopes)
+
+    # Include ancestor IDs ONLY from the first protocol root onward so ordinary ancestors
+    # above the Protocols root (e.g. Office Home -> Protocols -> Child) never match protocol links.
+    ancestors = [a.strip() for a in str(chunk.get("ancestor_ids", "")).split(",") if a.strip()]
+    root_pos = next((pos for pos, aid in enumerate(ancestors) if aid in roots), None)
+    if root_pos is not None:
+        ids.update(ancestors[root_pos:])
+
+    parent_id = str(chunk.get("parent_id", "")).strip()
+    if parent_id and (parent_id in roots or parent_id in protocol_page_ids):
+        ids.add(parent_id)
+    return ids
 
 
 def _clean_reagent_candidate(raw: str) -> list[tuple[str, str]]:
@@ -260,6 +302,9 @@ class ProtocolIndex:
     reagent_display: dict[str, str] = None  # type: ignore[assignment]
     chunk_tokens: dict[int, frozenset[str]] = None  # type: ignore[assignment]
     stock_vocab: frozenset[str] = frozenset()
+    protocol_roots: frozenset[str] = frozenset()
+    protocol_page_ids: frozenset[str] = frozenset()
+    chunk_eligible_ids: dict[int, frozenset[str]] = None  # type: ignore[assignment]
 
     def __post_init__(self) -> None:
         if self.reagent_to_chunks is None:
@@ -268,6 +313,8 @@ class ProtocolIndex:
             object.__setattr__(self, "reagent_display", {})
         if self.chunk_tokens is None:
             object.__setattr__(self, "chunk_tokens", {})
+        if self.chunk_eligible_ids is None:
+            object.__setattr__(self, "chunk_eligible_ids", {})
 
 
 def _chunk_token_set(chunk: dict) -> frozenset[str]:
@@ -292,14 +339,21 @@ def build_protocol_index(chunks) -> ProtocolIndex:
 
     discovered_protocol_roots: set[str] = set()
     discovered_stock_roots: set[str] = set()
+    excluded_roots: set[str] = set()
+    safety_roots: set[str] = set()
     for chunk in chunks:
         source_id = _chunk_source_id(chunk)
         title = str(chunk.get("title", ""))
         if source_id.isdigit() and not _is_attachment_chunk(chunk):
-            if is_protocol_root_title(title):
-                discovered_protocol_roots.add(source_id)
-            if is_stock_solution_title(title):
-                discovered_stock_roots.add(source_id)
+            if SAFETY_TITLE.search(title):
+                safety_roots.add(source_id)
+            if is_protocol_excluded_title(title) or str(chunk.get("inventory_scopes", "")).strip():
+                excluded_roots.add(source_id)
+            else:
+                if is_protocol_root_title(title):
+                    discovered_protocol_roots.add(source_id)
+                if is_stock_solution_title(title):
+                    discovered_stock_roots.add(source_id)
 
     protocol_indices: set[int] = set()
     stock_indices: set[int] = set()
@@ -307,21 +361,52 @@ def build_protocol_index(chunks) -> ProtocolIndex:
     reagent_map: dict[str, list[int]] = {}
     reagent_display: dict[str, str] = {}
     chunk_tokens: dict[int, frozenset[str]] = {}
+    all_protocol_roots: set[str] = set(discovered_protocol_roots)
+    protocol_page_ids: set[str] = set()
 
     for idx, chunk in enumerate(chunks):
         title = str(chunk.get("title", ""))
-        if SAFETY_TITLE.search(title):
+        lineage_ids = _all_lineage_ids(chunk)
+        if SAFETY_TITLE.search(title) or bool(lineage_ids & safety_roots):
             safety_indices.add(idx)
-        ids = _page_ids(chunk)
-        has_explicit_proto = bool(str(chunk.get("protocol_scopes", "")).strip())
-        is_stock = is_stock_solution_title(title) or bool(ids & discovered_stock_roots)
-        is_proto = has_explicit_proto or is_stock or is_protocol_root_title(title) or bool(ids & discovered_protocol_roots)
-        if is_proto and idx not in safety_indices:
+        is_excluded = (
+            is_protocol_excluded_title(title)
+            or bool(str(chunk.get("inventory_scopes", "")).strip())
+            or bool(lineage_ids & excluded_roots)
+        )
+        if is_excluded:
+            continue
+        explicit_scopes = [s.strip() for s in str(chunk.get("protocol_scopes", "")).split(",") if s.strip()]
+        is_stock = is_stock_solution_title(title) or bool(lineage_ids & discovered_stock_roots)
+        is_proto = (
+            bool(explicit_scopes)
+            or is_stock
+            or is_protocol_root_title(title)
+            or bool(lineage_ids & discovered_protocol_roots)
+        )
+        if is_proto:
             protocol_indices.add(idx)
             chunk_tokens[idx] = _chunk_token_set(chunk)
-        if is_stock and idx not in safety_indices:
+            all_protocol_roots.update(explicit_scopes)
+            source_id = _chunk_source_id(chunk)
+            if source_id and not _is_attachment_chunk(chunk):
+                protocol_page_ids.add(source_id)
+        if is_stock:
             stock_indices.add(idx)
             _index_reagents_from_chunk(idx, chunk, reagent_map, reagent_display)
+
+    frozen_roots = frozenset(all_protocol_roots)
+    frozen_page_ids = frozenset(protocol_page_ids)
+    chunk_eligible_ids = {
+        idx: frozenset(
+            _eligible_protocol_ids(
+                chunks[idx],
+                protocol_roots=frozen_roots,
+                protocol_page_ids=frozen_page_ids,
+            )
+        )
+        for idx in protocol_indices
+    }
 
     stock_vocab: set[str] = set()
     for idx in stock_indices:
@@ -336,6 +421,9 @@ def build_protocol_index(chunks) -> ProtocolIndex:
         reagent_display=reagent_display,
         chunk_tokens=chunk_tokens,
         stock_vocab=frozenset(stock_vocab),
+        protocol_roots=frozen_roots,
+        protocol_page_ids=frozen_page_ids,
+        chunk_eligible_ids=chunk_eligible_ids,
     )
 
 
@@ -405,7 +493,15 @@ def protocol_scope(query: str, chunks, protocol_index: ProtocolIndex) -> frozens
 
     for idx in protocol_index.protocol_chunks:
         chunk = chunks[idx]
-        c_ids = _page_ids(chunk)
+        c_ids = protocol_index.chunk_eligible_ids.get(idx)
+        if c_ids is None:
+            c_ids = frozenset(
+                _eligible_protocol_ids(
+                    chunk,
+                    protocol_roots=protocol_index.protocol_roots,
+                    protocol_page_ids=protocol_index.protocol_page_ids,
+                )
+            )
         if linked:
             linked_scopes.update(linked.intersection(c_ids))
         source_id = _chunk_source_id(chunk)
@@ -421,7 +517,7 @@ def protocol_scope(query: str, chunks, protocol_index: ProtocolIndex) -> frozens
             # Require multi-word title match so generic single-word "protocols" doesn't over-restrict to root
             if title_words and " " in title_words and f" {title_words} " in words:
                 named_scopes.add(source_id)
-                named_ancestors.update(c_ids - {source_id})
+                named_ancestors.update(set(c_ids) - {source_id})
 
     if linked or displays:
         if linked_scopes == linked and found_displays == displays:
@@ -431,12 +527,13 @@ def protocol_scope(query: str, chunks, protocol_index: ProtocolIndex) -> frozens
     return frozenset(resolved) if resolved else None
 
 
-def _in_protocol_scope(chunk: dict, scope: frozenset[str] | None) -> bool:
+def _in_protocol_scope(chunk: dict, scope: frozenset[str] | None, *, eligible_ids: frozenset[str] | None = None) -> bool:
     if scope is None:
         return True
     if not scope:
         return False
-    return not scope.isdisjoint(_page_ids(chunk))
+    ids = eligible_ids if eligible_ids is not None else _all_lineage_ids(chunk)
+    return not scope.isdisjoint(ids)
 
 
 def _extract_ordered_reagents(text: str, protocol_index: ProtocolIndex, max_words: int = 6) -> list[str]:
@@ -640,7 +737,8 @@ def resolve_protocol_context(
     if explicit_scope:
         # Determine whether the explicitly linked/named page is a stock-solution page
         in_stock = any(
-            idx in p_index.stock_solution_chunks and _in_protocol_scope(chunks[idx], explicit_scope)
+            idx in p_index.stock_solution_chunks
+            and _in_protocol_scope(chunks[idx], explicit_scope, eligible_ids=p_index.chunk_eligible_ids.get(idx))
             for idx in p_index.protocol_chunks
         )
         mode = "solution_prep" if (standalone_mode == "solution_prep" or in_stock) else "protocol"
@@ -695,7 +793,8 @@ def resolve_protocol_context(
         prior_mode = _classify_standalone_mode(prior, p_index)
         if prior_mode is None and prior_scope:
             in_stock = any(
-                idx in p_index.stock_solution_chunks and _in_protocol_scope(chunks[idx], prior_scope)
+                idx in p_index.stock_solution_chunks
+                and _in_protocol_scope(chunks[idx], prior_scope, eligible_ids=p_index.chunk_eligible_ids.get(idx))
                 for idx in p_index.protocol_chunks
             )
             prior_mode = "solution_prep" if in_stock else "protocol"
@@ -776,11 +875,11 @@ def protocol_hits(
     if context.mode == "solution_prep":
         stock_pool = [
             idx for idx in protocol_index.stock_solution_chunks
-            if _in_protocol_scope(chunks[idx], context.scope)
+            if _in_protocol_scope(chunks[idx], context.scope, eligible_ids=protocol_index.chunk_eligible_ids.get(idx))
         ]
         proto_pool = [
             idx for idx in protocol_index.protocol_chunks
-            if _in_protocol_scope(chunks[idx], context.scope)
+            if _in_protocol_scope(chunks[idx], context.scope, eligible_ids=protocol_index.chunk_eligible_ids.get(idx))
         ]
         selected: list[int] = []
         selected_set: set[int] = set()
@@ -790,7 +889,7 @@ def protocol_hits(
         for key in context.target_reagents:
             matches = [
                 idx for idx in protocol_index.reagent_to_chunks.get(key, ())
-                if _in_protocol_scope(chunks[idx], context.scope)
+                if _in_protocol_scope(chunks[idx], context.scope, eligible_ids=protocol_index.chunk_eligible_ids.get(idx))
             ]
             if matches:
                 matches.sort(key=_score_chunk, reverse=True)
@@ -842,7 +941,7 @@ def protocol_hits(
     # General protocol mode: reserve topic-relevant chunks under Protocols & descendants
     proto_pool = [
         idx for idx in protocol_index.protocol_chunks
-        if _in_protocol_scope(chunks[idx], context.scope)
+        if _in_protocol_scope(chunks[idx], context.scope, eligible_ids=protocol_index.chunk_eligible_ids.get(idx))
     ]
     if not proto_pool:
         return []
@@ -854,7 +953,7 @@ def protocol_hits(
     for key in context.target_reagents:
         matches = [
             idx for idx in protocol_index.reagent_to_chunks.get(key, ())
-            if _in_protocol_scope(chunks[idx], context.scope)
+            if _in_protocol_scope(chunks[idx], context.scope, eligible_ids=protocol_index.chunk_eligible_ids.get(idx))
         ]
         if matches:
             matches.sort(key=_score_chunk, reverse=True)
@@ -874,12 +973,11 @@ def protocol_hits(
         overlap = len(topics & _tokens_for(idx)) if topics else 0
         in_top_dense = idx in dense_rank and dense_rank[idx] < dense_cutoff
         bm25 = float(sparse_scores[idx]) if sparse_scores is not None else 0.0
-        # Require genuine topic relevance (or explicit protocol scope) so unrelated handbook PDFs
-        # under Protocols don't displace a matching protocol stored elsewhere.
-        if context.scope:
-            if bm25 <= 0 and not in_top_dense and overlap == 0 and len(proto_pool) > limit:
-                continue
-        else:
+        # Require genuine topic relevance for unscoped protocol queries so unrelated handbook PDFs
+        # under Protocols don't displace a matching protocol stored elsewhere. When the user
+        # explicitly linked/named a protocol scope (e.g. "Summarize https://.../pages/501"),
+        # every chunk in that scope stays eligible, with topic/score matches still ranked first.
+        if not context.scope:
             if topics and overlap == 0 and not in_top_dense:
                 continue
             if not topics and bm25 <= 0 and not in_top_dense:
