@@ -7,7 +7,7 @@ from urllib.parse import unquote, unquote_plus, urlsplit
 
 INVENTORY_TITLE = re.compile(r"database|\border\s+requests?\b|\bpurchased\s+items\b", re.I)
 LOOKUP = re.compile(
-    r"\b(?:databases?|inventory|stock|freezer|box(?:es)?\d*|rack|slots?|vials?|stored|storage|locations?|purchased|"
+    r"\b(?:databases?|inventory|stocks?|freezer|box(?:es)?\d*|rack|slots?|vials?|stored|storage|locations?|purchased|"
     r"order request|where (?:can I |to )?find)\b", re.I,
 )
 PAGE_LINK_ID = re.compile(r"(?:/pages/|[?&]pageId=)(\d+)\b", re.I)
@@ -29,6 +29,102 @@ STORAGE_QUERY = re.compile(
 )
 DATE_TEXT = re.compile(r"\d{1,2}/\d{1,2}/\d{4}|\d{4}-\d{2}-\d{2}")
 INVENTORY_SECTION = "Inventory locations · "
+_CELL_VALUE = re.compile(r":\s*([^|\n]+?)\s*(?=\||$)")
+_NEGATION_CLAUSE = re.compile(
+    r"\b(?:without\b[^.?!,;]*|not\s+(?:carrying|expressing|containing|modified|infected|transduced)\b[^.?!,;]*|"
+    r"no\s+(?:over[- ]?express\w*|transgenes?|modifications?|vectors?|inserts?)\b[^.?!,;]*)",
+    re.I,
+)
+_FOLLOWUP_CUE = re.compile(
+    r"\b(?:entry|entries|row|rows|cell\s*lines?|cells|strains?|plasmids?|raw|parental|wild[- ]?type|"
+    r"unmodified|only|same|ones?|those|them|it)\b|^\s*(?:what|how)\s+about\b|^\s*(?:and|also|show|which|for)\b",
+    re.I,
+)
+_QUERY_STOPWORDS = frozenset({
+    "a", "an", "and", "any", "are", "at", "box", "boxes", "can", "cell", "cells", "database", "databases",
+    "details", "do", "does", "entries", "entry", "find", "for", "freezer", "from", "full", "genes", "have",
+    "how", "i", "in", "info", "information", "inventory", "is", "it", "lab", "line", "lines", "list",
+    "locate", "location", "locations", "me", "my", "no", "not", "of", "on", "only", "or", "order", "our",
+    "parental", "plasmid", "plasmids", "rack", "raw", "row", "rows", "show", "slot", "slots", "stock",
+    "stocks", "storage", "stored", "strain", "strains", "tank", "the", "their", "them", "there", "these",
+    "this", "those", "to", "unmodified", "vial", "vials", "want", "we", "what", "where", "which", "wiki",
+    "wild", "wildtype", "with", "without", "wt",
+})
+
+
+def _compact_id(text):
+    return re.sub(r"[-_\s]+", "", str(text or "")).casefold()
+
+
+def _query_entity_keys(query):
+    """Extract normalized biological entity keys (e.g. BCBL-1 / BCBL1 -> bcbl1) from a lookup query."""
+    keys = []
+    seen = set()
+    for token in re.findall(r"[A-Za-z0-9][A-Za-z0-9._-]*", query or ""):
+        clean = token.strip("._-")
+        if not clean or clean.casefold() in _QUERY_STOPWORDS:
+            continue
+        compact = _compact_id(clean)
+        if len(compact) < 3 or compact.isdigit() or compact in _QUERY_STOPWORDS:
+            continue
+        if compact not in seen:
+            seen.add(compact)
+            keys.append(compact)
+    return keys
+
+
+def _chunk_has_exact_cell_match(text, entity_keys):
+    if not entity_keys:
+        return False
+    wanted = set(entity_keys)
+    for match in _CELL_VALUE.finditer(text or ""):
+        val = _compact_id(match.group(1))
+        if val and val in wanted:
+            return True
+    return False
+
+
+def build_retrieval_query(query, history=()):
+    """Preserve prior inventory lookup context on follow-ups and strip negation tails for search."""
+    raw = str(query or "").strip()
+    if not raw:
+        return raw
+
+    # Strip negation phrases (e.g. "without any overexpressed genes") from the retrieval query
+    # so excluded concepts do not dominate BM25/dense ranking; the LLM still receives the full query.
+    cleaned = _NEGATION_CLAUSE.sub(" ", raw)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" ,;:")
+    if len(_query_entity_keys(cleaned)) == 0 and len(cleaned.split()) < 2:
+        cleaned = raw
+
+    if not history or PAGE_LINK_ID.search(raw) or DISPLAY_LINK.search(raw):
+        return cleaned
+
+    prior_users = []
+    for item in history:
+        role = item.get("role") if isinstance(item, dict) else getattr(item, "role", None)
+        content = item.get("content") if isinstance(item, dict) else getattr(item, "content", "")
+        if role == "user" and str(content or "").strip():
+            prior_users.append(str(content).strip())
+
+    if not prior_users:
+        return cleaned
+
+    last_user = prior_users[-1]
+    prior_is_inventory = bool(LOOKUP.search(last_user) or ITEM_ID.search(last_user))
+    current_is_inventory = bool(LOOKUP.search(cleaned) or ITEM_ID.search(cleaned))
+
+    if prior_is_inventory and not current_is_inventory and (_FOLLOWUP_CUE.search(raw) or len(raw) <= 120):
+        # If the follow-up doesn't repeat any entity name (e.g. "only the unmodified ones"),
+        # also carry the prior user's entity terms forward.
+        extra_entities = ""
+        if not _query_entity_keys(cleaned):
+            prior_entities = _query_entity_keys(last_user)
+            if prior_entities:
+                extra_entities = " " + " ".join(prior_entities[:4])
+        return f"{cleaned}{extra_entities} database stock storage location".strip()
+
+    return cleaned
 
 
 def inventory_scopes(page, pages_by_id):
@@ -179,7 +275,9 @@ def inventory_hits(query, chunks, sparse_scores, limit, *, scope=None):
     if scope is None and not ids and not LOOKUP.search(query):
         return []
     storage = bool(STORAGE_QUERY.search(query))
+    entity_keys = [] if ids else _query_entity_keys(query)
     exact = []
+    exact_name = []
     ranked = []
     for index, chunk in enumerate(chunks):
         if not in_inventory_scope(chunk, scope):
@@ -190,11 +288,16 @@ def inventory_hits(query, chunks, sparse_scores, limit, *, scope=None):
                 exact.append(index)
                 continue
         score = float(sparse_scores[index]) if sparse_scores is not None else 0
+        if entity_keys and not chunk["section"].startswith(INVENTORY_SECTION) and _chunk_has_exact_cell_match(text, entity_keys):
+            exact_name.append((index, storage and bool(STORAGE_ROW.search(text) or LOCATION.search(text)), score))
+            continue
         if score > 0:
             ranked.append((index, storage and bool(STORAGE_ROW.search(text) or LOCATION.search(text)), score))
     if exact:
         return exact[:limit]
-    return [index for index, _, _ in sorted(ranked, key=lambda row: (row[1], row[2]), reverse=True)[:limit]]
+    ordered_exact_name = [index for index, _, _ in sorted(exact_name, key=lambda row: (row[1], row[2]), reverse=True)]
+    ordered_ranked = [index for index, _, _ in sorted(ranked, key=lambda row: (row[1], row[2]), reverse=True)]
+    return list(dict.fromkeys([*ordered_exact_name, *ordered_ranked]))[:limit]
 
 
 def boxes_for_query(query, chunks):

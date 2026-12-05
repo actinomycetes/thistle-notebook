@@ -25,7 +25,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import rag_server as rag
 import sync_wiki as sync
 from wiki_attachments import extract_sections
-from wiki_inventory import boxes_for_query, inventory_hits, inventory_scopes
+from wiki_inventory import boxes_for_query, build_retrieval_query, inventory_hits, inventory_scopes
 
 
 def saved(document):
@@ -552,3 +552,108 @@ class AttachmentTests(unittest.TestCase):
         self.assertIn("Paragraph 0:", text)
         self.assertIn("Truncated at 1,200 characters", text)
         self.assertLess(len(text), 1500)
+
+    def test_bm25_matches_hyphenated_and_compact_biological_ids(self):
+        self.assertIn("bcbl1", rag.tokenize_for_bm25("BCBL-1"))
+        self.assertIn("bcbl-1", rag.tokenize_for_bm25("BCBL-1"))
+        self.assertIn("hhv6a", rag.tokenize_for_bm25("HHV-6A"))
+        self.assertIn("plv123", rag.tokenize_for_bm25("pLV-123"))
+
+    def test_parental_exact_cell_match_not_crowded_out_by_derivatives(self):
+        parental_chunk = {
+            "title": "Cell Database — Tagawa Lab Cell List.xlsx",
+            "url": f"{Wiki.base}/pages/viewpage.action?pageId=719724497",
+            "section": "Worksheet Cell_List",
+            "inventory_scopes": "719724497",
+            "source_id": "719724499",
+            "parent_id": "719724497",
+            "text": (
+                "# Cell Database — Worksheet Cell_List\n"
+                "Row 83 | A (ID): C0082 | B (Name): HEK293T | D (Stored locations): RZ4-L05-10\n"
+                "Row 84 | A (ID): C0083 | B (Name): BCBL-1 | C (Description): Parental KSHV+ PEL line | D (Stored locations): RZ4-L05-20"
+            ),
+        }
+        derivative_chunks = [
+            {
+                "title": "Cell Database — Tagawa Lab Cell List.xlsx",
+                "url": f"{Wiki.base}/pages/viewpage.action?pageId=719724497",
+                "section": "Worksheet Cell_List",
+                "inventory_scopes": "719724497",
+                "source_id": "719724499",
+                "parent_id": "719724497",
+                "text": "\n".join(
+                    f"Row {100 + g * 5 + k} | A (ID): C01{g}{k} | B (Name): BCBL1_S{g}_circ{k} -10Bld | "
+                    f"C (Description): BCBL1 overexpression line | D (Stored locations): RZ4-L07-{10 + k}"
+                    for k in range(5)
+                ),
+            }
+            for g in range(4)
+        ]
+        overexpr_note = {
+            "title": "2026-09-21 circ12 overexpression LV",
+            "url": f"{Wiki.base}/pages/viewpage.action?pageId=823758450",
+            "section": "Notes",
+            "text": "BCBL1 cells transduced with overexpressed genes and empty overexpression vector.",
+        }
+        chunks = [*derivative_chunks, parental_chunk, overexpr_note]
+        index = rag.HybridIndex()
+        index._state = rag.IndexState(
+            chunks, None, rag.BM25Okapi([rag.tokenize_for_bm25(c["text"]) for c in chunks])
+        )
+
+        # Direct stock query (including plural "stocks") must include parental C0083
+        hits = asyncio.run(index.search("Where are our stocks stored for BCBL-1 cells", top_k=3))
+        self.assertIn(parental_chunk, hits)
+        self.assertEqual(hits[0], parental_chunk)
+
+        # Follow-up negation query ("raw BCBL1 without any over expressed genes") must rescue C0083
+        history = [{"role": "user", "content": "Where are our stocks stored for BCBL-1 cells"}]
+        rq = build_retrieval_query("I only want raw BCBL1 without any over expressed genes", history)
+        self.assertNotIn("expressed", rq.lower())
+        hits2 = asyncio.run(index.search(rq, top_k=3))
+        self.assertIn(parental_chunk, hits2)
+        self.assertEqual(hits2[0], parental_chunk)
+
+    def test_followup_inventory_query_preserves_database_scope(self):
+        cell_db = {
+            "title": "Cell Database — Tagawa Lab Cell List.xlsx",
+            "url": f"{Wiki.base}/pages/viewpage.action?pageId=719724497",
+            "section": "Worksheet Cell_List",
+            "inventory_scopes": "719724497",
+            "source_id": "719724499",
+            "parent_id": "719724497",
+            "text": "Row 84 | A (ID): C0083 | B (Name): BCBL-1 | D (Stored locations): RZ4-L05-20",
+        }
+        pheno_xls = {
+            "title": "2025-06-25 Infecting BCBL1 cells — pheno analyse.xlsx",
+            "url": f"{Wiki.base}/pages/viewpage.action?pageId=716707430",
+            "section": "Worksheet measure 1",
+            "text": "Entry of BCBL1 cell lines assay plate measure 1 row 1 BCBL1 cell lines BCBL1 cell lines",
+        }
+        chunks = [pheno_xls, cell_db]
+        index = rag.HybridIndex()
+        index._state = rag.IndexState(
+            chunks, None, rag.BM25Okapi([rag.tokenize_for_bm25(c["text"]) for c in chunks])
+        )
+        history = [
+            {"role": "user", "content": "Where are our stocks stored for SupT1-HHV6A"},
+            {"role": "assistant", "content": "Stored in RZ4-L07-84."},
+        ]
+        rq = build_retrieval_query("Show the entry of BCBL1 cell lines", history)
+        self.assertIn("stock", rq.lower())
+        hits = asyncio.run(index.search(rq, top_k=2))
+        self.assertEqual(hits[0], cell_db)
+
+    def test_elm_rejects_non_ascii_api_key_cleanly(self):
+        from fastapi import HTTPException
+
+        req = rag.ChatRequest(
+            query="Where is C0083?",
+            provider="elm",
+            model="Qwen/Qwen3.5-397B-A17B-FP8",
+            elm_api_key="copied text \u00b7 middle dot",
+        )
+        with self.assertRaises(HTTPException) as ctx:
+            asyncio.run(rag.chat(req))
+        self.assertEqual(ctx.exception.status_code, 400)
+        self.assertIn("ASCII", ctx.exception.detail)
