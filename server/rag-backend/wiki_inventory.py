@@ -16,6 +16,46 @@ DISPLAY_LINK = re.compile(
     r"""https?://[^\s<>\[\]"`]+|(?<![\w:/])/(?:[^\s<>\[\]"`]*/)?display/[^\s<>\[\]"`]+""", re.I,
 )
 DISPLAY_PATH = re.compile(r"(?:^|/)display/([^/]+)/([^/]+)/?$")
+ATTACHMENT_DOWNLOAD_LINK = re.compile(
+    r"""(?:https?://[^\s<>\[\]"`]*|(?<![\w:/])/(?:[^\s<>\[\]"`]*)?)download/attachments/\d+/[^\s<>\[\]"`]+""",
+    re.I,
+)
+ATTACHMENT_DOWNLOAD_PATH = re.compile(r"(?:^|/)download/attachments/(\d+)/([^/]+)/?$", re.I)
+PREVIEW_ATTACHMENT_RE = re.compile(r"[?&]preview=(?:%2F|/)(\d+)(?:%2F|/)([A-Za-z0-9_-]+)(?:%2F|/)([^&#\s]+)", re.I)
+_SPREADSHEET_FILE = re.compile(r"\.(?:xlsx|xlsm|xls|csv|tsv)\b", re.I)
+_PROTOCOL_OR_RECIPE_CUE = re.compile(
+    r"\b(?:protocols?|proto[\s-]?cols?|proto\s+ol|sops?|procedures?|workflows?|recipes?|methods?|"
+    r"working\s+solutions?|stock\s+solutions?|reconstitut\w*|dissolv\w*|dilut\w*|aliquot\w*|"
+    r"reactivat\w*|propagat\w*|transfect\w*|transduc\w*|passaging|cryopreserv\w*|subcultur\w*|"
+    r"miniprep|midiprep|maxiprep|western\s+blot|elisa|stain\w*|fix\w*|lyse|lysis|purif\w*|infect\w*)\b|"
+    r"\bhow\s+(?:do\s+i|to|should\s+i|can\s+i)\s+(?:prepare|make|culture|grow|seed|split|harvest|freeze|thaw|treat|stimulate)\b",
+    re.I,
+)
+_CATALOG_SUBJECT = (
+    r"(?:plasmids?|vectors?|constructs?|cell\s*lines?|cells|bacteri(?:a|al\s+strains?)|strains?|clones?|glycerol\s+stocks?)"
+)
+CATALOG_LOOKUP = re.compile(
+    rf"\b(?:do\s+we\s+have|have\s+we\s+got|is\s+there\s+(?:a|any)|which|what|list|show|find|look\s+up|search|check|"
+    rf"tell\s+me\s+about|details?\s+(?:of|for|on|about)|info(?:rmation)?\s+(?:on|about|for)|entry|entries|records?)\b"
+    rf"[^.?!]{{0,70}}\b{_CATALOG_SUBJECT}\b|"
+    rf"\b{_CATALOG_SUBJECT}\b[^.?!]{{0,60}}\b(?:antibiotic|resistance|selection|marker|backbone|insert|promoter|"
+    rf"host\s+strain|origin|source|passage|mycoplasma|medium|media|parental|catalog(?:ue)?|list|sheet|excel|xlsx)\b|"
+    rf"\b(?:antibiotic|resistance|selection\s+marker|backbone|insert|promoter|host\s+strain|origin|source|"
+    rf"passage|mycoplasma|medium|media|parental)\b[^.?!]{{0,60}}\b{_CATALOG_SUBJECT}\b|"
+    rf"\b[\w\s.-]+\.(?:xlsx|xlsm|xls)\b",
+    re.I,
+)
+_PLASMID_DOMAIN_QUERY = re.compile(
+    r"\b(?:plasmids?|vectors?|constructs?|bacteri(?:a|al\s+strains?)|e\.?\s*coli|glycerol\s+stocks?|"
+    r"backbones?|antibiotic(?:\s+resistance)?|resistance\s+markers?|promoters?|inserts?|p[A-Z]{1,4}[-_]?\d{2,})\b",
+    re.I,
+)
+_CELL_DOMAIN_QUERY = re.compile(
+    r"\b(?:cell\s*lines?|cells|passages?|mycoplasma|parental|wild[- ]?type|unmodified|untransduced)\b",
+    re.I,
+)
+_PLASMID_DOMAIN_TITLE = re.compile(r"\b(?:plasmids?|bacteri\w*|strains?|vectors?)\b", re.I)
+_CELL_DOMAIN_TITLE = re.compile(r"\bcells?\b", re.I)
 ITEM_ID = re.compile(r"\bC\d{4,}\b", re.I)
 LOCATION = re.compile(r"(?<![\w-])(RZ\d+)[_-]L(\d+)[_-](100|0[1-9]|[1-9]\d?)(?![\w-])", re.I)
 BATCH_LINE = re.compile(
@@ -35,12 +75,14 @@ _FIELD_SEGMENT = re.compile(
     r"^\s*(?:-\s*)?(?:[A-Z]{1,3}\s*\(([^)]+)\)|\*\*([^*:]+)\*\*|([^:()|*]+?))\s*:\s*(.+?)\s*$"
 )
 _IDENTITY_HEADER = re.compile(
-    r"^(?:id|item(?:\s+id|\s+name)?|cell(?:\s+line)?(?:\s+name|\s+id)?|line(?:\s+name)?|"
-    r"name|alias(?:es)?|synonym(?:s)?|strain(?:\s+name|\s+id)?|plasmid(?:\s+name|\s+id)?|"
-    r"construct(?:\s+name|\s+id)?|vector(?:\s+name|\s+id)?|reagent(?:\s+name)?|"
-    r"sample(?:\s+name|\s+id)?|stock(?:\s+name|\s+id)?|clone(?:\s+name|\s+id)?|"
+    r"^(?:id|item(?:\s+id|\s+name|\s+no\.?|\s+#)?|cell(?:\s+line)?(?:\s+name|\s+id|\s+no\.?|\s+#|\s+number|\s+code)?|"
+    r"line(?:\s+name)?|name|alias(?:es)?|synonym(?:s)?|strain(?:\s+name|\s+id)?|"
+    r"bacteri(?:a|al\s+strain)(?:\s+name|\s+id)?|host(?:\s+strain)?|"
+    r"plasmid(?:\s+name|\s+id|\s+no\.?|\s+#|\s+number|\s+code)?|"
+    r"construct(?:\s+name|\s+id)?|vector(?:\s+name|\s+id)?|backbone|insert|"
+    r"reagent(?:\s+name)?|sample(?:\s+name|\s+id)?|stock(?:\s+name|\s+id)?|clone(?:\s+name|\s+id)?|"
     r"antibody(?:\s+name)?|primer(?:\s+name|\s+id)?|oligo(?:\s+name|\s+id)?|"
-    r"gene(?:\s+name)?|target(?:\s+name)?|title)$",
+    r"gene(?:\s+name)?|target(?:\s+name)?|code|label|no\.?|number|#|title)$",
     re.I,
 )
 _NEGATION_CLAUSE = re.compile(
@@ -68,15 +110,84 @@ _SELF_CONTAINED_QUESTION = re.compile(
 _BIO_ID_SHAPE = re.compile(r"\d|[-_]|[A-Z]{2,}")
 _QUERY_TOKEN_RE = re.compile(r"[^\W_](?:[^\W_]|[-_.])*")
 _QUERY_STOPWORDS = frozenset({
-    "a", "an", "and", "any", "are", "at", "box", "boxes", "can", "cell", "cells", "database", "databases",
-    "details", "do", "does", "entries", "entry", "find", "for", "freezer", "from", "full", "genes", "have",
-    "how", "i", "in", "info", "information", "inventory", "is", "it", "lab", "line", "lines", "list",
-    "locate", "location", "locations", "me", "my", "no", "not", "of", "on", "only", "or", "order", "our",
-    "parental", "plasmid", "plasmids", "rack", "raw", "row", "rows", "show", "slot", "slots", "stock",
-    "stocks", "storage", "stored", "strain", "strains", "tank", "the", "their", "them", "there", "these",
-    "this", "those", "to", "unmodified", "vial", "vials", "want", "we", "what", "where", "which", "wiki",
-    "wild", "wildtype", "with", "without", "wt",
+    "a", "about", "an", "and", "antibiotic", "any", "are", "at", "backbone", "bacteria", "bacterial",
+    "box", "boxes", "can", "carries", "carry", "carrying", "cell", "cells", "check", "clone", "clones",
+    "construct", "constructs", "database", "databases", "details", "do", "does", "entries", "entry",
+    "excel", "express", "expresses", "expressing", "find", "for", "freezer", "from", "full", "genes",
+    "glycerol", "have", "host", "how", "i", "in", "info", "information", "insert", "inventory", "is",
+    "it", "lab", "line", "lines", "list", "locate", "location", "locations", "marker", "markers", "me",
+    "media", "medium", "my", "mycoplasma", "no", "not", "of", "on", "only", "or", "order", "origin",
+    "our", "parental", "passage", "passages", "plasmid", "plasmids", "promoter", "rack", "raw",
+    "record", "recorded", "records", "resistance", "row", "rows", "search", "selection", "sheet",
+    "show", "slot", "slots", "source", "stock", "stocks", "storage", "stored", "strain", "strains",
+    "tank", "tell", "the", "their", "them", "there", "these", "this", "those", "to", "unmodified",
+    "use", "uses", "using", "vector", "vectors", "vial", "vials", "want", "we", "what", "where",
+    "which", "wiki", "wild", "wildtype", "with", "without", "worksheet", "wt", "xls", "xlsm", "xlsx",
 })
+
+
+def is_catalog_lookup(query):
+    """Return True when a non-protocol query asks about plasmid, cell-line, or bacterial catalog records."""
+    raw = str(query or "")
+    if not raw or _PROTOCOL_OR_RECIPE_CUE.search(raw):
+        return False
+    return bool(CATALOG_LOOKUP.search(raw))
+
+
+def _is_spreadsheet_chunk(chunk):
+    section = str(chunk.get("section", ""))
+    if section.startswith(("Worksheet ", INVENTORY_SECTION, "Table")):
+        return True
+    return bool(_SPREADSHEET_FILE.search(str(chunk.get("title", ""))))
+
+
+def _chunk_attachment_filename(chunk):
+    title = str(chunk.get("title", ""))
+    if " — " in title:
+        name = title.split(" — ", 1)[1].strip()
+        if name:
+            return unicodedata.normalize("NFKC", name).casefold()
+    url = str(chunk.get("url", ""))
+    m = PREVIEW_ATTACHMENT_RE.search(url)
+    if m:
+        return unicodedata.normalize("NFKC", unquote_plus(m.group(3))).strip().casefold()
+    return ""
+
+
+def _download_key(url):
+    try:
+        parsed = urlsplit(url)
+        match = ATTACHMENT_DOWNLOAD_PATH.search(parsed.path)
+        if match:
+            page_id, raw_name = match.groups()
+            name = unicodedata.normalize("NFKC", unquote(raw_name)).strip().casefold()
+            if name:
+                return parsed.netloc.casefold(), page_id, name
+    except ValueError:
+        pass
+    return None
+
+
+def _domain_preference(query):
+    """Return 'plasmid', 'cell', or None when an unscoped lookup targets a specific inventory domain."""
+    has_plasmid = bool(_PLASMID_DOMAIN_QUERY.search(query))
+    has_cell = bool(_CELL_DOMAIN_QUERY.search(query))
+    if has_plasmid and not has_cell:
+        return "plasmid"
+    if has_cell and not has_plasmid:
+        return "cell"
+    return None
+
+
+def _chunk_matches_domain(chunk, domain):
+    if not domain:
+        return False
+    title = str(chunk.get("title", ""))
+    if domain == "plasmid":
+        return bool(_PLASMID_DOMAIN_TITLE.search(title))
+    if domain == "cell":
+        return bool(_CELL_DOMAIN_TITLE.search(title))
+    return False
 
 
 def _compact_id(text):
@@ -176,15 +287,28 @@ def _grounded_inventory_entities(text, indexed_values=None):
     return entities
 
 
-def _chunk_has_exact_cell_match(text, entity_keys):
+def _exact_cell_matched_keys(text, entity_keys):
+    """Return the subset of `entity_keys` matching a complete cell value in `text`."""
     if not entity_keys:
-        return False
+        return set()
     wanted = set(entity_keys)
+    matched = set()
     for match in _CELL_VALUE.finditer(text or ""):
-        val = _compact_id(match.group(1))
+        raw_cell = match.group(1)
+        val = _compact_id(raw_cell)
         if val and val in wanted:
-            return True
-    return False
+            matched.add(val)
+            continue
+        if "," in raw_cell or ";" in raw_cell:
+            for part in re.split(r"[,;]", raw_cell):
+                part_val = _compact_id(part)
+                if part_val and part_val in wanted:
+                    matched.add(part_val)
+    return matched
+
+
+def _chunk_has_exact_cell_match(text, entity_keys):
+    return bool(_exact_cell_matched_keys(text, entity_keys))
 
 
 def _strip_negation_for_search(raw):
@@ -195,19 +319,31 @@ def _strip_negation_for_search(raw):
     return cleaned
 
 
-def _history_user_turns(history):
+def _history_turns_by_role(history, target_role):
     turns = []
     for item in history or ():
         role = item.get("role") if isinstance(item, dict) else getattr(item, "role", None)
         content = item.get("content") if isinstance(item, dict) else getattr(item, "content", "")
-        if role == "user" and str(content or "").strip():
+        if role == target_role and str(content or "").strip():
             turns.append(str(content).strip())
     return turns
 
 
+def _history_user_turns(history):
+    return _history_turns_by_role(history, "user")
+
+
 def _is_inventory_followup(raw, prior_entities=()):
     """Return True only when `raw` genuinely continues an earlier inventory lookup."""
-    if LOOKUP.search(raw) or ITEM_ID.search(raw) or _FOLLOWUP_INVENTORY_CUE.search(raw) or _EXPLICIT_CONTINUATION.search(raw):
+    if _PROTOCOL_OR_RECIPE_CUE.search(raw) and not (LOOKUP.search(raw) or ITEM_ID.search(raw)):
+        return False
+    if (
+        LOOKUP.search(raw)
+        or ITEM_ID.search(raw)
+        or is_catalog_lookup(raw)
+        or _FOLLOWUP_INVENTORY_CUE.search(raw)
+        or _EXPLICIT_CONTINUATION.search(raw)
+    ):
         return True
     if prior_entities and _matched_entity_spans(raw, prior_entities):
         return True
@@ -217,6 +353,45 @@ def _is_inventory_followup(raw, prior_entities=()):
         return True
     words = _query_tokens(raw)
     return 1 <= len(words) <= 2 and bool(_query_entity_keys(raw)) and any(_BIO_ID_SHAPE.search(w) for w in words)
+
+
+_BACKREF_CUE = re.compile(
+    r"\b(?:those|them|these|the\s+same)\b|"
+    r"\b(?:that|this)\s+(?:cell(?:\s+line)?|plasmid|vector|construct|strain|bacteria|line|one)\b|"
+    r"\b(?:mentioned|above|earlier|from\s+(?:the|that)\s+protocol)\b",
+    re.I,
+)
+
+
+def _assistant_grounded_entities(history, indexed_values):
+    if not history or not indexed_values:
+        return []
+    prior_assistant = _history_turns_by_role(history, "assistant")
+    if not prior_assistant:
+        return []
+    return sorted(_grounded_inventory_entities(prior_assistant[-1], indexed_values))
+
+
+def _eligible_inventory_ids(chunk):
+    """Return IDs for an inventory chunk from its first inventory root onward (never ordinary ancestors above it)."""
+    ids = set()
+    source_id = str(chunk.get("source_id", "")).strip()
+    if source_id:
+        ids.add(source_id)
+    explicit_scopes = [s.strip() for s in str(chunk.get("inventory_scopes", "")).split(",") if s.strip()]
+    ids.update(explicit_scopes)
+    roots = set(explicit_scopes)
+    ancestors = [a.strip() for a in str(chunk.get("ancestor_ids", "")).split(",") if a.strip()]
+    root_pos = next((pos for pos, aid in enumerate(ancestors) if aid in roots), None)
+    if root_pos is not None:
+        ids.update(ancestors[root_pos:])
+    parent_id = str(chunk.get("parent_id", "")).strip()
+    if parent_id and (parent_id in roots or (root_pos is not None and parent_id in ancestors[root_pos:])):
+        ids.add(parent_id)
+    elif parent_id and not ancestors and roots:
+        # Synthetic chunks that carry parent_id + inventory_scopes without ancestor_ids
+        ids.add(parent_id)
+    return ids
 
 
 def resolve_inventory_context(query, history=(), chunks=(), *, indexed_entities=None):
@@ -232,27 +407,36 @@ def resolve_inventory_context(query, history=(), chunks=(), *, indexed_entities=
     if not raw:
         return raw, None
 
-    has_explicit_link = bool(PAGE_LINK_ID.search(raw) or DISPLAY_LINK.search(raw))
+    has_explicit_link = bool(
+        PAGE_LINK_ID.search(raw) or DISPLAY_LINK.search(raw) or ATTACHMENT_DOWNLOAD_LINK.search(raw)
+    )
     current_scope = inventory_scope(raw, chunks) if chunks else None
     current_is_direct_inventory = bool(
-        has_explicit_link or current_scope is not None or LOOKUP.search(raw) or ITEM_ID.search(raw)
+        has_explicit_link or current_scope is not None or LOOKUP.search(raw) or ITEM_ID.search(raw) or is_catalog_lookup(raw)
     )
+    indexed_values = indexed_entities if indexed_entities is not None else (indexed_inventory_entities(chunks) if chunks else None)
 
     if has_explicit_link or current_scope is not None:
-        return _strip_negation_for_search(raw), current_scope
+        cleaned = _strip_negation_for_search(raw)
+        if not _query_entity_keys(cleaned) and _BACKREF_CUE.search(raw):
+            assistant_entities = _assistant_grounded_entities(history, indexed_values)
+            if assistant_entities:
+                cleaned = f"{cleaned} {' '.join(assistant_entities[:4])}".strip()
+        return cleaned, current_scope
 
     prior_users = _history_user_turns(history)
     if not prior_users:
         return (_strip_negation_for_search(raw) if current_is_direct_inventory else raw), None
 
-    indexed_values = indexed_entities if indexed_entities is not None else (indexed_inventory_entities(chunks) if chunks else None)
     saw_prior_inventory = False
     nearest_prior = ""
     inherited_scope = None
     prior_entities = set()
     for prior in reversed(prior_users):
         prior_scope = inventory_scope(prior, chunks) if chunks else None
-        prior_is_inv = bool(LOOKUP.search(prior) or ITEM_ID.search(prior) or prior_scope is not None)
+        prior_is_inv = bool(
+            LOOKUP.search(prior) or ITEM_ID.search(prior) or is_catalog_lookup(prior) or prior_scope is not None
+        )
         if not prior_is_inv and not _is_inventory_followup(prior):
             break
         prior_entities.update(_grounded_inventory_entities(prior, indexed_values))
@@ -266,7 +450,14 @@ def resolve_inventory_context(query, history=(), chunks=(), *, indexed_entities=
             nearest_prior = prior
 
     if not saw_prior_inventory or not _is_inventory_followup(raw, prior_entities):
-        return (_strip_negation_for_search(raw) if current_is_direct_inventory else raw), None
+        if current_is_direct_inventory:
+            cleaned = _strip_negation_for_search(raw)
+            if not _query_entity_keys(cleaned) and _BACKREF_CUE.search(raw):
+                assistant_entities = _assistant_grounded_entities(history, indexed_values)
+                if assistant_entities:
+                    cleaned = f"{cleaned} {' '.join(assistant_entities[:4])}".strip()
+            return cleaned, None
+        return raw, None
 
     # Confirmed inventory follow-up: now safe to strip biological exclusion tails for retrieval.
     cleaned = _strip_negation_for_search(raw)
@@ -278,14 +469,27 @@ def resolve_inventory_context(query, history=(), chunks=(), *, indexed_entities=
 
     current_has_inv_cue = bool(LOOKUP.search(cleaned) or ITEM_ID.search(cleaned))
     if current_has_inv_cue:
+        if not _query_entity_keys(cleaned) and _BACKREF_CUE.search(raw):
+            assistant_entities = _assistant_grounded_entities(history, indexed_values)
+            if assistant_entities:
+                cleaned = f"{cleaned} {' '.join(assistant_entities[:4])}".strip()
         return cleaned, effective_scope
 
     extra_entities = ""
     if not _query_entity_keys(cleaned):
         nearest_entities = sorted(_grounded_inventory_entities(nearest_prior, indexed_values))
+        if not nearest_entities and _BACKREF_CUE.search(raw):
+            nearest_entities = _assistant_grounded_entities(history, indexed_values)
         if nearest_entities:
             extra_entities = " " + " ".join(nearest_entities[:4])
-    retrieval_query = f"{cleaned}{extra_entities} database stock storage location".strip()
+    domain_hint = ""
+    if effective_scope is None and _domain_preference(cleaned) is None:
+        prior_domain = _domain_preference(nearest_prior)
+        if prior_domain == "plasmid":
+            domain_hint = " plasmid"
+        elif prior_domain == "cell":
+            domain_hint = " cell"
+    retrieval_query = f"{cleaned}{extra_entities}{domain_hint} database stock storage location".strip()
     return retrieval_query, effective_scope
 
 
@@ -395,58 +599,96 @@ def _link_target(query, match):
 
 
 def inventory_scope(query, chunks):
-    """Return matched pages, an empty set for unresolved links, or None for unscoped searches."""
+    """Return matched pages/attachments, an empty set for unresolved links, or None for unscoped searches."""
     linked = set(PAGE_LINK_ID.findall(query))
     displays = {key for match in DISPLAY_LINK.finditer(query) if (key := _display_key(_link_target(query, match)))}
-    if not linked and not displays and not (LOOKUP.search(query) or ITEM_ID.search(query)):
+    downloads = {
+        key for match in ATTACHMENT_DOWNLOAD_LINK.finditer(query)
+        if (key := _download_key(_link_target(query, match)))
+    }
+    has_spreadsheet_name = bool(_SPREADSHEET_FILE.search(query))
+    if (
+        not linked
+        and not displays
+        and not downloads
+        and not has_spreadsheet_name
+        and not (LOOKUP.search(query) or ITEM_ID.search(query) or is_catalog_lookup(query))
+    ):
         return None
-    words = " " + " ".join(re.findall(r"\w+", query.casefold())) + " "
+    normalized_query = unicodedata.normalize("NFKC", query).casefold()
+    words = " " + " ".join(re.findall(r"\w+", normalized_query)) + " "
     linked_scopes = set()
     found_displays = set()
     display_scopes = set()
+    found_downloads = set()
+    download_scopes = set()
     named_scopes = set()
     named_ancestors = set()
     seen = set()
     for chunk in chunks:
         if not chunk.get("inventory_scopes"):
             continue
+        c_ids = _eligible_inventory_ids(chunk)
         if linked:
-            linked_scopes.update(linked.intersection(_page_ids(chunk)))
+            linked_scopes.update(linked.intersection(c_ids))
         source_id = chunk.get("source_id", "")
-        if source_id.isdigit() and source_id not in seen:
+        if downloads and source_id:
+            fname = _chunk_attachment_filename(chunk)
+            if fname:
+                chunk_host = urlsplit(chunk.get("url", "")).netloc.casefold()
+                parent_id = str(chunk.get("parent_id", ""))
+                for dl_key in downloads:
+                    dl_host, dl_page, dl_name = dl_key
+                    if dl_name != fname:
+                        continue
+                    if dl_page != parent_id and dl_page not in c_ids:
+                        continue
+                    if dl_host and chunk_host and dl_host != chunk_host:
+                        continue
+                    found_downloads.add(dl_key)
+                    download_scopes.add(source_id)
+        if source_id and source_id not in seen:
             seen.add(source_id)
-            if displays and (key := _display_key(chunk["url"])):
-                relative = ("", *key[1:])
-                matches = displays.intersection({key, relative})
-                if matches:
-                    found_displays.update(matches)
-                    display_scopes.add(source_id)
-            title = " ".join(re.findall(r"\w+", chunk["title"].casefold()))
-            if title and f" {title} " in words:
-                named_scopes.add(source_id)
-                named_ancestors.update(_page_ids(chunk) - {source_id})
-    if linked or displays:
-        if linked_scopes == linked and found_displays == displays:
-            return linked_scopes | display_scopes
+            if source_id.isdigit():
+                if displays and (key := _display_key(chunk["url"])):
+                    relative = ("", *key[1:])
+                    matches = displays.intersection({key, relative})
+                    if matches:
+                        found_displays.update(matches)
+                        display_scopes.add(source_id)
+                title = " ".join(re.findall(r"\w+", unicodedata.normalize("NFKC", chunk["title"]).casefold()))
+                if title and f" {title} " in words:
+                    named_scopes.add(source_id)
+                    named_ancestors.update(c_ids - {source_id})
+            elif has_spreadsheet_name and _is_spreadsheet_chunk(chunk):
+                fname = _chunk_attachment_filename(chunk)
+                if fname and re.search(rf"(?<![\w.-]){re.escape(fname)}(?![\w.-])", normalized_query):
+                    named_scopes.add(source_id)
+                    named_ancestors.update(c_ids - {source_id})
+    if linked or displays or downloads:
+        if linked_scopes == linked and found_displays == displays and found_downloads == downloads:
+            return linked_scopes | display_scopes | download_scopes
         return set()
     return named_scopes - named_ancestors or None
 
 
 def in_inventory_scope(chunk, scope):
-    return bool(chunk.get("inventory_scopes")) and (scope is None or not scope.isdisjoint(_page_ids(chunk)))
+    return bool(chunk.get("inventory_scopes")) and (scope is None or not scope.isdisjoint(_eligible_inventory_ids(chunk)))
 
 
 def inventory_hits(query, chunks, sparse_scores, limit, *, scope=None):
     """Reserve results for inventory evidence while retaining general experiment context."""
     ids = {match.group().upper() for match in ITEM_ID.finditer(query)}
     scope = inventory_scope(query, chunks) if scope is None else scope
-    if scope is None and not ids and not LOOKUP.search(query):
+    if scope is None and not ids and not LOOKUP.search(query) and not is_catalog_lookup(query):
         return []
     storage = bool(STORAGE_QUERY.search(query))
+    domain = _domain_preference(query) if scope is None else None
     entity_keys = [] if ids else _query_entity_keys(query)
     exact = []
-    exact_name = []
+    exact_by_entity = {key: [] for key in entity_keys}
     ranked = []
+    scoped_fallback = []
     for index, chunk in enumerate(chunks):
         if not in_inventory_scope(chunk, scope):
             continue
@@ -456,16 +698,43 @@ def inventory_hits(query, chunks, sparse_scores, limit, *, scope=None):
                 exact.append(index)
                 continue
         score = float(sparse_scores[index]) if sparse_scores is not None else 0
-        if entity_keys and not chunk["section"].startswith(INVENTORY_SECTION) and _chunk_has_exact_cell_match(text, entity_keys):
-            exact_name.append((index, storage and bool(STORAGE_ROW.search(text) or LOCATION.search(text)), score))
-            continue
+        is_sheet = _is_spreadsheet_chunk(chunk)
+        domain_hit = _chunk_matches_domain(chunk, domain)
+        storage_hit = storage and bool(STORAGE_ROW.search(text) or LOCATION.search(text))
+        rank_key = (domain_hit, storage_hit, is_sheet, score)
+        if entity_keys and not chunk["section"].startswith(INVENTORY_SECTION):
+            matched_keys = _exact_cell_matched_keys(text, entity_keys)
+            if matched_keys:
+                for key in matched_keys:
+                    exact_by_entity[key].append((index, rank_key))
+                continue
         if score > 0:
-            ranked.append((index, storage and bool(STORAGE_ROW.search(text) or LOCATION.search(text)), score))
+            ranked.append((index, rank_key))
+        elif scope:
+            scoped_fallback.append((index, rank_key))
     if exact:
         return exact[:limit]
-    ordered_exact_name = [index for index, _, _ in sorted(exact_name, key=lambda row: (row[1], row[2]), reverse=True)]
-    ordered_ranked = [index for index, _, _ in sorted(ranked, key=lambda row: (row[1], row[2]), reverse=True)]
-    return list(dict.fromkeys([*ordered_exact_name, *ordered_ranked]))[:limit]
+
+    # Round-robin across matched entity buckets so multi-item queries (e.g. "SupT1 and JJHan"
+    # or "pLV-123 and pTT-045") return records for every queried item instead of one crowding out others.
+    ordered_exact_name = []
+    buckets = [
+        [idx for idx, _ in sorted(rows, key=lambda row: row[1], reverse=True)]
+        for key in entity_keys
+        if (rows := exact_by_entity[key])
+    ]
+    if buckets:
+        max_depth = max(len(b) for b in buckets)
+        for depth in range(max_depth):
+            for bucket in buckets:
+                if depth < len(bucket):
+                    ordered_exact_name.append(bucket[depth])
+
+    ordered_ranked = [index for index, _ in sorted(ranked, key=lambda row: row[1], reverse=True)]
+    combined = list(dict.fromkeys([*ordered_exact_name, *ordered_ranked]))
+    if not combined and scoped_fallback:
+        combined = [index for index, _ in sorted(scoped_fallback, key=lambda row: row[1], reverse=True)]
+    return combined[:limit]
 
 
 def boxes_for_query(query, chunks, *, scope=None):

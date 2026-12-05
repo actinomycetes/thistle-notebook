@@ -1,0 +1,292 @@
+"""Synthetic tests for Plasmid & Cell Database Excel-first retrieval, catalog lookups, and attachment links."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+import sys
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import rag_server as rag
+import sync_wiki as sync
+from wiki_inventory import (
+    inventory_hits,
+    inventory_scope,
+    is_catalog_lookup,
+    resolve_inventory_context,
+)
+
+
+WIKI_BASE = "https://example.invalid/wiki"
+
+
+def _build_database_corpus():
+    chunks: list[dict[str, str]] = []
+
+    # Ordinary non-inventory home ancestor (100)
+    chunks.extend(rag.parse_and_chunk_markdown(sync.render_markdown(
+        "Office Home",
+        "100",
+        f"{WIKI_BASE}/pages/100",
+        "Lab wiki landing page and announcements.",
+    )))
+    chunks.extend(rag.parse_and_chunk_markdown(sync.render_markdown(
+        "Office Home — Notes.xlsx",
+        "attachment-101",
+        f"{WIKI_BASE}/pages/viewpage.action?pageId=100&preview=%2F100%2F101%2FNotes.xlsx",
+        "## Worksheet Summary\n\nRow 2 | A (Topic): Schedule | B (Owner): Admin",
+        parent_id="100",
+        ancestor_ids=("100",),
+    )))
+
+    # Plasmid Database (500) + Excel workbook + PDF map
+    chunks.extend(rag.parse_and_chunk_markdown(sync.render_markdown(
+        "Plasmid Database",
+        "500",
+        f"{WIKI_BASE}/spaces/TAG/pages/500/Plasmid+Database",
+        "Master catalog of lab plasmids and bacterial glycerol stocks.",
+        parent_id="100",
+        scopes=("500",),
+        ancestor_ids=("100",),
+    )))
+    chunks.extend(rag.parse_and_chunk_markdown(sync.render_markdown(
+        "Plasmid Database — Plasmid_Bacteria_Catalog.xlsx",
+        "attachment-501",
+        f"{WIKI_BASE}/pages/viewpage.action?pageId=500&preview=%2F500%2F501%2FPlasmid_Bacteria_Catalog.xlsx",
+        "## Worksheet Plasmids\n\n"
+        "Row 2 | A (Plasmid ID): pLV-701 | B (Name): pLV-GFP-Reporter | C (Resistance): Ampicillin | "
+        "D (Bacterial strain): Stbl3 | E (Backbone): pLenti | F (Box): Box 4\n"
+        "Row 3 | A (Plasmid ID): pTT-802 | B (Name): pTT-Luc-Control | C (Resistance): Kanamycin | "
+        "D (Bacterial strain): DH5a | E (Backbone): pUC19 | F (Box): Box 7\n"
+        "Row 4 | A (No.): 42 | B (Document format): PDF",
+        parent_id="500",
+        scopes=("500",),
+        ancestor_ids=("100", "500"),
+    )))
+    chunks.extend(rag.parse_and_chunk_markdown(sync.render_markdown(
+        "Plasmid Database — Cloning_Notes.pdf",
+        "attachment-502",
+        f"{WIKI_BASE}/pages/viewpage.action?pageId=500&preview=%2F500%2F502%2FCloning_Notes.pdf",
+        "## Page 1\n\nBackground notes mentioning pLV-701 pLV-701 pLV-701 cloning strategy and troubleshooting.",
+        parent_id="500",
+        scopes=("500",),
+        ancestor_ids=("100", "500"),
+    )))
+
+    # Cell Database (700) + master Excel sheet (with multiple chunks) + heavy research PDFs
+    chunks.extend(rag.parse_and_chunk_markdown(sync.render_markdown(
+        "Cell Database",
+        "700",
+        f"{WIKI_BASE}/spaces/TAG/pages/700/Cell+Database",
+        "Master catalog of lab cell lines and liquid nitrogen stocks.",
+        parent_id="100",
+        scopes=("700",),
+        ancestor_ids=("100",),
+    )))
+    chunks.extend(rag.parse_and_chunk_markdown(sync.render_markdown(
+        "Cell Database — Lab Cell List.xlsx",
+        "attachment-701",
+        f"{WIKI_BASE}/pages/viewpage.action?pageId=700&preview=%2F700%2F701%2FLab+Cell+List.xlsx",
+        "## Worksheet Line_A\n\n"
+        "Row 2 | A (Cell #): C9101 | B (Cell Line): Line-A7 | C (Medium): RPMI1640 10% FBS | "
+        "D (Notes): Transduced with pLV-701 in pilot test | E (Stored locations): RZ4-L02-11\n\n"
+        "## Worksheet Line_A_Derivatives_1\n\n"
+        "Row 10 | A (Cell #): C9110 | B (Cell Line): Line-A7_KO1 | C (Description): Line-A7 knockout clone 1\n\n"
+        "## Worksheet Line_A_Derivatives_2\n\n"
+        "Row 11 | A (Cell #): C9111 | B (Cell Line): Line-A7_KO2 | C (Description): Line-A7 knockout clone 2\n\n"
+        "## Worksheet Line_B\n\n"
+        "Row 20 | A (Cell #): C9202 | B (Cell Line): Line-B9 | C (Medium): DMEM 10% FBS | "
+        "D (Stored locations): RZ4-L03-22",
+        parent_id="700",
+        scopes=("700",),
+        ancestor_ids=("100", "700"),
+    )))
+    for page_num in range(1, 7):
+        chunks.extend(rag.parse_and_chunk_markdown(sync.render_markdown(
+            "Cell Database — Propagation_of_Line-A7.pdf",
+            f"attachment-71{page_num}",
+            f"{WIKI_BASE}/pages/viewpage.action?pageId=700&preview=%2F700%2F71{page_num}%2FPropagation_of_Line-A7.pdf",
+            f"## Page {page_num}\n\nDetailed study of Line-A7 cells: Line-A7 Line-A7 Line-A7 propagation protocol and passage kinetics.",
+            parent_id="700",
+            scopes=("700",),
+            ancestor_ids=("100", "700"),
+        )))
+
+    # Order Request & Purchased Items (800) mentioning pLV-701
+    chunks.extend(rag.parse_and_chunk_markdown(sync.render_markdown(
+        "Order Request & Purchased Items — ShoppingList.xlsx",
+        "attachment-801",
+        f"{WIKI_BASE}/pages/viewpage.action?pageId=800&preview=%2F800%2F801%2FShoppingList.xlsx",
+        "## Worksheet 2026-Nov\n\nRow 2 | A (Item): pLV-701 | B (Notes): Ordered primer set for pLV-701",
+        parent_id="800",
+        scopes=("800",),
+        ancestor_ids=("100", "800"),
+    )))
+
+    # Unrelated topic-switch target
+    chunks.extend(rag.parse_and_chunk_markdown(sync.render_markdown(
+        "Notebook Export Guide",
+        "900",
+        f"{WIKI_BASE}/pages/900",
+        "## Overview\n\nHow to export a notebook as PDF without any attachments.",
+    )))
+
+    return chunks
+
+
+class DatabaseExcelRetrievalTests(unittest.TestCase):
+    def test_excel_sheets_outrank_attached_pdfs_and_respect_domain(self):
+        chunks = _build_database_corpus()
+        state = rag.IndexState(chunks, None, rag.BM25Okapi([rag.tokenize_for_bm25(c["text"]) for c in chunks]))
+        index = rag.HybridIndex()
+        index._state = state
+
+        # Verify expanded plasmid/bacteria/cell Excel headers are cached in inventory_entities
+        for key in ("plv701", "plvgfpreporter", "stbl3", "plenti", "ptt802", "dh5a", "linea7", "lineb9"):
+            self.assertIn(key, state.inventory_entities)
+        self.assertNotIn("pdf", state.inventory_entities)
+        self.assertNotIn("42", state.inventory_entities)
+
+        # 1. Cell catalog query without "database"/"stored"/"freezer" still prioritizes Lab Cell List.xlsx over 6 PDF pages
+        hits_cell = asyncio.run(index.search("Do we have Line-A7 cells?", top_k=4))
+        self.assertEqual(hits_cell[0]["title"], "Cell Database — Lab Cell List.xlsx")
+        self.assertEqual(hits_cell[0]["section"], "Worksheet Line_A")
+
+        # 2. Plasmid catalog query prioritizes Plasmid_Bacteria_Catalog.xlsx over Cell Database, PDFs, and ShoppingList
+        for q in (
+            "Do we have plasmid pLV-701?",
+            "What antibiotic resistance does plasmid pLV-701 have?",
+            "Which bacterial strain carries plasmid pTT-802?",
+        ):
+            with self.subTest(q=q):
+                hits_p = asyncio.run(index.search(q, top_k=3))
+                self.assertEqual(hits_p[0]["title"], "Plasmid Database — Plasmid_Bacteria_Catalog.xlsx")
+
+        # 3. Multi-entity cell query uses round-robin coverage so BOTH Line-A7 and Line-B9 are retrieved
+        hits_multi = asyncio.run(index.search("Do we have Line-A7 and Line-B9 cell lines?", top_k=4))
+        sections = [h["section"] for h in hits_multi if h["title"] == "Cell Database — Lab Cell List.xlsx"]
+        self.assertIn("Worksheet Line_A", sections)
+        self.assertIn("Worksheet Line_B", sections)
+
+    def test_attachment_download_urls_and_named_spreadsheets_scope_strictly(self):
+        chunks = _build_database_corpus()
+        state = rag.IndexState(chunks, None, rag.BM25Okapi([rag.tokenize_for_bm25(c["text"]) for c in chunks]))
+        index = rag.HybridIndex()
+        index._state = state
+
+        # 1. Direct Confluence /download/attachments/<pageId>/<filename>?api=v2 URL scopes strictly to that Excel file
+        cell_dl = f"{WIKI_BASE}/download/attachments/700/Lab%20Cell%20List.xlsx?api=v2"
+        self.assertEqual(inventory_scope(f"Summarize {cell_dl}", chunks), {"attachment-701"})
+        hits_dl = asyncio.run(index.search(f"Summarize {cell_dl}", top_k=2))
+        self.assertTrue(hits_dl)
+        self.assertEqual(hits_dl[0]["title"], "Cell Database — Lab Cell List.xlsx")
+
+        plasmid_dl = f"{WIKI_BASE}/download/attachments/500/Plasmid_Bacteria_Catalog.xlsx?api=v2"
+        self.assertEqual(inventory_scope(f"Check {plasmid_dl} for pTT-802", chunks), {"attachment-501"})
+        hits_pdl = asyncio.run(index.search(f"Check {plasmid_dl} for pTT-802", top_k=2))
+        self.assertEqual(hits_pdl[0]["title"], "Plasmid Database — Plasmid_Bacteria_Catalog.xlsx")
+
+        # 2. Naming the Excel filename directly in prose also scopes to that spreadsheet attachment
+        self.assertEqual(
+            inventory_scope("Check Plasmid_Bacteria_Catalog.xlsx for pTT-802", chunks),
+            {"attachment-501"},
+        )
+        self.assertEqual(
+            inventory_scope("Check Lab Cell List.xlsx for Line-B9", chunks),
+            {"attachment-701"},
+        )
+
+        # 3. Unresolved, cross-origin, wrong-page, or non-inventory download links NEVER fall back
+        for bad_url in (
+            f"{WIKI_BASE}/download/attachments/700/Missing.xlsx?api=v2",
+            f"{WIKI_BASE}/download/attachments/999/Lab%20Cell%20List.xlsx?api=v2",
+            "https://other.invalid/wiki/download/attachments/700/Lab%20Cell%20List.xlsx?api=v2",
+            f"{WIKI_BASE}/download/attachments/100/Notes.xlsx?api=v2",
+        ):
+            with self.subTest(bad_url=bad_url):
+                self.assertEqual(inventory_scope(f"Check {bad_url}", chunks), set())
+                self.assertEqual(inventory_hits(f"Check {bad_url}", chunks, [1.0] * len(chunks), 4), [])
+
+        # 4. Ordinary non-inventory ancestor link (Office Home 100) must NOT resolve to Cell/Plasmid Database
+        self.assertEqual(inventory_scope(f"Summarize {WIKI_BASE}/pages/100", chunks), set())
+
+    def test_followups_protocol_guardrails_and_topic_switches(self):
+        chunks = _build_database_corpus()
+        state = rag.IndexState(chunks, None, rag.BM25Okapi([rag.tokenize_for_bm25(c["text"]) for c in chunks]))
+
+        async def run_chat(query: str, history=(), top_k: int = 4):
+            async def fake_model(messages, **options):
+                yield "OK"
+
+            with patch.object(rag.rag_index, "_state", state), patch.object(rag, "stream_ollama", fake_model):
+                response = await rag.chat(rag.ChatRequest(query=query, history=list(history), top_k=top_k))
+                events = [
+                    json.loads(part.removeprefix("data: "))
+                    async for part in response.body_iterator
+                    if part.startswith("data: ")
+                ]
+                return events[0]
+
+        # 1. Follow-up after plasmid catalog lookup ("How about pTT-802?") inherits plasmid domain and hits Excel
+        plasmid_hist = [
+            rag.ChatMessage(role="user", content="Do we have plasmid pLV-701?"),
+            rag.ChatMessage(role="assistant", content="Yes, pLV-701 is in Plasmid_Bacteria_Catalog.xlsx (Box 4)."),
+        ]
+        ev_p2 = asyncio.run(run_chat("How about pTT-802?", history=plasmid_hist, top_k=3))
+        self.assertEqual(ev_p2["sources"][0]["title"], "Plasmid Database — Plasmid_Bacteria_Catalog.xlsx")
+
+        # 2. Back-reference after a protocol turn ("Do we have those cells in Cell Database?") extracts Line-A7
+        proto_hist = [
+            rag.ChatMessage(role="user", content="Give me the protocol to reactivate Line-A7 cells"),
+            rag.ChatMessage(role="assistant", content="Thaw Line-A7 cells in RPMI1640 20% FBS and culture for 2 days."),
+        ]
+        rq_back, scope_back = resolve_inventory_context(
+            "Do we have those cells in Cell Database?",
+            proto_hist,
+            chunks,
+            indexed_entities=state.inventory_entities,
+        )
+        self.assertEqual(scope_back, {"700"})
+        self.assertIn("linea7", rq_back.lower())
+        ev_back = asyncio.run(run_chat("Do we have those cells in Cell Database?", history=proto_hist, top_k=3))
+        self.assertEqual(ev_back["sources"][0]["title"], "Cell Database — Lab Cell List.xlsx")
+
+        # 3. Self-contained request ("List all cell lines in Cell Database") does NOT inject stale entities from prior turn
+        rq_list, scope_list = resolve_inventory_context(
+            "List all cell lines in Cell Database",
+            plasmid_hist,
+            chunks,
+            indexed_entities=state.inventory_entities,
+        )
+        self.assertEqual(scope_list, {"700"})
+        self.assertEqual(rq_list, "List all cell lines in Cell Database")
+
+        # 4. Protocol & solution-prep queries must NOT trigger catalog lookup
+        for proto_q in (
+            "Give me the protocol to reactivate Line-A7 infected with Virus7",
+            "How should I prepare working solutions for the chemical used for cocktail simulations?",
+            "How do I culture Line-A7 cells?",
+        ):
+            with self.subTest(proto_q=proto_q):
+                self.assertFalse(is_catalog_lookup(proto_q))
+
+        # 5. Unrelated topic switches after a plasmid/cell lookup stay completely unscoped and unaltered
+        for unrelated in (
+            "How do I export a notebook?",
+            "Please explain how to export a notebook as PDF.",
+        ):
+            with self.subTest(unrelated=unrelated):
+                rq_u, sc_u = resolve_inventory_context(
+                    unrelated, plasmid_hist, chunks, indexed_entities=state.inventory_entities
+                )
+                self.assertEqual(rq_u, unrelated)
+                self.assertIsNone(sc_u)
+                ev_u = asyncio.run(run_chat(unrelated, history=plasmid_hist, top_k=1))
+                self.assertEqual([s["title"] for s in ev_u["sources"]], ["Notebook Export Guide"])
+
+
+if __name__ == "__main__":  # pragma: no cover
+    unittest.main()
