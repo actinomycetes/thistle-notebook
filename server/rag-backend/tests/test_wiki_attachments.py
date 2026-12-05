@@ -246,7 +246,7 @@ class AttachmentTests(unittest.TestCase):
 
     def test_explicit_inventory_links_do_not_fall_back_to_other_databases(self):
         chunks = []
-        for title, page, slot in (("Alpha Database", "100", 10), ("Beta Database", "200", 20)):
+        for title, page, slot in (("Alpha Database", "100", 10), ("Alpha Database(Archive)", "200", 20)):
             chunks.extend(rag.parse_and_chunk_markdown(sync.render_markdown(
                 title, page, Wiki.base + "/display/TAG/" + title.replace(" ", "+"),
                 "Inventory catalogue", scopes=(page,),
@@ -264,6 +264,12 @@ class AttachmentTests(unittest.TestCase):
             (" at https://example.invalid/wiki/pages/100 and https://example.invalid/wiki/pages/999", []),
             (" at /display/TAG/Alpha+Database", [10]),
             (" at [the source](https://example.invalid/wiki/display/TAG/Alpha%20Database#notes)", [10]),
+            (" at /display/TAG/Alpha+Database(Archive)", [20]),
+            (" at /display/TAG/Alpha+Database%28Archive%29", [20]),
+            (" at [the archive](https://example.invalid/wiki/display/TAG/Alpha+Database(Archive))", [20]),
+            (" at [/display/TAG/Alpha+Database(Archive)](/display/TAG/Alpha+Database(Archive))", [20]),
+            (" at /display/TAG/Alpha+Database(Deleted)", []),
+            (" at [the deleted page](/display/TAG/Alpha+Database(Deleted))", []),
             (" at /display/TAG/Missing+Database", []),
             (" at /display/OTHER/Alpha+Database", []),
             (" at https://other.invalid/wiki/display/TAG/Alpha+Database", []),
