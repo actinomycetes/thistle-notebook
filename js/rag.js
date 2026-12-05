@@ -3,7 +3,7 @@
 // renders cited Markdown safely via js/md.js, respects notebook privacy (On-campus only),
 // and inserts answers through the signed ELN workflow or active Lab note rich editor.
 
-import { PAT_PILOT, exchangeWikiPat, pilotRequest, preparePatFields } from '../mobile/js/wiki-pat-pilot.js';
+import { PAT_PILOT, PAT_PILOT_REQUESTED, exchangeWikiPat, pilotRequest, preparePatFields } from '../mobile/js/wiki-pat-pilot.js';
 
 export const DEFAULT_RAG_URL = 'https://lab-wiki-rag.tagawa-lab.org';
 const CFG_KEY = 'tn.wikiRag';
@@ -67,7 +67,7 @@ export function sessionToHistory(session, maxMessages = 10) {
 
 function loadSessionsForNotebook(nbId) {
   const key = sessionsStorageKey(nbId);
-  if (key && !PAT_PILOT) {
+  if (key && !PAT_PILOT_REQUESTED) {
     try {
       const raw = JSON.parse(localStorage.getItem(key) || 'null');
       if (raw && Array.isArray(raw.sessions) && raw.sessions.length) {
@@ -107,7 +107,7 @@ function loadSessionsForNotebook(nbId) {
 
 function saveSessionsForNotebook(nbId, store) {
   const key = sessionsStorageKey(nbId);
-  if (!key || PAT_PILOT) return;
+  if (!key || PAT_PILOT_REQUESTED) return;
   const ordered = [...store.sessions].sort((a, b) => (b.updated || 0) - (a.updated || 0));
   if (ordered.length > MAX_SESSIONS) {
     const kept = ordered.slice(0, MAX_SESSIONS);
@@ -240,7 +240,7 @@ function loadConfig() {
 }
 
 function saveConfig(cfg) {
-  if (PAT_PILOT) return;
+  if (PAT_PILOT_REQUESTED) return;
   const { token, ...rest } = cfg;
   try { localStorage.setItem(CFG_KEY, JSON.stringify(rest)); } catch { /* ignore */ }
   try {
@@ -406,8 +406,8 @@ export function createWikiRag(ctx) {
     return { open() {}, close() {}, toggle() {}, isOpen: () => false, refreshPrivacy() {}, onNotebookChange() {}, clearNotebook() {}, checkHealth: async () => false };
   }
 
-  let cfg = PAT_PILOT ? { serverUrl: location.origin, token: '', provider: 'local', model: '' } : loadConfig();
-  if (PAT_PILOT) {
+  let cfg = PAT_PILOT_REQUESTED ? { serverUrl: location.origin, token: '', provider: 'local', model: '' } : loadConfig();
+  if (PAT_PILOT_REQUESTED) {
     preparePatFields(cfgToken, cfgRemember, cfgProvider, cfgSaveBtn);
     cfgUrl.readOnly = true;
   }
@@ -585,7 +585,7 @@ export function createWikiRag(ctx) {
 
   function populateSettings() {
     cfgUrl.value = cfg.serverUrl;
-    cfgToken.value = PAT_PILOT ? '' : cfg.token;
+    cfgToken.value = PAT_PILOT_REQUESTED ? '' : cfg.token;
     cfgRemember.checked = !!cfg.rememberToken;
     cfgProvider.value = cfg.provider === 'elm' ? 'elm' : 'local';
     updateElmNote();
@@ -599,7 +599,7 @@ export function createWikiRag(ctx) {
 
   function syncStreamingUi() {
     const active = isCurrentBusy();
-    const locked = PAT_PILOT && !cfg.token;
+    const locked = PAT_PILOT_REQUESTED && !cfg.token;
     submitBtn.disabled = active || locked;
     stopBtn.hidden = !active;
     inputEl.disabled = active || locked;
@@ -644,9 +644,9 @@ export function createWikiRag(ctx) {
   async function checkHealth(quiet = false, poll = false) {
     clearTimeout(healthTimer);
     const request = ++healthRequest;
-    const norm = PAT_PILOT ? { ok: true, url: location.origin } : normalizeServerUrl(cfg.serverUrl);
-    if (PAT_PILOT && !cfg.token) {
-      setStatus('Wiki PAT required', 'err');
+    const norm = PAT_PILOT_REQUESTED ? { ok: true, url: location.origin } : normalizeServerUrl(cfg.serverUrl);
+    if (PAT_PILOT_REQUESTED && !cfg.token) {
+      setStatus(PAT_PILOT ? 'Wiki PAT required' : 'Local pilot only', 'err');
       syncStreamingUi();
       return false;
     }
@@ -661,7 +661,7 @@ export function createWikiRag(ctx) {
       const res = await fetch(`${norm.url}/api/health`, { method: 'GET', headers });
       if (request !== healthRequest) return false;
       if (!res.ok) {
-        if (PAT_PILOT && res.status === 401) {
+        if (PAT_PILOT_REQUESTED && res.status === 401) {
           expirePatSession();
           return false;
         }
@@ -703,7 +703,7 @@ export function createWikiRag(ctx) {
   function expirePatSession() {
     cfg.token = '';
     settingsPanel.hidden = false;
-    setStatus('Wiki PAT required', 'err');
+    setStatus(PAT_PILOT ? 'Wiki PAT required' : 'Local pilot only', 'err');
     syncStreamingUi();
   }
 
@@ -1025,7 +1025,7 @@ export function createWikiRag(ctx) {
     }
     storesByNb.delete(id);
     const key = sessionsStorageKey(id);
-    if (key && !PAT_PILOT) {
+    if (key && !PAT_PILOT_REQUESTED) {
       try { localStorage.removeItem(key); } catch { /* ignore */ }
     }
     syncStreamingUi();
@@ -1087,7 +1087,7 @@ export function createWikiRag(ctx) {
     if (!query || !originNbId || inFlightByNb.has(originNbId)) return;
 
     const elmKey = String(elmApiKey?.() || '').trim();
-    const check = PAT_PILOT ? pilotRequest(cfg.token) : validateRagRequest({
+    const check = PAT_PILOT_REQUESTED ? pilotRequest(cfg.token) : validateRagRequest({
       serverUrl: cfg.serverUrl,
       token: cfg.token,
       provider: cfg.provider,
@@ -1213,7 +1213,7 @@ export function createWikiRag(ctx) {
       });
 
       if (!res.ok) {
-        if (PAT_PILOT && res.status === 401) expirePatSession();
+        if (PAT_PILOT_REQUESTED && res.status === 401) expirePatSession();
         let detail = `HTTP ${res.status}`;
         try {
           const errJson = await res.json();
@@ -1316,7 +1316,8 @@ export function createWikiRag(ctx) {
   deleteChatBtn?.addEventListener('click', deleteCurrentChat);
 
   cfgSaveBtn.addEventListener('click', async () => {
-    if (PAT_PILOT) {
+    if (PAT_PILOT_REQUESTED) {
+      if (!PAT_PILOT) return;
       const pat = cfgToken.value;
       cfgToken.value = '';
       cfgSaveBtn.disabled = true;

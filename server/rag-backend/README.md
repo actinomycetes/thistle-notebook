@@ -15,6 +15,8 @@ Open the [desktop pilot](http://127.0.0.1:8766/?wiki-pat-pilot=1) or the [mobile
 
 The **How to create a wiki PAT** help in both frontends opens Edinburgh's wiki and shows the steps under **Settings → Personal access tokens**. Copy the token before closing the creation dialog and use it only in the PAT field.
 
+The pilot accepts PATs only on HTTP or HTTPS origins at `127.0.0.1` or `localhost`. Hosted copies show instructions for opening the local pilot. From the repository root, run `npm run test:wiki-pat-pilot` with Playwright and Chromium installed. Set `PAT_PILOT_TEST_PYTHON` to the interpreter with the backend dependencies if it differs from `python3`. The test starts a temporary service that verifies synthetic PATs.
+
 ## Architecture
 
 - **`sync_wiki.py`** — Exports Confluence wiki pages (via an authenticated browser session saved in `auth_state.json`), linearizes HTML tables into self-contained `- **Column**: Value | ...` records so plasmid/cell-line rows stay paired with their headers across chunks, writes Markdown with frontmatter under `wiki_export/`, and triggers `POST /api/reindex`.

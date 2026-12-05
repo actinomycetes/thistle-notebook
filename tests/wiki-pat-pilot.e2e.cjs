@@ -67,6 +67,51 @@ async function checkFrontend(browser, origin, mobile) {
   }
 }
 
+async function checkHostedFrontend(browser, origin, mobile) {
+  const hosted = 'https://wiki-pat-test.invalid';
+  const context = await browser.newContext(mobile ? devices['iPhone 13'] : {});
+  try {
+    const apiRequests = [];
+    await context.addInitScript(() => {
+      sessionStorage.setItem('tn.wikiRagToken', 'existing-shared-token');
+    });
+    await context.route(`${hosted}/**`, async route => {
+      const url = new URL(route.request().url());
+      if (url.pathname.startsWith('/api/')) {
+        apiRequests.push(url.pathname);
+        await route.abort();
+      } else {
+        await route.fulfill({ response: await route.fetch({ url: origin + url.pathname + url.search }) });
+      }
+    });
+    const page = await context.newPage();
+    await page.goto(`${hosted}${mobile ? '/mobile/' : '/'}?wiki-pat-pilot=1`);
+    await page.click(mobile ? '#btnTopSettings' : '#btnWikiRag');
+    const input = page.locator(mobile ? '#cfgToken' : '#ragCfgToken');
+    assert.equal(await input.isVisible(), false);
+    assert.equal(await input.isDisabled(), true);
+    assert.equal(await input.inputValue(), '');
+    assert.equal(await page.locator(mobile ? '#chatInput' : '#wikiRagInput').isDisabled(), true);
+    const settings = page.locator(mobile ? '#settingsSheetOverlay' : '#wikiRagSettings');
+    await settings.getByText('Open the local PAT pilot at localhost or 127.0.0.1 on the machine running it.',
+      { exact: true }).waitFor({ state: 'visible' });
+    const rejected = await page.evaluate(async () => {
+      const pilot = await import('/mobile/js/wiki-pat-pilot.js');
+      try {
+        await pilot.exchangeWikiPat('synthetic-valid-pat');
+        return false;
+      } catch (error) {
+        return !pilot.PAT_PILOT && error.message === pilot.LOCAL_PILOT_INSTRUCTION;
+      }
+    });
+    assert.equal(rejected, true);
+    assert.deepEqual(apiRequests, []);
+    console.log(`PASS ${mobile ? 'mobile' : 'desktop'} hosted page shows guidance and sends no PAT or API request`);
+  } finally {
+    await context.close();
+  }
+}
+
 async function main() {
   const server = spawn(process.env.PAT_PILOT_TEST_PYTHON || 'python3', ['-c', serverCode], { cwd: backend });
   let browser;
@@ -86,6 +131,8 @@ async function main() {
     browser = await chromium.launch();
     await checkFrontend(browser, origin, false);
     await checkFrontend(browser, origin, true);
+    await checkHostedFrontend(browser, origin, false);
+    await checkHostedFrontend(browser, origin, true);
   } finally {
     clearTimeout(startupTimer);
     await browser?.close();
