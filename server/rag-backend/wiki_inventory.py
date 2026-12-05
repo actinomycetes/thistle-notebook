@@ -41,11 +41,11 @@ _FOLLOWUP_INVENTORY_CUE = re.compile(
     re.I,
 )
 _EXPLICIT_CONTINUATION = re.compile(
-    r"^\s*(?:what|how)\s+about\b|\b(?:the\s+same\b|only\s+(?:want|show|the)\b|without\s+any\b)",
+    r"^\s*(?:what|how)\s+about\b|\bthe\s+same\b",
     re.I,
 )
 _LOOSE_FOLLOWUP_ELLIPSIS = re.compile(
-    r"^\s*(?:and|also)\b|\b(?:without\b|those\b|them\b)|\b(?:the\s+(?:\w+\s+)?one|ones)\b(?!\s+[a-z])",
+    r"^\s*(?:and|also)\b|\b(?:those|them)\b|\b(?:the\s+(?:\w+\s+)?one|ones)\b(?!\s+[a-z])",
     re.I,
 )
 _SELF_CONTAINED_QUESTION = re.compile(
@@ -115,9 +115,11 @@ def _history_user_turns(history):
     return turns
 
 
-def _is_inventory_followup(raw):
-    """Return True only when `raw` looks like an inventory/stock follow-up, not a topic change."""
+def _is_inventory_followup(raw, prior_entities=()):
+    """Return True only when `raw` genuinely continues an earlier inventory lookup."""
     if LOOKUP.search(raw) or ITEM_ID.search(raw) or _FOLLOWUP_INVENTORY_CUE.search(raw) or _EXPLICIT_CONTINUATION.search(raw):
+        return True
+    if prior_entities and set(_query_entity_keys(raw)).intersection(prior_entities):
         return True
     if _SELF_CONTAINED_QUESTION.search(raw):
         return False
@@ -130,33 +132,39 @@ def _is_inventory_followup(raw):
 def resolve_inventory_context(query, history=(), chunks=()):
     """Resolve retrieval query and applicable inventory scope once for both search and storage grids.
 
+    - Determines inventory/follow-up intent BEFORE rewriting or stripping negation tails so
+      independent questions keep their full original search text.
     - Preserves explicit scope changes and explicit unresolved links on the current turn.
     - Inherits explicit database scope across genuine inventory follow-ups (including repeated IDs
       and follow-ups without an ID).
-    - Leaves self-contained topic changes untouched.
     """
     raw = str(query or "").strip()
     if not raw:
         return raw, None
 
-    cleaned = _strip_negation_for_search(raw)
     has_explicit_link = bool(PAGE_LINK_ID.search(raw) or DISPLAY_LINK.search(raw))
     current_scope = inventory_scope(raw, chunks) if chunks else None
+    current_is_direct_inventory = bool(
+        has_explicit_link or current_scope is not None or LOOKUP.search(raw) or ITEM_ID.search(raw)
+    )
+
     if has_explicit_link or current_scope is not None:
-        return cleaned, current_scope
+        return _strip_negation_for_search(raw), current_scope
 
     prior_users = _history_user_turns(history)
-    if not prior_users or not _is_inventory_followup(raw):
-        return cleaned, None
+    if not prior_users:
+        return (_strip_negation_for_search(raw) if current_is_direct_inventory else raw), None
 
     saw_prior_inventory = False
     nearest_prior = ""
     inherited_scope = None
+    prior_entities = set()
     for prior in reversed(prior_users):
         prior_scope = inventory_scope(prior, chunks) if chunks else None
         prior_is_inv = bool(LOOKUP.search(prior) or ITEM_ID.search(prior) or prior_scope is not None)
         if not prior_is_inv and not _is_inventory_followup(prior):
             break
+        prior_entities.update(_query_entity_keys(prior))
         if prior_is_inv:
             saw_prior_inventory = True
             if not nearest_prior:
@@ -166,8 +174,11 @@ def resolve_inventory_context(query, history=(), chunks=()):
         elif not nearest_prior:
             nearest_prior = prior
 
-    if not saw_prior_inventory:
-        return cleaned, None
+    if not saw_prior_inventory or not _is_inventory_followup(raw, prior_entities):
+        return (_strip_negation_for_search(raw) if current_is_direct_inventory else raw), None
+
+    # Confirmed inventory follow-up: now safe to strip biological exclusion tails for retrieval.
+    cleaned = _strip_negation_for_search(raw)
 
     # Allow a follow-up that names a sibling/child inventory page without repeating "database"
     # (e.g. "Show the entry for Marigold in Blue cabinet") to override the prior scope.
@@ -180,9 +191,9 @@ def resolve_inventory_context(query, history=(), chunks=()):
 
     extra_entities = ""
     if not _query_entity_keys(cleaned):
-        prior_entities = _query_entity_keys(nearest_prior)
-        if prior_entities:
-            extra_entities = " " + " ".join(prior_entities[:4])
+        nearest_entities = _query_entity_keys(nearest_prior)
+        if nearest_entities:
+            extra_entities = " " + " ".join(nearest_entities[:4])
     retrieval_query = f"{cleaned}{extra_entities} database stock storage location".strip()
     return retrieval_query, effective_scope
 

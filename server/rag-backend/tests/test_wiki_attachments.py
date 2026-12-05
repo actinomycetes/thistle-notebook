@@ -682,7 +682,7 @@ class AttachmentTests(unittest.TestCase):
             "title": "Notebook Export Guide",
             "url": f"{Wiki.base}/pages/viewpage.action?pageId=300",
             "section": "Overview",
-            "text": "How to export a notebook as a .tnote file or Word document.",
+            "text": "How to export a notebook as a .tnote file or Word document, including exporting without any attachments.",
         })
 
         state = rag.IndexState(chunks, None, rag.BM25Okapi([rag.tokenize_for_bm25(c["text"]) for c in chunks]))
@@ -729,10 +729,12 @@ class AttachmentTests(unittest.TestCase):
         self.assertTrue(any("Alpha Database" in t for t in no_id_titles))
         self.assertFalse(any("Beta Database" in t for t in no_id_titles))
 
-        # 4. Self-contained topic changes (including quantifiers like "one notebook") do NOT inject stock terms, inherit scope, or emit grids
+        # 4. Self-contained topic changes (including quantifiers and "without any ..." clauses) keep full text, stay unscoped, and pick the export guide at top_k=1
         for topic_q in (
             "How do I export a notebook?",
             "How do I export one notebook?",
+            "How do I export a notebook without any attachments?",
+            "Export a notebook without any attachments",
             "Export one notebook",
             "Describe notebook export",
         ):
@@ -744,7 +746,11 @@ class AttachmentTests(unittest.TestCase):
                 self.assertNotIn("inventory_boxes", ev_topic)
                 self.assertEqual([s["title"] for s in ev_topic["sources"]], ["Notebook Export Guide"])
 
-        # 5. Abbreviated inventory follow-up still inherits stock context and scope
-        rq_short, scope_short = resolve_inventory_context("What about BCBL1?", history, chunks)
-        self.assertIn("stock", rq_short.lower())
-        self.assertEqual(scope_short, {"100"})
+        # 5. Abbreviated inventory follow-ups still inherit stock context, scope, and top Alpha source
+        for short_q in ("What about BCBL1?", "BCBL1?"):
+            with self.subTest(short_q=short_q):
+                rq_short, scope_short = resolve_inventory_context(short_q, history, chunks)
+                self.assertIn("stock", rq_short.lower())
+                self.assertEqual(scope_short, {"100"})
+                ev_short = asyncio.run(run_chat(short_q, top_k=1))
+                self.assertEqual([s["title"] for s in ev_short["sources"]], ["Alpha Database stock"])
