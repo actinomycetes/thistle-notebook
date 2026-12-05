@@ -7,7 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote_plus, urlparse
 
 try:
     from docx import Document
@@ -282,6 +282,49 @@ class AttachmentTests(unittest.TestCase):
                     [rag.tokenize_for_bm25(chunk["text"]) for chunk in chunks]))
                 results = asyncio.run(index.search(query))
                 self.assertEqual([slot for box in boxes_for_query(query, results) for slot in box["slots"]], expected)
+
+    def test_display_url_punctuation_preserves_the_full_inventory_title(self):
+        chunks = []
+        titles = [
+            ("Parts Database", 10),
+            ("Parts Database's Archive", 20),
+            ("Parts Database's:Archive;version=3,final!", 30),
+            ("Parts Database)Archive", 40),
+        ]
+        root = Wiki.base + "/display/TAG/"
+        for title, slot in titles:
+            page = str(slot)
+            chunks.extend(rag.parse_and_chunk_markdown(sync.render_markdown(
+                title, page, root + quote_plus(title), "Inventory catalogue", scopes=(page,),
+            )))
+            chunks.extend(rag.parse_and_chunk_markdown(sync.render_markdown(
+                "Fixtures", f"attachment-{page}", f"{Wiki.base}/fixture/{page}",
+                f"## Inventory locations · Worksheet Fixtures\n\n"
+                f"Item C9001 | Worksheet row 2 | Batch 2025-12-01 | Locations: RZ3_L05_{slot}",
+                parent_id=page, scopes=(page,),
+            )))
+        index = rag.HybridIndex()
+        index._state = rag.IndexState(chunks, None, rag.BM25Okapi(
+            [rag.tokenize_for_bm25(chunk["text"]) for chunk in chunks]))
+        cases = [
+            (root + quote_plus(title, safe="':;=,!)"), [slot]) for title, slot in titles
+        ] + [
+            (root + quote_plus(title), [slot]) for title, slot in titles
+        ] + [
+            (f"[link]({root}Parts+Database's+Archive)", [20]),
+            (f"'{root}Parts+Database's+Archive',", [20]),
+            (f"[link](<{root}Parts+Database)Archive>)", [40]),
+            (root + "Parts+Database's+Missing", []),
+            (root + "Parts+Database%27s+Missing", []),
+            (root + "Parts+Database)Missing", []),
+            (f"[link]({root}Parts+Database's+Missing)", []),
+        ]
+        for target, expected in cases:
+            with self.subTest(target=target):
+                query = "Find C9001 at " + target
+                for results in (chunks, asyncio.run(index.search(query))):
+                    self.assertEqual([slot for box in boxes_for_query(query, results) for slot in box["slots"]],
+                                     expected)
 
     def test_word_and_powerpoint_text_and_tables(self):
         doc = Document()

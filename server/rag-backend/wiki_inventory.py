@@ -12,7 +12,7 @@ LOOKUP = re.compile(
 )
 PAGE_LINK_ID = re.compile(r"(?:/pages/|[?&]pageId=)(\d+)\b", re.I)
 DISPLAY_LINK = re.compile(
-    r"""https?://[^\s<>\[\]"']+|(?<![\w:/])/(?:[^\s<>\[\]"']*/)?display/[^\s<>\[\]"']+""", re.I,
+    r"""https?://[^\s<>\[\]"`]+|(?<![\w:/])/(?:[^\s<>\[\]"`]*/)?display/[^\s<>\[\]"`]+""", re.I,
 )
 DISPLAY_PATH = re.compile(r"(?:^|/)display/([^/]+)/([^/]+)/?$")
 ITEM_ID = re.compile(r"\bC\d{4,}\b", re.I)
@@ -110,23 +110,30 @@ def _display_key(url):
     return None
 
 
-def _link_target(token):
-    """Keep parentheses in the URL and stop before an outer closing delimiter."""
-    depth = 0
-    for index, char in enumerate(token):
-        if char == "(":
-            depth += 1
-        elif char == ")":
-            if depth == 0:
-                return token[:index]
-            depth -= 1
+def _link_target(query, match):
+    """Preserve path punctuation inside a URL and strip a matching outer delimiter."""
+    token = match.group()
+    opener = query[match.start() - 1] if match.start() else ""
+    if opener == "(":
+        depth = 0
+        for index, char in enumerate(token):
+            if char == "(":
+                depth += 1
+            elif char == ")":
+                if depth == 0:
+                    return token[:index]
+                depth -= 1
+    elif opener == "'":
+        closer = token.rfind("'")
+        if closer >= 0 and re.fullmatch(r"[,.;:!?)]*", token[closer + 1:]):
+            return token[:closer]
     return token
 
 
 def inventory_scope(query, chunks):
     """Return matched pages, an empty set for unresolved links, or None for unscoped searches."""
     linked = set(PAGE_LINK_ID.findall(query))
-    displays = {key for match in DISPLAY_LINK.finditer(query) if (key := _display_key(_link_target(match.group())))}
+    displays = {key for match in DISPLAY_LINK.finditer(query) if (key := _display_key(_link_target(query, match)))}
     if not linked and not displays and not (LOOKUP.search(query) or ITEM_ID.search(query)):
         return None
     words = " " + " ".join(re.findall(r"\w+", query.casefold())) + " "
