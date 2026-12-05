@@ -49,7 +49,7 @@ _LOOSE_FOLLOWUP_ELLIPSIS = re.compile(
     re.I,
 )
 _SELF_CONTAINED_QUESTION = re.compile(
-    r"^\s*(?:how\s+(?:do|to|can|should)|why\b|explain\b|describe\b|can\s+you\s+explain\b)",
+    r"^\s*(?:(?:please|could\s+you|can\s+you)\s+)*(?:how\s+(?:do|to|can|should)|why\b|explain\b|describe\b)",
     re.I,
 )
 _BIO_ID_SHAPE = re.compile(r"\d|[-_]|[A-Z]{2,}")
@@ -84,6 +84,41 @@ def _query_entity_keys(query):
             seen.add(compact)
             keys.append(compact)
     return keys
+
+
+def _indexed_inventory_values(chunks):
+    """Collect normalized cell values and explicit item IDs present in indexed inventory chunks."""
+    values = set()
+    for chunk in chunks or ():
+        if not chunk.get("inventory_scopes"):
+            continue
+        text = chunk.get("text") or ""
+        for match in ITEM_ID.finditer(text):
+            values.add(_compact_id(match.group()))
+        for match in _CELL_VALUE.finditer(text):
+            val = _compact_id(match.group(1))
+            if len(val) >= 3 and not val.isdigit():
+                values.add(val)
+    return values
+
+
+def _grounded_inventory_entities(text, indexed_values=None):
+    """Return entity keys from `text` grounded in actual item IDs or indexed inventory records."""
+    entities = set()
+    for match in ITEM_ID.finditer(text or ""):
+        entities.add(_compact_id(match.group()))
+    if indexed_values:
+        for key in _query_entity_keys(text):
+            if key in indexed_values:
+                entities.add(key)
+    else:
+        for token in re.findall(r"[A-Za-z0-9][A-Za-z0-9._-]*", text or ""):
+            clean = token.strip("._-")
+            if clean and _BIO_ID_SHAPE.search(clean):
+                compact = _compact_id(clean)
+                if len(compact) >= 3 and not compact.isdigit() and compact not in _QUERY_STOPWORDS:
+                    entities.add(compact)
+    return entities
 
 
 def _chunk_has_exact_cell_match(text, entity_keys):
@@ -155,6 +190,7 @@ def resolve_inventory_context(query, history=(), chunks=()):
     if not prior_users:
         return (_strip_negation_for_search(raw) if current_is_direct_inventory else raw), None
 
+    indexed_values = _indexed_inventory_values(chunks) if chunks else None
     saw_prior_inventory = False
     nearest_prior = ""
     inherited_scope = None
@@ -164,7 +200,7 @@ def resolve_inventory_context(query, history=(), chunks=()):
         prior_is_inv = bool(LOOKUP.search(prior) or ITEM_ID.search(prior) or prior_scope is not None)
         if not prior_is_inv and not _is_inventory_followup(prior):
             break
-        prior_entities.update(_query_entity_keys(prior))
+        prior_entities.update(_grounded_inventory_entities(prior, indexed_values))
         if prior_is_inv:
             saw_prior_inventory = True
             if not nearest_prior:
@@ -191,7 +227,7 @@ def resolve_inventory_context(query, history=(), chunks=()):
 
     extra_entities = ""
     if not _query_entity_keys(cleaned):
-        nearest_entities = _query_entity_keys(nearest_prior)
+        nearest_entities = sorted(_grounded_inventory_entities(nearest_prior, indexed_values))
         if nearest_entities:
             extra_entities = " " + " ".join(nearest_entities[:4])
     retrieval_query = f"{cleaned}{extra_entities} database stock storage location".strip()

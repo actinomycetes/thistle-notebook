@@ -691,12 +691,14 @@ class AttachmentTests(unittest.TestCase):
             rag.ChatMessage(role="assistant", content="C9001 is stored in Alpha Database at RZ3_L05_10."),
         ]
 
-        async def run_chat(query, top_k=6):
+        async def run_chat(query, top_k=6, chat_history=None):
             async def model(messages, **options):
                 yield "OK"
 
             with patch.object(rag.rag_index, "_state", state), patch.object(rag, "stream_ollama", model):
-                response = await rag.chat(rag.ChatRequest(query=query, history=history, top_k=top_k))
+                response = await rag.chat(
+                    rag.ChatRequest(query=query, history=history if chat_history is None else chat_history, top_k=top_k)
+                )
                 events = [
                     json.loads(part.removeprefix("data: "))
                     async for part in response.body_iterator
@@ -754,3 +756,29 @@ class AttachmentTests(unittest.TestCase):
                 self.assertEqual(scope_short, {"100"})
                 ev_short = asyncio.run(run_chat(short_q, top_k=1))
                 self.assertEqual([s["title"] for s in ev_short["sources"]], ["Alpha Database stock"])
+
+        # 6. Paired histories with ordinary shared words ("Please") must NOT trigger false continuation,
+        #    while repeating an actual indexed inventory entity name ("BCBL-1") DOES inherit scope.
+        polite_history = [
+            rag.ChatMessage(role="user", content="Please find C9001 in Alpha Database"),
+            rag.ChatMessage(role="assistant", content="C9001 is stored in Alpha Database at RZ3_L05_10."),
+        ]
+        polite_export = "Please explain how to export a notebook without any attachments."
+        for label, hist in (("plain", history), ("shared_word_please", polite_history)):
+            with self.subTest(case=label):
+                rq_p, scope_p = resolve_inventory_context(polite_export, hist, chunks)
+                self.assertEqual(rq_p, polite_export)
+                self.assertIsNone(scope_p)
+                ev_p = asyncio.run(run_chat(polite_export, top_k=1, chat_history=hist))
+                self.assertNotIn("inventory_boxes", ev_p)
+                self.assertEqual([s["title"] for s in ev_p["sources"]], ["Notebook Export Guide"])
+
+        named_history = [
+            rag.ChatMessage(role="user", content="Please find BCBL-1 in Alpha Database"),
+            rag.ChatMessage(role="assistant", content="BCBL-1 is in Alpha Database at RZ3_L05_10."),
+        ]
+        rq_named, scope_named = resolve_inventory_context("Please tell me more about BCBL1", named_history, chunks)
+        self.assertIn("stock", rq_named.lower())
+        self.assertEqual(scope_named, {"100"})
+        ev_named = asyncio.run(run_chat("Please tell me more about BCBL1", top_k=1, chat_history=named_history))
+        self.assertEqual([s["title"] for s in ev_named["sources"]], ["Alpha Database stock"])
