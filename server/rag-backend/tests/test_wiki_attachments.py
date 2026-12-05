@@ -25,7 +25,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import rag_server as rag
 import sync_wiki as sync
 from wiki_attachments import extract_sections
-from wiki_inventory import boxes_for_query, inventory_hits, inventory_scopes
+from wiki_inventory import boxes_for_query, build_retrieval_query, inventory_hits, inventory_scopes, resolve_inventory_context
 
 
 def saved(document):
@@ -552,3 +552,268 @@ class AttachmentTests(unittest.TestCase):
         self.assertIn("Paragraph 0:", text)
         self.assertIn("Truncated at 1,200 characters", text)
         self.assertLess(len(text), 1500)
+
+    def test_bm25_matches_hyphenated_and_compact_biological_ids(self):
+        self.assertIn("bcbl1", rag.tokenize_for_bm25("BCBL-1"))
+        self.assertIn("bcbl-1", rag.tokenize_for_bm25("BCBL-1"))
+        self.assertIn("hhv6a", rag.tokenize_for_bm25("HHV-6A"))
+        self.assertIn("plv123", rag.tokenize_for_bm25("pLV-123"))
+
+    def test_parental_exact_cell_match_not_crowded_out_by_derivatives(self):
+        parental_chunk = {
+            "title": "Cell Database — Tagawa Lab Cell List.xlsx",
+            "url": f"{Wiki.base}/pages/viewpage.action?pageId=719724497",
+            "section": "Worksheet Cell_List",
+            "inventory_scopes": "719724497",
+            "source_id": "719724499",
+            "parent_id": "719724497",
+            "text": (
+                "# Cell Database — Worksheet Cell_List\n"
+                "Row 83 | A (ID): C0082 | B (Name): HEK293T | D (Stored locations): RZ4-L05-10\n"
+                "Row 84 | A (ID): C0083 | B (Name): BCBL-1 | C (Description): Parental KSHV+ PEL line | D (Stored locations): RZ4-L05-20"
+            ),
+        }
+        derivative_chunks = [
+            {
+                "title": "Cell Database — Tagawa Lab Cell List.xlsx",
+                "url": f"{Wiki.base}/pages/viewpage.action?pageId=719724497",
+                "section": "Worksheet Cell_List",
+                "inventory_scopes": "719724497",
+                "source_id": "719724499",
+                "parent_id": "719724497",
+                "text": "\n".join(
+                    f"Row {100 + g * 5 + k} | A (ID): C01{g}{k} | B (Name): BCBL1_S{g}_circ{k} -10Bld | "
+                    f"C (Description): BCBL1 overexpression line | D (Stored locations): RZ4-L07-{10 + k}"
+                    for k in range(5)
+                ),
+            }
+            for g in range(4)
+        ]
+        overexpr_note = {
+            "title": "2026-09-21 circ12 overexpression LV",
+            "url": f"{Wiki.base}/pages/viewpage.action?pageId=823758450",
+            "section": "Notes",
+            "text": "BCBL1 cells transduced with overexpressed genes and empty overexpression vector.",
+        }
+        chunks = [*derivative_chunks, parental_chunk, overexpr_note]
+        index = rag.HybridIndex()
+        index._state = rag.IndexState(
+            chunks, None, rag.BM25Okapi([rag.tokenize_for_bm25(c["text"]) for c in chunks])
+        )
+
+        # Direct stock query (including plural "stocks") must include parental C0083
+        hits = asyncio.run(index.search("Where are our stocks stored for BCBL-1 cells", top_k=3))
+        self.assertIn(parental_chunk, hits)
+        self.assertEqual(hits[0], parental_chunk)
+
+        # Follow-up negation query ("raw BCBL1 without any over expressed genes") must rescue C0083
+        history = [{"role": "user", "content": "Where are our stocks stored for BCBL-1 cells"}]
+        rq = build_retrieval_query("I only want raw BCBL1 without any over expressed genes", history)
+        self.assertNotIn("expressed", rq.lower())
+        hits2 = asyncio.run(index.search(rq, top_k=3))
+        self.assertIn(parental_chunk, hits2)
+        self.assertEqual(hits2[0], parental_chunk)
+
+    def test_followup_inventory_query_preserves_database_scope(self):
+        cell_db = {
+            "title": "Cell Database — Tagawa Lab Cell List.xlsx",
+            "url": f"{Wiki.base}/pages/viewpage.action?pageId=719724497",
+            "section": "Worksheet Cell_List",
+            "inventory_scopes": "719724497",
+            "source_id": "719724499",
+            "parent_id": "719724497",
+            "text": "Row 84 | A (ID): C0083 | B (Name): BCBL-1 | D (Stored locations): RZ4-L05-20",
+        }
+        pheno_xls = {
+            "title": "2025-06-25 Infecting BCBL1 cells — pheno analyse.xlsx",
+            "url": f"{Wiki.base}/pages/viewpage.action?pageId=716707430",
+            "section": "Worksheet measure 1",
+            "text": "Entry of BCBL1 cell lines assay plate measure 1 row 1 BCBL1 cell lines BCBL1 cell lines",
+        }
+        chunks = [pheno_xls, cell_db]
+        index = rag.HybridIndex()
+        index._state = rag.IndexState(
+            chunks, None, rag.BM25Okapi([rag.tokenize_for_bm25(c["text"]) for c in chunks])
+        )
+        history = [
+            {"role": "user", "content": "Where are our stocks stored for SupT1-HHV6A"},
+            {"role": "assistant", "content": "Stored in RZ4-L07-84."},
+        ]
+        rq = build_retrieval_query("Show the entry of BCBL1 cell lines", history)
+        self.assertIn("stock", rq.lower())
+        hits = asyncio.run(index.search(rq, top_k=2))
+        self.assertEqual(hits[0], cell_db)
+
+    def test_elm_rejects_non_ascii_api_key_cleanly(self):
+        from fastapi import HTTPException
+
+        req = rag.ChatRequest(
+            query="Where is C0083?",
+            provider="elm",
+            model="Qwen/Qwen3.5-397B-A17B-FP8",
+            elm_api_key="copied text \u00b7 middle dot",
+        )
+        with self.assertRaises(HTTPException) as ctx:
+            asyncio.run(rag.chat(req))
+        self.assertEqual(ctx.exception.status_code, 400)
+        self.assertIn("ASCII", ctx.exception.detail)
+
+    def test_followup_inherits_explicit_scope_for_sources_and_grids_and_preserves_topic_switches(self):
+        chunks = []
+        for title, page, slot, line_name in (
+            ("Alpha Database", "100", 10, "BCBL-1"),
+            ("Beta Database", "200", 20, "BCBL-1"),
+        ):
+            chunks.extend(rag.parse_and_chunk_markdown(sync.render_markdown(
+                title, page, f"{Wiki.base}/display/TAG/{title.replace(' ', '+')}",
+                "Inventory catalogue", scopes=(page,),
+            )))
+            chunks.extend(rag.parse_and_chunk_markdown(sync.render_markdown(
+                f"{title} stock", f"attachment-{page}", f"{Wiki.base}/pages/viewpage.action?pageId={page}",
+                (
+                    f"## Worksheet Cell_List\n\n"
+                    f"Row 2 | A (ID): C9001 | B (Name): {line_name} | C (Document format): PDF | D (Stored locations): RZ3_L05_{slot}\n"
+                    f"Row 3 | A (ID): C9002 | B (Name): Marigold | C (Document format): PDF | D (Stored locations): RZ3_L05_{slot + 1}\n\n"
+                    f"## Inventory locations · Worksheet Cell_List\n\n"
+                    f"Item C9001 | Worksheet row 2 | Batch 2025-12-01 | Locations: RZ3_L05_{slot}"
+                ),
+                parent_id=page, scopes=(page,),
+            )))
+        chunks.append({
+            "title": "Notebook Export Guide",
+            "url": f"{Wiki.base}/pages/viewpage.action?pageId=300",
+            "section": "Overview",
+            "text": "How to export a notebook as a .tnote file, PDF, or Word document, including exporting without any attachments.",
+        })
+
+        state = rag.IndexState(chunks, None, rag.BM25Okapi([rag.tokenize_for_bm25(c["text"]) for c in chunks]))
+        history = [
+            rag.ChatMessage(role="user", content="Find C9001 in Alpha Database"),
+            rag.ChatMessage(role="assistant", content="C9001 is stored in Alpha Database at RZ3_L05_10."),
+        ]
+
+        async def run_chat(query, top_k=6, chat_history=None):
+            async def model(messages, **options):
+                yield "OK"
+
+            with patch.object(rag.rag_index, "_state", state), patch.object(rag, "stream_ollama", model):
+                response = await rag.chat(
+                    rag.ChatRequest(query=query, history=history if chat_history is None else chat_history, top_k=top_k)
+                )
+                events = [
+                    json.loads(part.removeprefix("data: "))
+                    async for part in response.body_iterator
+                    if part.startswith("data: ")
+                ]
+                return events[0]
+
+        # 1. Duplicate ID follow-up keeps Alpha Database scope for both sources and storage grids
+        for phrasing in ("Show the entry for C9001", "Describe the same entry for C9001"):
+            with self.subTest(phrasing=phrasing):
+                ev_dup = asyncio.run(run_chat(phrasing))
+                self.assertEqual([slot for box in ev_dup.get("inventory_boxes", []) for slot in box["slots"]], [10])
+                src_titles = [s["title"] for s in ev_dup["sources"]]
+                self.assertTrue(any("Alpha Database" in t for t in src_titles))
+                self.assertFalse(any("Beta Database" in t for t in src_titles))
+
+        # 2. Explicitly changing scope overrides Alpha Database with Beta Database
+        for phrasing in ("Show the entry for C9001 in Beta Database", "Describe the same entry for C9001 in Beta Database"):
+            with self.subTest(phrasing=phrasing):
+                ev_changed = asyncio.run(run_chat(phrasing))
+                self.assertEqual([slot for box in ev_changed.get("inventory_boxes", []) for slot in box["slots"]], [20])
+                changed_titles = [s["title"] for s in ev_changed["sources"]]
+                self.assertTrue(any("Beta Database" in t for t in changed_titles))
+                self.assertFalse(any("Alpha Database" in t for t in changed_titles))
+
+        # 3. Follow-up without an ID keeps Alpha Database scope and does not emit C9001's box grid
+        ev_no_id = asyncio.run(run_chat("Show the entry for BCBL1 cell lines"))
+        self.assertNotIn("inventory_boxes", ev_no_id)
+        no_id_titles = [s["title"] for s in ev_no_id["sources"]]
+        self.assertTrue(any("Alpha Database" in t for t in no_id_titles))
+        self.assertFalse(any("Beta Database" in t for t in no_id_titles))
+
+        # 4. Self-contained topic changes (including quantifiers and "without any ..." clauses) keep full text, stay unscoped, and pick the export guide at top_k=1
+        for topic_q in (
+            "How do I export a notebook?",
+            "How do I export one notebook?",
+            "How do I export a notebook without any attachments?",
+            "Export a notebook without any attachments",
+            "Export one notebook",
+            "Describe notebook export",
+        ):
+            with self.subTest(topic_q=topic_q):
+                rq_topic, scope_topic = resolve_inventory_context(topic_q, history, chunks)
+                self.assertEqual(rq_topic, topic_q)
+                self.assertIsNone(scope_topic)
+                ev_topic = asyncio.run(run_chat(topic_q, top_k=1))
+                self.assertNotIn("inventory_boxes", ev_topic)
+                self.assertEqual([s["title"] for s in ev_topic["sources"]], ["Notebook Export Guide"])
+
+        # 5. Abbreviated inventory follow-ups still inherit stock context, scope, and top Alpha source
+        for short_q in ("What about BCBL1?", "BCBL1?"):
+            with self.subTest(short_q=short_q):
+                rq_short, scope_short = resolve_inventory_context(short_q, history, chunks)
+                self.assertIn("stock", rq_short.lower())
+                self.assertEqual(scope_short, {"100"})
+                ev_short = asyncio.run(run_chat(short_q, top_k=1))
+                self.assertEqual([s["title"] for s in ev_short["sources"]], ["Alpha Database stock"])
+
+        # 6. Paired histories with ordinary shared words ("Please") must NOT trigger false continuation,
+        #    while repeating an actual indexed inventory entity name ("BCBL-1") DOES inherit scope.
+        polite_history = [
+            rag.ChatMessage(role="user", content="Please find C9001 in Alpha Database"),
+            rag.ChatMessage(role="assistant", content="C9001 is stored in Alpha Database at RZ3_L05_10."),
+        ]
+        polite_export = "Please explain how to export a notebook without any attachments."
+        for label, hist in (("plain", history), ("shared_word_please", polite_history)):
+            with self.subTest(case=label):
+                rq_p, scope_p = resolve_inventory_context(polite_export, hist, chunks)
+                self.assertEqual(rq_p, polite_export)
+                self.assertIsNone(scope_p)
+                ev_p = asyncio.run(run_chat(polite_export, top_k=1, chat_history=hist))
+                self.assertNotIn("inventory_boxes", ev_p)
+                self.assertEqual([s["title"] for s in ev_p["sources"]], ["Notebook Export Guide"])
+
+        named_history = [
+            rag.ChatMessage(role="user", content="Please find BCBL-1 in Alpha Database"),
+            rag.ChatMessage(role="assistant", content="BCBL-1 is in Alpha Database at RZ3_L05_10."),
+        ]
+        rq_named, scope_named = resolve_inventory_context("Please tell me more about BCBL1", named_history, chunks)
+        self.assertIn("stock", rq_named.lower())
+        self.assertEqual(scope_named, {"100"})
+        ev_named = asyncio.run(run_chat("Please tell me more about BCBL1", top_k=1, chat_history=named_history))
+        self.assertEqual([s["title"] for s in ev_named["sources"]], ["Alpha Database stock"])
+
+        # 7. Non-identity columns (Document format: PDF) must NOT qualify as item identities,
+        #    while recognized Name column values (Marigold) DO, cached once per IndexState generation.
+        self.assertIn("marigold", state.inventory_entities)
+        self.assertIn("c9001", state.inventory_entities)
+        self.assertNotIn("pdf", state.inventory_entities)
+
+        pdf_history = [
+            rag.ChatMessage(role="user", content="Find the PDF for C9001 in Alpha Database"),
+            rag.ChatMessage(role="assistant", content="C9001 in Alpha Database has Document format PDF."),
+        ]
+        pdf_export = "How do I export a notebook as PDF?"
+        for label, hist in (("plain", history), ("shared_format_pdf", pdf_history)):
+            with self.subTest(pdf_case=label):
+                rq_pdf, scope_pdf = resolve_inventory_context(
+                    pdf_export, hist, chunks, indexed_entities=state.inventory_entities
+                )
+                self.assertEqual(rq_pdf, pdf_export)
+                self.assertIsNone(scope_pdf)
+                ev_pdf = asyncio.run(run_chat(pdf_export, top_k=1, chat_history=hist))
+                self.assertNotIn("inventory_boxes", ev_pdf)
+                self.assertEqual([s["title"] for s in ev_pdf["sources"]], ["Notebook Export Guide"])
+
+        marigold_history = [
+            rag.ChatMessage(role="user", content="Find Marigold in Alpha Database"),
+            rag.ChatMessage(role="assistant", content="Marigold is in Alpha Database at RZ3_L05_11."),
+        ]
+        rq_mg, scope_mg = resolve_inventory_context(
+            "Tell me more about Marigold", marigold_history, chunks, indexed_entities=state.inventory_entities
+        )
+        self.assertIn("stock", rq_mg.lower())
+        self.assertEqual(scope_mg, {"100"})
+        ev_mg = asyncio.run(run_chat("Tell me more about Marigold", top_k=1, chat_history=marigold_history))
+        self.assertEqual([s["title"] for s in ev_mg["sources"]], ["Alpha Database stock"])
