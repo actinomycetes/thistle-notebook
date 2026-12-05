@@ -81,20 +81,49 @@ def _compact_id(text):
     return re.sub(r"[-_\s]+", "", str(text or "")).casefold()
 
 
-def _query_entity_keys(query):
-    """Extract normalized biological entity keys (e.g. BCBL-1 / BCBL1 -> bcbl1) from a lookup query."""
+def _query_tokens(text):
+    return [tok.strip("._-") for tok in re.findall(r"[A-Za-z0-9][A-Za-z0-9._-]*", text or "") if tok.strip("._-")]
+
+
+def _matched_entity_spans(text, target_entities, max_words=6):
+    """Match complete 1..max_words contiguous token phrases against `target_entities` on token boundaries."""
+    if not target_entities:
+        return set()
+    tokens = _query_tokens(text)
+    matched = set()
+    n = len(tokens)
+    for i in range(n):
+        parts = []
+        for j in range(i, min(n, i + max_words)):
+            parts.append(tokens[j])
+            compact = _compact_id(" ".join(parts))
+            if compact in target_entities:
+                matched.add(compact)
+    return matched
+
+
+def _query_entity_keys(query, max_words=4):
+    """Extract normalized 1..max_words biological/entity phrase keys from a lookup query."""
+    tokens = _query_tokens(query)
     keys = []
     seen = set()
-    for token in re.findall(r"[A-Za-z0-9][A-Za-z0-9._-]*", query or ""):
-        clean = token.strip("._-")
-        if not clean or clean.casefold() in _QUERY_STOPWORDS:
+    n = len(tokens)
+    for i in range(n):
+        first = tokens[i]
+        if first.casefold() in _QUERY_STOPWORDS:
             continue
-        compact = _compact_id(clean)
-        if len(compact) < 3 or compact.isdigit() or compact in _QUERY_STOPWORDS:
-            continue
-        if compact not in seen:
-            seen.add(compact)
-            keys.append(compact)
+        parts = []
+        for j in range(i, min(n, i + max_words)):
+            tok = tokens[j]
+            parts.append(tok)
+            if tok.casefold() in _QUERY_STOPWORDS:
+                continue
+            compact = _compact_id(" ".join(parts))
+            if len(compact) < 3 or compact.isdigit() or compact in _QUERY_STOPWORDS:
+                continue
+            if compact not in seen:
+                seen.add(compact)
+                keys.append(compact)
     return keys
 
 
@@ -128,18 +157,15 @@ def indexed_inventory_entities(chunks):
 
 
 def _grounded_inventory_entities(text, indexed_values=None):
-    """Return entity keys from `text` grounded in actual item IDs or indexed name/alias fields."""
+    """Return entity keys from `text` grounded in actual item IDs or complete indexed name/alias phrases."""
     entities = set()
     for match in ITEM_ID.finditer(text or ""):
         entities.add(_compact_id(match.group()))
     if indexed_values is not None:
-        for key in _query_entity_keys(text):
-            if key in indexed_values:
-                entities.add(key)
+        entities.update(_matched_entity_spans(text, indexed_values))
     else:
-        for token in re.findall(r"[A-Za-z0-9][A-Za-z0-9._-]*", text or ""):
-            clean = token.strip("._-")
-            if clean and _BIO_ID_SHAPE.search(clean):
+        for clean in _query_tokens(text):
+            if _BIO_ID_SHAPE.search(clean):
                 compact = _compact_id(clean)
                 if len(compact) >= 3 and not compact.isdigit() and compact not in _QUERY_STOPWORDS:
                     entities.add(compact)
@@ -179,13 +205,13 @@ def _is_inventory_followup(raw, prior_entities=()):
     """Return True only when `raw` genuinely continues an earlier inventory lookup."""
     if LOOKUP.search(raw) or ITEM_ID.search(raw) or _FOLLOWUP_INVENTORY_CUE.search(raw) or _EXPLICIT_CONTINUATION.search(raw):
         return True
-    if prior_entities and set(_query_entity_keys(raw)).intersection(prior_entities):
+    if prior_entities and _matched_entity_spans(raw, prior_entities):
         return True
     if _SELF_CONTAINED_QUESTION.search(raw):
         return False
     if _LOOSE_FOLLOWUP_ELLIPSIS.search(raw):
         return True
-    words = re.findall(r"[A-Za-z0-9][A-Za-z0-9._-]*", raw)
+    words = _query_tokens(raw)
     return 1 <= len(words) <= 2 and bool(_query_entity_keys(raw)) and any(_BIO_ID_SHAPE.search(w) for w in words)
 
 

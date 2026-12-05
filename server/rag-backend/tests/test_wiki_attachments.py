@@ -817,3 +817,72 @@ class AttachmentTests(unittest.TestCase):
         self.assertEqual(scope_mg, {"100"})
         ev_mg = asyncio.run(run_chat("Tell me more about Marigold", top_k=1, chat_history=marigold_history))
         self.assertEqual([s["title"] for s in ev_mg["sources"]], ["Alpha Database stock"])
+
+    def test_multiword_inventory_name_followup_keeps_scope_and_rejects_single_component_word(self):
+        # Index competing Beta Database FIRST so losing Alpha scope would return Beta at top_k=1
+        chunks = []
+        for title, page, slot in (("Beta Database", "200", 20), ("Alpha Database", "100", 10)):
+            chunks.extend(rag.parse_and_chunk_markdown(sync.render_markdown(
+                title, page, f"{Wiki.base}/display/TAG/{title.replace(' ', '+')}",
+                "Inventory catalogue", scopes=(page,),
+            )))
+            chunks.extend(rag.parse_and_chunk_markdown(sync.render_markdown(
+                f"{title} stock", f"attachment-{page}", f"{Wiki.base}/pages/viewpage.action?pageId={page}",
+                (
+                    f"## Worksheet Cell_List\n\n"
+                    f"Row 2 | A (ID): C9010 | B (Name): Golden Daisy | C (Document format): PDF | D (Stored locations): RZ3_L05_{slot}"
+                ),
+                parent_id=page, scopes=(page,),
+            )))
+        chunks.append({
+            "title": "Golden Export Guide",
+            "url": f"{Wiki.base}/pages/viewpage.action?pageId=301",
+            "section": "Overview",
+            "text": "How to describe Golden notebook export templates as PDF.",
+        })
+
+        state = rag.IndexState(chunks, None, rag.BM25Okapi([rag.tokenize_for_bm25(c["text"]) for c in chunks]))
+        self.assertIn("goldendaisy", state.inventory_entities)
+        self.assertNotIn("golden", state.inventory_entities)
+        self.assertNotIn("daisy", state.inventory_entities)
+        self.assertNotIn("pdf", state.inventory_entities)
+
+        history = [
+            rag.ChatMessage(role="user", content="Find Golden Daisy in Alpha Database"),
+            rag.ChatMessage(role="assistant", content="Golden Daisy is in Alpha Database at RZ3_L05_10."),
+        ]
+
+        async def run_chat(query):
+            async def model(messages, **options):
+                yield "OK"
+
+            with patch.object(rag.rag_index, "_state", state), patch.object(rag, "stream_ollama", model):
+                response = await rag.chat(rag.ChatRequest(query=query, history=history, top_k=1))
+                events = [
+                    json.loads(part.removeprefix("data: "))
+                    async for part in response.body_iterator
+                    if part.startswith("data: ")
+                ]
+                return events[0]
+
+        # Complete multiword name (spaced, hyphenated, or compact) inherits Alpha despite Beta being indexed first
+        for phrasing in ("Describe Golden Daisy", "Describe Golden-Daisy", "Describe GoldenDaisy"):
+            with self.subTest(phrasing=phrasing):
+                rq, scope = resolve_inventory_context(
+                    phrasing, history, chunks, indexed_entities=state.inventory_entities
+                )
+                self.assertEqual(scope, {"100"})
+                self.assertIn("stock", rq.lower())
+                ev = asyncio.run(run_chat(phrasing))
+                self.assertEqual([s["title"] for s in ev["sources"]], ["Alpha Database stock"])
+
+        # Repeating only one common component word ("Golden") does NOT establish the "Golden Daisy" identity
+        for unrelated in ("Describe Golden notebook export", "How do I export Golden as PDF?"):
+            with self.subTest(unrelated=unrelated):
+                rq, scope = resolve_inventory_context(
+                    unrelated, history, chunks, indexed_entities=state.inventory_entities
+                )
+                self.assertEqual(rq, unrelated)
+                self.assertIsNone(scope)
+                ev = asyncio.run(run_chat(unrelated))
+                self.assertEqual([s["title"] for s in ev["sources"]], ["Golden Export Guide"])
