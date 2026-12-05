@@ -40,15 +40,19 @@ _FOLLOWUP_INVENTORY_CUE = re.compile(
     r"batches?|passages?|raw|parental|wild[- ]?type|unmodified|untransduced)\b",
     re.I,
 )
-_FOLLOWUP_ELLIPSIS = re.compile(
-    r"^\s*(?:what|how)\s+about\b|^\s*(?:and|also)\b|"
-    r"\b(?:without\b|only\s+(?:want|show|the)\b|the\s+same\b|those\b|them\b|ones?\b)",
+_EXPLICIT_CONTINUATION = re.compile(
+    r"^\s*(?:what|how)\s+about\b|\b(?:the\s+same\b|only\s+(?:want|show|the)\b|without\s+any\b)",
+    re.I,
+)
+_LOOSE_FOLLOWUP_ELLIPSIS = re.compile(
+    r"^\s*(?:and|also)\b|\b(?:without\b|those\b|them\b)|\b(?:the\s+(?:\w+\s+)?one|ones)\b(?!\s+[a-z])",
     re.I,
 )
 _SELF_CONTAINED_QUESTION = re.compile(
     r"^\s*(?:how\s+(?:do|to|can|should)|why\b|explain\b|describe\b|can\s+you\s+explain\b)",
     re.I,
 )
+_BIO_ID_SHAPE = re.compile(r"\d|[-_]|[A-Z]{2,}")
 _QUERY_STOPWORDS = frozenset({
     "a", "an", "and", "any", "are", "at", "box", "boxes", "can", "cell", "cells", "database", "databases",
     "details", "do", "does", "entries", "entry", "find", "for", "freezer", "from", "full", "genes", "have",
@@ -113,12 +117,14 @@ def _history_user_turns(history):
 
 def _is_inventory_followup(raw):
     """Return True only when `raw` looks like an inventory/stock follow-up, not a topic change."""
-    if LOOKUP.search(raw) or ITEM_ID.search(raw) or _FOLLOWUP_INVENTORY_CUE.search(raw) or _FOLLOWUP_ELLIPSIS.search(raw):
+    if LOOKUP.search(raw) or ITEM_ID.search(raw) or _FOLLOWUP_INVENTORY_CUE.search(raw) or _EXPLICIT_CONTINUATION.search(raw):
         return True
     if _SELF_CONTAINED_QUESTION.search(raw):
         return False
+    if _LOOSE_FOLLOWUP_ELLIPSIS.search(raw):
+        return True
     words = re.findall(r"[A-Za-z0-9][A-Za-z0-9._-]*", raw)
-    return 1 <= len(words) <= 3 and bool(_query_entity_keys(raw))
+    return 1 <= len(words) <= 2 and bool(_query_entity_keys(raw)) and any(_BIO_ID_SHAPE.search(w) for w in words)
 
 
 def resolve_inventory_context(query, history=(), chunks=()):

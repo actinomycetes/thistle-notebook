@@ -691,12 +691,12 @@ class AttachmentTests(unittest.TestCase):
             rag.ChatMessage(role="assistant", content="C9001 is stored in Alpha Database at RZ3_L05_10."),
         ]
 
-        async def run_chat(query):
+        async def run_chat(query, top_k=6):
             async def model(messages, **options):
                 yield "OK"
 
             with patch.object(rag.rag_index, "_state", state), patch.object(rag, "stream_ollama", model):
-                response = await rag.chat(rag.ChatRequest(query=query, history=history, top_k=6))
+                response = await rag.chat(rag.ChatRequest(query=query, history=history, top_k=top_k))
                 events = [
                     json.loads(part.removeprefix("data: "))
                     async for part in response.body_iterator
@@ -729,15 +729,20 @@ class AttachmentTests(unittest.TestCase):
         self.assertTrue(any("Alpha Database" in t for t in no_id_titles))
         self.assertFalse(any("Beta Database" in t for t in no_id_titles))
 
-        # 4. Self-contained topic changes do NOT inject stock terms, inherit scope, or emit grids
-        for topic_q in ("How do I export a notebook?", "Describe notebook export"):
+        # 4. Self-contained topic changes (including quantifiers like "one notebook") do NOT inject stock terms, inherit scope, or emit grids
+        for topic_q in (
+            "How do I export a notebook?",
+            "How do I export one notebook?",
+            "Export one notebook",
+            "Describe notebook export",
+        ):
             with self.subTest(topic_q=topic_q):
                 rq_topic, scope_topic = resolve_inventory_context(topic_q, history, chunks)
                 self.assertEqual(rq_topic, topic_q)
                 self.assertIsNone(scope_topic)
-                ev_topic = asyncio.run(run_chat(topic_q))
+                ev_topic = asyncio.run(run_chat(topic_q, top_k=1))
                 self.assertNotIn("inventory_boxes", ev_topic)
-                self.assertEqual(ev_topic["sources"][0]["title"], "Notebook Export Guide")
+                self.assertEqual([s["title"] for s in ev_topic["sources"]], ["Notebook Export Guide"])
 
         # 5. Abbreviated inventory follow-up still inherits stock context and scope
         rq_short, scope_short = resolve_inventory_context("What about BCBL1?", history, chunks)
