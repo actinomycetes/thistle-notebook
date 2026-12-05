@@ -35,9 +35,18 @@ _NEGATION_CLAUSE = re.compile(
     r"no\s+(?:over[- ]?express\w*|transgenes?|modifications?|vectors?|inserts?)\b[^.?!,;]*)",
     re.I,
 )
-_FOLLOWUP_CUE = re.compile(
-    r"\b(?:entry|entries|row|rows|cell\s*lines?|cells|strains?|plasmids?|raw|parental|wild[- ]?type|"
-    r"unmodified|only|same|ones?|those|them|it)\b|^\s*(?:what|how)\s+about\b|^\s*(?:and|also|show|which|for)\b",
+_FOLLOWUP_INVENTORY_CUE = re.compile(
+    r"\b(?:entry|entries|row|rows|cell\s*lines?|cells|strains?|plasmids?|constructs?|vectors?|"
+    r"batches?|passages?|raw|parental|wild[- ]?type|unmodified|untransduced)\b",
+    re.I,
+)
+_FOLLOWUP_ELLIPSIS = re.compile(
+    r"^\s*(?:what|how)\s+about\b|^\s*(?:and|also)\b|"
+    r"\b(?:without\b|only\s+(?:want|show|the)\b|the\s+same\b|those\b|them\b|ones?\b)",
+    re.I,
+)
+_SELF_CONTAINED_QUESTION = re.compile(
+    r"^\s*(?:how\s+(?:do|to|can|should)|why\b|explain\b|describe\b|can\s+you\s+explain\b)",
     re.I,
 )
 _QUERY_STOPWORDS = frozenset({
@@ -84,47 +93,98 @@ def _chunk_has_exact_cell_match(text, entity_keys):
     return False
 
 
-def build_retrieval_query(query, history=()):
-    """Preserve prior inventory lookup context on follow-ups and strip negation tails for search."""
-    raw = str(query or "").strip()
-    if not raw:
-        return raw
-
-    # Strip negation phrases (e.g. "without any overexpressed genes") from the retrieval query
-    # so excluded concepts do not dominate BM25/dense ranking; the LLM still receives the full query.
+def _strip_negation_for_search(raw):
     cleaned = _NEGATION_CLAUSE.sub(" ", raw)
     cleaned = re.sub(r"\s+", " ", cleaned).strip(" ,;:")
     if len(_query_entity_keys(cleaned)) == 0 and len(cleaned.split()) < 2:
-        cleaned = raw
+        return raw
+    return cleaned
 
-    if not history or PAGE_LINK_ID.search(raw) or DISPLAY_LINK.search(raw):
-        return cleaned
 
-    prior_users = []
-    for item in history:
+def _history_user_turns(history):
+    turns = []
+    for item in history or ():
         role = item.get("role") if isinstance(item, dict) else getattr(item, "role", None)
         content = item.get("content") if isinstance(item, dict) else getattr(item, "content", "")
         if role == "user" and str(content or "").strip():
-            prior_users.append(str(content).strip())
+            turns.append(str(content).strip())
+    return turns
 
-    if not prior_users:
-        return cleaned
 
-    last_user = prior_users[-1]
-    prior_is_inventory = bool(LOOKUP.search(last_user) or ITEM_ID.search(last_user))
-    current_is_inventory = bool(LOOKUP.search(cleaned) or ITEM_ID.search(cleaned))
+def _is_inventory_followup(raw):
+    """Return True only when `raw` looks like an inventory/stock follow-up, not a topic change."""
+    if _SELF_CONTAINED_QUESTION.search(raw):
+        return False
+    if LOOKUP.search(raw) or ITEM_ID.search(raw) or _FOLLOWUP_INVENTORY_CUE.search(raw) or _FOLLOWUP_ELLIPSIS.search(raw):
+        return True
+    words = re.findall(r"[A-Za-z0-9][A-Za-z0-9._-]*", raw)
+    return 1 <= len(words) <= 3 and bool(_query_entity_keys(raw))
 
-    if prior_is_inventory and not current_is_inventory and (_FOLLOWUP_CUE.search(raw) or len(raw) <= 120):
-        # If the follow-up doesn't repeat any entity name (e.g. "only the unmodified ones"),
-        # also carry the prior user's entity terms forward.
-        extra_entities = ""
-        if not _query_entity_keys(cleaned):
-            prior_entities = _query_entity_keys(last_user)
-            if prior_entities:
-                extra_entities = " " + " ".join(prior_entities[:4])
-        return f"{cleaned}{extra_entities} database stock storage location".strip()
 
-    return cleaned
+def resolve_inventory_context(query, history=(), chunks=()):
+    """Resolve retrieval query and applicable inventory scope once for both search and storage grids.
+
+    - Preserves explicit scope changes and explicit unresolved links on the current turn.
+    - Inherits explicit database scope across genuine inventory follow-ups (including repeated IDs
+      and follow-ups without an ID).
+    - Leaves self-contained topic changes untouched.
+    """
+    raw = str(query or "").strip()
+    if not raw:
+        return raw, None
+
+    cleaned = _strip_negation_for_search(raw)
+    has_explicit_link = bool(PAGE_LINK_ID.search(raw) or DISPLAY_LINK.search(raw))
+    current_scope = inventory_scope(raw, chunks) if chunks else None
+    if has_explicit_link or current_scope is not None:
+        return cleaned, current_scope
+
+    prior_users = _history_user_turns(history)
+    if not prior_users or not _is_inventory_followup(raw):
+        return cleaned, None
+
+    saw_prior_inventory = False
+    nearest_prior = ""
+    inherited_scope = None
+    for prior in reversed(prior_users):
+        prior_scope = inventory_scope(prior, chunks) if chunks else None
+        prior_is_inv = bool(LOOKUP.search(prior) or ITEM_ID.search(prior) or prior_scope is not None)
+        if not prior_is_inv and not _is_inventory_followup(prior):
+            break
+        if prior_is_inv:
+            saw_prior_inventory = True
+            if not nearest_prior:
+                nearest_prior = prior
+            if inherited_scope is None and prior_scope is not None:
+                inherited_scope = prior_scope
+        elif not nearest_prior:
+            nearest_prior = prior
+
+    if not saw_prior_inventory:
+        return cleaned, None
+
+    # Allow a follow-up that names a sibling/child inventory page without repeating "database"
+    # (e.g. "Show the entry for Marigold in Blue cabinet") to override the prior scope.
+    named_scope = inventory_scope(f"{cleaned} database", chunks) if chunks else None
+    effective_scope = named_scope if named_scope is not None else inherited_scope
+
+    current_has_inv_cue = bool(LOOKUP.search(cleaned) or ITEM_ID.search(cleaned))
+    if current_has_inv_cue:
+        return cleaned, effective_scope
+
+    extra_entities = ""
+    if not _query_entity_keys(cleaned):
+        prior_entities = _query_entity_keys(nearest_prior)
+        if prior_entities:
+            extra_entities = " " + " ".join(prior_entities[:4])
+    retrieval_query = f"{cleaned}{extra_entities} database stock storage location".strip()
+    return retrieval_query, effective_scope
+
+
+def build_retrieval_query(query, history=()):
+    """Preserve prior inventory lookup context on follow-ups and strip negation tails for search."""
+    retrieval_query, _scope = resolve_inventory_context(query, history, ())
+    return retrieval_query
 
 
 def inventory_scopes(page, pages_by_id):
@@ -300,12 +360,12 @@ def inventory_hits(query, chunks, sparse_scores, limit, *, scope=None):
     return list(dict.fromkeys([*ordered_exact_name, *ordered_ranked]))[:limit]
 
 
-def boxes_for_query(query, chunks):
+def boxes_for_query(query, chunks, *, scope=None):
     """Group positions from matching source rows. Model output never supplies coordinates."""
     ids = {m.group().upper() for m in ITEM_ID.finditer(query)}
     if not ids:
         return []
-    scope = inventory_scope(query, chunks)
+    scope = inventory_scope(query, chunks) if scope is None else scope
     boxes = {}
     for hit in chunks:
         if not in_inventory_scope(hit, scope) or not hit.get("parent_id") or not hit["section"].startswith(INVENTORY_SECTION):

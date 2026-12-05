@@ -25,7 +25,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import rag_server as rag
 import sync_wiki as sync
 from wiki_attachments import extract_sections
-from wiki_inventory import boxes_for_query, build_retrieval_query, inventory_hits, inventory_scopes
+from wiki_inventory import boxes_for_query, build_retrieval_query, inventory_hits, inventory_scopes, resolve_inventory_context
 
 
 def saved(document):
@@ -657,3 +657,82 @@ class AttachmentTests(unittest.TestCase):
             asyncio.run(rag.chat(req))
         self.assertEqual(ctx.exception.status_code, 400)
         self.assertIn("ASCII", ctx.exception.detail)
+
+    def test_followup_inherits_explicit_scope_for_sources_and_grids_and_preserves_topic_switches(self):
+        chunks = []
+        for title, page, slot, line_name in (
+            ("Alpha Database", "100", 10, "BCBL-1"),
+            ("Beta Database", "200", 20, "BCBL-1"),
+        ):
+            chunks.extend(rag.parse_and_chunk_markdown(sync.render_markdown(
+                title, page, f"{Wiki.base}/display/TAG/{title.replace(' ', '+')}",
+                "Inventory catalogue", scopes=(page,),
+            )))
+            chunks.extend(rag.parse_and_chunk_markdown(sync.render_markdown(
+                f"{title} stock", f"attachment-{page}", f"{Wiki.base}/pages/viewpage.action?pageId={page}",
+                (
+                    f"## Worksheet Cell_List\n\n"
+                    f"Row 2 | A (ID): C9001 | B (Name): {line_name} | D (Stored locations): RZ3_L05_{slot}\n\n"
+                    f"## Inventory locations · Worksheet Cell_List\n\n"
+                    f"Item C9001 | Worksheet row 2 | Batch 2025-12-01 | Locations: RZ3_L05_{slot}"
+                ),
+                parent_id=page, scopes=(page,),
+            )))
+        chunks.append({
+            "title": "Notebook Export Guide",
+            "url": f"{Wiki.base}/pages/viewpage.action?pageId=300",
+            "section": "Overview",
+            "text": "How to export a notebook as a .tnote file or Word document.",
+        })
+
+        state = rag.IndexState(chunks, None, rag.BM25Okapi([rag.tokenize_for_bm25(c["text"]) for c in chunks]))
+        history = [
+            rag.ChatMessage(role="user", content="Find C9001 in Alpha Database"),
+            rag.ChatMessage(role="assistant", content="C9001 is stored in Alpha Database at RZ3_L05_10."),
+        ]
+
+        async def run_chat(query):
+            async def model(messages, **options):
+                yield "OK"
+
+            with patch.object(rag.rag_index, "_state", state), patch.object(rag, "stream_ollama", model):
+                response = await rag.chat(rag.ChatRequest(query=query, history=history, top_k=6))
+                events = [
+                    json.loads(part.removeprefix("data: "))
+                    async for part in response.body_iterator
+                    if part.startswith("data: ")
+                ]
+                return events[0]
+
+        # 1. Duplicate ID follow-up keeps Alpha Database scope for both sources and storage grids
+        ev_dup = asyncio.run(run_chat("Show the entry for C9001"))
+        self.assertEqual([slot for box in ev_dup.get("inventory_boxes", []) for slot in box["slots"]], [10])
+        src_titles = [s["title"] for s in ev_dup["sources"]]
+        self.assertTrue(any("Alpha Database" in t for t in src_titles))
+        self.assertFalse(any("Beta Database" in t for t in src_titles))
+
+        # 2. Explicitly changing scope overrides Alpha Database with Beta Database
+        ev_changed = asyncio.run(run_chat("Show the entry for C9001 in Beta Database"))
+        self.assertEqual([slot for box in ev_changed.get("inventory_boxes", []) for slot in box["slots"]], [20])
+        changed_titles = [s["title"] for s in ev_changed["sources"]]
+        self.assertTrue(any("Beta Database" in t for t in changed_titles))
+        self.assertFalse(any("Alpha Database" in t for t in changed_titles))
+
+        # 3. Follow-up without an ID keeps Alpha Database scope and does not emit C9001's box grid
+        ev_no_id = asyncio.run(run_chat("Show the entry for BCBL1 cell lines"))
+        self.assertNotIn("inventory_boxes", ev_no_id)
+        no_id_titles = [s["title"] for s in ev_no_id["sources"]]
+        self.assertTrue(any("Alpha Database" in t for t in no_id_titles))
+        self.assertFalse(any("Beta Database" in t for t in no_id_titles))
+
+        # 4. Self-contained topic change does NOT inject stock terms or inherit Alpha Database scope
+        rq_topic, scope_topic = resolve_inventory_context("How do I export a notebook?", history, chunks)
+        self.assertEqual(rq_topic, "How do I export a notebook?")
+        self.assertIsNone(scope_topic)
+        ev_topic = asyncio.run(run_chat("How do I export a notebook?"))
+        self.assertEqual(ev_topic["sources"][0]["title"], "Notebook Export Guide")
+
+        # 5. Abbreviated inventory follow-up still inherits stock context and scope
+        rq_short, scope_short = resolve_inventory_context("What about BCBL1?", history, chunks)
+        self.assertIn("stock", rq_short.lower())
+        self.assertEqual(scope_short, {"100"})

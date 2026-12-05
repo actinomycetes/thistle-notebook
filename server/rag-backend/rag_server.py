@@ -28,7 +28,15 @@ from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
-from wiki_inventory import INVENTORY_SECTION, boxes_for_query, build_retrieval_query, in_inventory_scope, inventory_hits, inventory_scope
+from wiki_inventory import (
+    INVENTORY_SECTION,
+    boxes_for_query,
+    build_retrieval_query,
+    in_inventory_scope,
+    inventory_hits,
+    inventory_scope,
+    resolve_inventory_context,
+)
 
 try:
     import httpx
@@ -920,14 +928,19 @@ class HybridIndex:
             )
             return len(chunks)
 
-    def inventory_boxes(self, query):
-        return boxes_for_query(query, self._state.chunks)
+    def resolve_inventory(self, query, history=()):
+        return resolve_inventory_context(query, history, self._state.chunks)
+
+    def inventory_boxes(self, query, *, scope=None):
+        return boxes_for_query(query, self._state.chunks, scope=scope)
 
     async def search(
         self,
         query: str,
         top_k: int = 8,
         embed_fn: Callable[[Sequence[str]], Any] = get_embeddings,
+        *,
+        scope: set[str] | None = None,
     ) -> list[dict[str, str]]:
         # Snapshot immutable state BEFORE any await so concurrent reindexing cannot desync indices
         state = self._state
@@ -970,12 +983,12 @@ class HybridIndex:
             ranked = sorted(range(n), key=lambda idx: bm25_scores[idx], reverse=True)
             sparse_order = [idx for idx in ranked[:pool] if bm25_scores[idx] > 0]
 
-        scope = inventory_scope(query, state.chunks)
-        inventory = inventory_hits(query, state.chunks, bm25_scores, max(1, top_k // 2), scope=scope)
-        if scope is not None:
+        resolved_scope = inventory_scope(query, state.chunks) if scope is None else scope
+        inventory = inventory_hits(query, state.chunks, bm25_scores, max(1, top_k // 2), scope=resolved_scope)
+        if resolved_scope is not None:
             def belongs(index):
                 chunk = state.chunks[index]
-                return not chunk.get("inventory_scopes") or in_inventory_scope(chunk, scope)
+                return not chunk.get("inventory_scopes") or in_inventory_scope(chunk, resolved_scope)
 
             dense_order = [i for i in dense_order if belongs(i)]
             sparse_order = [i for i in sparse_order if belongs(i)]
@@ -1317,12 +1330,14 @@ async def chat(req: ChatRequest, _auth: None = Depends(verify_token)) -> Streami
                 detail="elm_api_key must contain only printable ASCII characters without spaces.",
             )
 
-    retrieval_query = build_retrieval_query(req.query, req.history)
-
     async def event_generator() -> AsyncIterator[str]:
         try:
-            boxes = rag_index.inventory_boxes(req.query)
-            hits = await rag_index.search(retrieval_query, top_k=req.top_k)
+            retrieval_query, resolved_scope = rag_index.resolve_inventory(req.query, req.history)
+            boxes = rag_index.inventory_boxes(req.query, scope=resolved_scope)
+            if resolved_scope is not None:
+                hits = await rag_index.search(retrieval_query, top_k=req.top_k, scope=resolved_scope)
+            else:
+                hits = await rag_index.search(retrieval_query, top_k=req.top_k)
             sources = [
                 {
                     "title": c.get("title", "Wiki Page"),
