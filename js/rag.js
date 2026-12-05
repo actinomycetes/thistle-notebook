@@ -83,6 +83,7 @@ function loadSessionsForNotebook(nbId) {
                 role: m.role,
                 content: m.content,
                 sources: Array.isArray(m.sources) ? m.sources : [],
+                inventoryBoxes: Array.isArray(m.inventoryBoxes) ? m.inventoryBoxes : [],
                 model: typeof m.model === 'string' ? m.model : '',
                 autoModel: m.autoModel === true,
                 provider: m.provider === 'elm' ? 'elm' : 'local',
@@ -765,12 +766,13 @@ export function createWikiRag(ctx) {
     messagesEl.querySelector('.wiki-rag-empty')?.remove();
     const modelEl = h('div', { class: 'wiki-rag-model', hidden: true });
     const sourcesEl = h('div', { class: 'wiki-rag-sources', hidden: true });
+    const boxesEl = h('div', { class: 'wiki-rag-boxes', hidden: true });
     const bodyEl = h('div', { class: existingMsg ? 'wiki-rag-body md' : 'wiki-rag-body md streaming' },
       existingMsg ? '' : h('span', { class: 'hint' }, 'Searching Lab Wiki…'),
     );
     const noticeEl = h('div', { class: 'wiki-rag-incomplete', hidden: true });
     const actionsEl = h('div', { class: 'wiki-rag-actions', hidden: true });
-    const bubble = h('div', { class: 'wiki-rag-bubble' }, modelEl, sourcesEl, bodyEl, noticeEl, actionsEl);
+    const bubble = h('div', { class: 'wiki-rag-bubble' }, modelEl, sourcesEl, boxesEl, bodyEl, noticeEl, actionsEl);
     const wrap = h('div', { class: 'wiki-rag-msg assistant', 'data-msg-id': existingMsg?.id || '' }, bubble);
     messagesEl.append(wrap);
     messagesEl.scrollTop = messagesEl.scrollHeight;
@@ -780,6 +782,30 @@ export function createWikiRag(ctx) {
       const prefix = failed ? 'Attempted' : autoModel ? 'Auto picked' : 'Answered by';
       modelEl.textContent = modelEl.hidden ? '' : `${prefix} ${localModelDisplayName(model)}`;
       modelEl.title = modelEl.hidden ? '' : model;
+    };
+
+    const renderBoxes = boxes => {
+      boxesEl.replaceChildren();
+      for (const box of Array.isArray(boxes) ? boxes : []) {
+        if (!box || !Array.isArray(box.slots)) continue;
+        const slots = new Set(box.slots.filter(slot => Number.isInteger(slot) && slot >= 1 && slot <= 100));
+        if (!slots.size) continue;
+        const rack = String(box.rack || '').match(/^(RZ)(\d+)$/i);
+        const location = rack ? `Tank ${rack[1]} · Rack ${rack[2]}` : box.rack;
+        const caption = h('figcaption', {}, `${box.item} · ${location} · Level ${box.level} · ${box.batch}`);
+        const grid = h('div', { class: 'wiki-rag-box-grid', 'aria-hidden': 'true' });
+        for (let row = 0; row < 10; row++) {
+          for (let column = 0; column < 10; column++) {
+            const slot = column * 10 + row + 1;
+            grid.append(h('span', { class: slots.has(slot) ? 'occupied' : '' }, String(slot)));
+          }
+        }
+        const url = sanitizeSourceUrl(box.url);
+        const source = url ? h('a', { href: url, target: '_blank', rel: 'noopener noreferrer' }, box.sheet || 'Source worksheet') : '';
+        const details = h('p', {}, `Recorded slots ${[...slots].join(', ')}${box.restricted ? ' · Do not use' : ''}`);
+        boxesEl.append(h('figure', { class: 'wiki-rag-box' }, caption, grid, details, source));
+      }
+      boxesEl.hidden = !boxesEl.childElementCount;
     };
 
     const renderSources = sources => {
@@ -925,13 +951,14 @@ export function createWikiRag(ctx) {
     if (existingMsg) {
       renderModel(existingMsg.model, existingMsg.autoModel, !!existingMsg.error && !existingMsg.content.trim());
       renderSources(existingMsg.sources || []);
+      renderBoxes(existingMsg.inventoryBoxes);
       finalize(existingMsg.content, existingMsg.sources || [], existingMsg.id, {
         incomplete: !!existingMsg.incomplete,
         error: existingMsg.error || '',
       });
     }
 
-    return { renderModel, renderSources, renderBody, finalize, stopCursor: () => bodyEl.classList.remove('streaming') };
+    return { renderModel, renderSources, renderBoxes, renderBody, finalize, stopCursor: () => bodyEl.classList.remove('streaming') };
   }
 
   function renderActiveSession() {
@@ -951,6 +978,7 @@ export function createWikiRag(ctx) {
       flight.ui = pending;
       pending.renderModel(flight.model, flight.autoModel);
       if (flight.sources?.length) pending.renderSources(flight.sources);
+      pending.renderBoxes(flight.inventoryBoxes);
       if (flight.rawAnswer) pending.renderBody(flight.rawAnswer);
     }
     messagesEl.scrollTop = messagesEl.scrollHeight;
@@ -1069,7 +1097,7 @@ export function createWikiRag(ctx) {
     const fallbackModel = check.model === AUTO_MODEL_VALUE
       ? ''
       : check.model || (check.provider === 'elm' ? serverModels.defaultElm : serverModels.defaultLocal);
-    const flight = { abortCtrl, sessId: originSess.id, ui, rawAnswer: '', sources: [], model: '', autoModel: false };
+    const flight = { abortCtrl, sessId: originSess.id, ui, rawAnswer: '', sources: [], inventoryBoxes: [], model: '', autoModel: false };
     inFlightByNb.set(originNbId, flight);
     syncStreamingUi();
 
@@ -1103,10 +1131,12 @@ export function createWikiRag(ctx) {
         if (ev.type === 'sources') {
           sources = Array.isArray(ev.sources) ? ev.sources : [];
           flight.sources = sources;
+          flight.inventoryBoxes = Array.isArray(ev.inventory_boxes) ? ev.inventory_boxes : [];
           flight.model = typeof ev.model === 'string' ? ev.model.trim() : fallbackModel;
           flight.autoModel = ev.auto_model === true;
           if (isViewingOrigin()) {
             flight.ui?.renderSources(sources);
+            flight.ui?.renderBoxes(flight.inventoryBoxes);
             flight.ui?.renderModel(flight.model, flight.autoModel);
           }
         } else if (ev.type === 'token') {
@@ -1129,6 +1159,7 @@ export function createWikiRag(ctx) {
         role: 'assistant',
         content: rawAnswer,
         sources,
+        inventoryBoxes: flight.inventoryBoxes,
         model: flight.model || (rawAnswer.trim() ? fallbackModel : ''),
         autoModel: flight.autoModel,
         provider: check.provider,

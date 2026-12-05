@@ -27,6 +27,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
+from wiki_inventory import boxes_for_hits, inventory_hits
 
 try:
     import httpx
@@ -147,6 +148,8 @@ SYSTEM_PROMPT_TEMPLATE = """You are the Lab Wiki Assistant for a biological rese
 Answer the researcher's question strictly using the Lab Wiki excerpts provided below.
 - Preserve exact plasmid IDs, cell line names, strain identifiers, storage boxes, freezer locations, concentrations, and protocol steps verbatim.
 - Cite the relevant wiki page titles in your answer.
+- For storage and orders, use inventory rows as evidence and cite the worksheet or page containing them. A storage entry alone does not establish experimental use or performance.
+- Keep batches and their recorded dates separate and preserve explicit restrictions on use.
 - If the provided excerpts do not contain the answer, state clearly that it was not found in the indexed Lab Wiki rather than guessing.
 
 Lab Wiki excerpts:
@@ -323,7 +326,7 @@ def parse_and_chunk_markdown(
         raise ValueError("max_chars must be >= 100")
     safe_overlap = max(0, min(overlap_chars, max_chars // 2))
     meta, body = parse_frontmatter(md_text)
-    title, url, _page_id = resolve_source_metadata(
+    title, url, source_id = resolve_source_metadata(
         title=meta.get("title", ""),
         url=meta.get("url", ""),
         page_id=meta.get("id", ""),
@@ -388,6 +391,10 @@ def parse_and_chunk_markdown(
                     "text": f"# {title} — {section}\n{buf}",
                 }
             )
+    relationship = {key: meta[key] for key in ("parent_id", "inventory_scopes") if meta.get(key)}
+    if relationship:
+        for chunk in chunks:
+            chunk.update(relationship, source_id=source_id)
     return chunks
 
 
@@ -917,6 +924,7 @@ class HybridIndex:
         pool = min(n, max(top_k * 4, 24))
         dense_order: list[int] = []
         sparse_order: list[int] = []
+        bm25_scores = None
 
         if state.embeddings is not None:
             q_embs = await embed_fn([query])
@@ -948,10 +956,10 @@ class HybridIndex:
             ranked = sorted(range(n), key=lambda idx: bm25_scores[idx], reverse=True)
             sparse_order = [idx for idx in ranked[:pool] if bm25_scores[idx] > 0]
 
-        if not dense_order and not sparse_order:
-            return state.chunks[:top_k]
-
-        top_indices = fuse_rrf_rankings(dense_order, sparse_order, top_k=top_k)
+        inventory = inventory_hits(query, state.chunks, bm25_scores, max(1, top_k // 2))
+        general = (fuse_rrf_rankings(dense_order, sparse_order, top_k=top_k)
+                   if dense_order or sparse_order else list(range(min(n, top_k))))
+        top_indices = list(dict.fromkeys([*inventory, *general]))[:top_k]
         return [state.chunks[i] for i in top_indices]
 
 
@@ -1293,7 +1301,11 @@ async def chat(req: ChatRequest, _auth: None = Depends(verify_token)) -> Streami
                 model = (req.model or "").strip() or DEFAULT_ELM_MODEL
             else:
                 model = await resolve_local_model(req.model, req.query, hits)
-            yield _sse({"type": "sources", "sources": sources, "model": model, "auto_model": auto_selected})
+            event = {"type": "sources", "sources": sources, "model": model, "auto_model": auto_selected}
+            boxes = boxes_for_hits(req.query, hits)
+            if boxes:
+                event["inventory_boxes"] = boxes
+            yield _sse(event)
 
             context = "\n\n---\n\n".join(c.get("text", "") for c in hits) or "(No indexed Lab Wiki pages found.)"
             system_prompt = SYSTEM_PROMPT_TEMPLATE.format(context=context)

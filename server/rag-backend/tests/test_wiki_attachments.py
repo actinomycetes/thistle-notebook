@@ -1,6 +1,7 @@
 """Generated office documents and a fake Confluence session exercise the attachment sync path."""
 
 import asyncio
+import json
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -24,6 +25,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import rag_server as rag
 import sync_wiki as sync
 from wiki_attachments import extract_sections
+from wiki_inventory import boxes_for_hits, inventory_hits, inventory_scopes
 
 
 def saved(document):
@@ -86,6 +88,68 @@ class Wiki:
 
 @unittest.skipUnless(readers_installed, "Install the backend document readers to test attachments")
 class AttachmentTests(unittest.TestCase):
+    def test_inventory_database_relationships_and_batch_coordinates(self):
+        root = {"id": "100", "title": "Parts Database"}
+        child = {"id": "101", "title": "Reference cases", "ancestors": [root]}
+        self.assertEqual(inventory_scopes(child, {"100": root, "101": child}), ["100"])
+        order_child = {"id": "102", "title": "December", "ancestors": [{"id": "200", "title": "Order Request / Purchased Items"}]}
+        self.assertEqual(inventory_scopes(order_child, {}), ["200"])
+        self.assertEqual(inventory_scopes({"id": "103", "title": "Notes"}, {}), [])
+
+        book = Workbook()
+        sheet = book.active
+        sheet.title = "Fixtures"
+        sheet.append(["Record", "Name", "Notes", "Batch", "Slots"])
+        sheet.append(["C9001", "Marigold", "Do not use", "2025-12-01", "RZ4_L01_10"])
+        sheet.append([None, None, None, "2025-12-02", "RZ3-L05-11", "RZ3_L05_100"])
+        sheet.append([None, None, None, "2025-12-03", "RZ3_L05_01"])
+        sheet.append([])
+        sheet.append([None, None, None, "2025-12-04", "RZ3_L05_44"])
+        sheet.append(["C9002", "Orchid", None, "2025-12-05", "RZ3_L05_30"])
+        with patch("wiki_attachments.MAX_SHEET_ROWS", 3):
+            content = extract_sections("fixtures.xlsx", saved(book), inventory=True)
+        self.assertIn("raw rows omitted", content)
+        self.assertNotIn("RZ3_L05_44", content)
+        export = sync.render_markdown("Reference cases — fixtures.xlsx", "attachment-92", Wiki.base + "/fixture",
+                                      content, parent_id="101", scopes=("100",))
+        chunks = rag.parse_and_chunk_markdown(export)
+        self.assertTrue(all(ch["parent_id"] == "101" for ch in chunks))
+        hits = inventory_hits("Where is C9001 stored?", chunks, None, 4)
+        boxes = boxes_for_hits("Where is C9001 stored?", [chunks[index] for index in hits])
+        self.assertEqual({box["batch"]: box["slots"] for box in boxes},
+                         {"2025-12-01": [10], "2025-12-02": [11, 100], "2025-12-03": [1]})
+        self.assertEqual([box["batch"] for box in boxes if box["restricted"]], ["2025-12-01"])
+        self.assertEqual(boxes_for_hits("no identifier", chunks), [])
+
+        async def exercise_chat():
+            async def search(query, top_k):
+                return [chunks[index] for index in hits[:top_k]]
+
+            async def model(messages, **options):
+                yield "Fixture found"
+
+            with patch.object(rag.rag_index, "search", search), patch.object(rag, "stream_ollama", model):
+                response = await rag.chat(rag.ChatRequest(query="Where is C9001 stored?"))
+                events = [json.loads(part.removeprefix("data: ")) async for part in response.body_iterator
+                          if part.startswith("data: ")]
+            self.assertEqual(events[0]["inventory_boxes"], boxes)
+            self.assertEqual(events[-1]["type"], "done")
+
+        asyncio.run(exercise_chat())
+
+    def test_named_inventory_prefers_attachment_evidence(self):
+        def chunk(title, body, *, source_id, scope, parent=""):
+            markdown = sync.render_markdown(title, source_id, Wiki.base, body, parent_id=parent, scopes=(scope,))
+            return rag.parse_and_chunk_markdown(markdown)[0]
+
+        chunks = [
+            chunk("Parts Database", "## Wiki attachments\n\nParts register.xlsx", source_id="100", scope="100"),
+            chunk("Other Database", "Box 9 — Marigold", source_id="200", scope="200"),
+            chunk("Parts workbook", "Marigold | Box 2", source_id="attachment-2", scope="100", parent="101"),
+        ]
+        self.assertEqual(inventory_hits("Look up Marigold in the Parts Database", chunks, [9, 100, 1], 2), [2, 0])
+        self.assertEqual(inventory_hits("Find Marigold on https://example.invalid/wiki/pages/100", chunks, [9, 100, 1], 2), [2, 0])
+
     def test_word_and_powerpoint_text_and_tables(self):
         doc = Document()
         doc.add_paragraph("Quarterly calendar")
@@ -126,6 +190,7 @@ class AttachmentTests(unittest.TestCase):
         report = sync.AttachmentReport()
         docs = sync.crawl_with_attachments(wiki, wiki.base, "CAL", 1, report=report)
         self.assertEqual([item["id"] for item in docs], ["1"])
+        self.assertIn("extraction failed", docs[0]["attachment_manifest"][0])
         report.record("Blank.png", "https://example.invalid/wiki/image", "No OCR text")
         report.record("<Invalid>.png", "https://example.invalid/wiki/attachment", "Unreadable", "Check format.")
         with TemporaryDirectory() as directory:

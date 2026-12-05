@@ -12,6 +12,7 @@ from io import BytesIO, StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
+from wiki_inventory import BatchRows
 
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".heic", ".heif"}
 DELIMITERS = {".csv": ",", ".tsv": "\t"}
@@ -154,6 +155,7 @@ def _sheet_markdown(
     max_chars: int | None = None,
     wide_cols: int | None = None,
     wide_rows: int | None = None,
+    batch_rows: BatchRows | None = None,
 ):
     """Render a worksheet in full when bounded, or as a searchable dataset summary when oversized."""
     row_cap = MAX_SHEET_ROWS if max_rows is None else max_rows
@@ -171,6 +173,8 @@ def _sheet_markdown(
     summarized = False
 
     for i, row in enumerate(rows, 1):
+        if batch_rows is not None:
+            batch_rows.add(i, row)
         occupied = sum(v is not None and bool(str(v).strip()) for v in row)
         if not occupied:
             continue
@@ -341,7 +345,16 @@ def _pdf_pages(data):
             renderer.close()
 
 
-def extract_sections(filename, content):
+def _sheet_sections(sheets, inventory):
+    for name, rows in sheets:
+        batches = BatchRows() if inventory else None
+        text = _sheet_markdown(rows, batch_rows=batches)
+        if batches and batches.lines:
+            yield f"Inventory locations · {name}", "\n\n".join(batches.lines)
+        yield name, text
+
+
+def extract_sections(filename, content, *, inventory=False):
     """Return Markdown sections with a citable page, sheet, or slide label."""
     suffix = Path(filename).suffix.lower()
     if suffix not in SUPPORTED:
@@ -358,7 +371,7 @@ def extract_sections(filename, content):
         sections = [("Document", _decode_text(content))]
     elif suffix in DELIMITERS:
         rows = csv.reader(StringIO(_decode_text(content), newline=""), delimiter=DELIMITERS[suffix])
-        sections = [("Table", _sheet_markdown(rows))]
+        sections = _sheet_sections([("Table", rows)], inventory)
     elif suffix in IMAGE_SUFFIXES:
         sections = _image_pages(data)
     elif suffix == ".pdf":
@@ -368,10 +381,7 @@ def extract_sections(filename, content):
     elif suffix == ".pptx":
         sections = _slides(data)
     elif suffix in {".xls", ".xlsx", ".xlsm"}:
-        sections = (
-            (f"Worksheet {name}", _sheet_markdown(rows))
-            for name, rows in _sheets(data, suffix)
-        )
+        sections = _sheet_sections(((f"Worksheet {name}", rows) for name, rows in _sheets(data, suffix)), inventory)
     else:
         tool = "antiword" if suffix == ".doc" else "catppt"
         executable = shutil.which(tool)
