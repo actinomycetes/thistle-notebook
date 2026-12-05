@@ -705,18 +705,22 @@ class AttachmentTests(unittest.TestCase):
                 return events[0]
 
         # 1. Duplicate ID follow-up keeps Alpha Database scope for both sources and storage grids
-        ev_dup = asyncio.run(run_chat("Show the entry for C9001"))
-        self.assertEqual([slot for box in ev_dup.get("inventory_boxes", []) for slot in box["slots"]], [10])
-        src_titles = [s["title"] for s in ev_dup["sources"]]
-        self.assertTrue(any("Alpha Database" in t for t in src_titles))
-        self.assertFalse(any("Beta Database" in t for t in src_titles))
+        for phrasing in ("Show the entry for C9001", "Describe the same entry for C9001"):
+            with self.subTest(phrasing=phrasing):
+                ev_dup = asyncio.run(run_chat(phrasing))
+                self.assertEqual([slot for box in ev_dup.get("inventory_boxes", []) for slot in box["slots"]], [10])
+                src_titles = [s["title"] for s in ev_dup["sources"]]
+                self.assertTrue(any("Alpha Database" in t for t in src_titles))
+                self.assertFalse(any("Beta Database" in t for t in src_titles))
 
         # 2. Explicitly changing scope overrides Alpha Database with Beta Database
-        ev_changed = asyncio.run(run_chat("Show the entry for C9001 in Beta Database"))
-        self.assertEqual([slot for box in ev_changed.get("inventory_boxes", []) for slot in box["slots"]], [20])
-        changed_titles = [s["title"] for s in ev_changed["sources"]]
-        self.assertTrue(any("Beta Database" in t for t in changed_titles))
-        self.assertFalse(any("Alpha Database" in t for t in changed_titles))
+        for phrasing in ("Show the entry for C9001 in Beta Database", "Describe the same entry for C9001 in Beta Database"):
+            with self.subTest(phrasing=phrasing):
+                ev_changed = asyncio.run(run_chat(phrasing))
+                self.assertEqual([slot for box in ev_changed.get("inventory_boxes", []) for slot in box["slots"]], [20])
+                changed_titles = [s["title"] for s in ev_changed["sources"]]
+                self.assertTrue(any("Beta Database" in t for t in changed_titles))
+                self.assertFalse(any("Alpha Database" in t for t in changed_titles))
 
         # 3. Follow-up without an ID keeps Alpha Database scope and does not emit C9001's box grid
         ev_no_id = asyncio.run(run_chat("Show the entry for BCBL1 cell lines"))
@@ -725,12 +729,15 @@ class AttachmentTests(unittest.TestCase):
         self.assertTrue(any("Alpha Database" in t for t in no_id_titles))
         self.assertFalse(any("Beta Database" in t for t in no_id_titles))
 
-        # 4. Self-contained topic change does NOT inject stock terms or inherit Alpha Database scope
-        rq_topic, scope_topic = resolve_inventory_context("How do I export a notebook?", history, chunks)
-        self.assertEqual(rq_topic, "How do I export a notebook?")
-        self.assertIsNone(scope_topic)
-        ev_topic = asyncio.run(run_chat("How do I export a notebook?"))
-        self.assertEqual(ev_topic["sources"][0]["title"], "Notebook Export Guide")
+        # 4. Self-contained topic changes do NOT inject stock terms, inherit scope, or emit grids
+        for topic_q in ("How do I export a notebook?", "Describe notebook export"):
+            with self.subTest(topic_q=topic_q):
+                rq_topic, scope_topic = resolve_inventory_context(topic_q, history, chunks)
+                self.assertEqual(rq_topic, topic_q)
+                self.assertIsNone(scope_topic)
+                ev_topic = asyncio.run(run_chat(topic_q))
+                self.assertNotIn("inventory_boxes", ev_topic)
+                self.assertEqual(ev_topic["sources"][0]["title"], "Notebook Export Guide")
 
         # 5. Abbreviated inventory follow-up still inherits stock context and scope
         rq_short, scope_short = resolve_inventory_context("What about BCBL1?", history, chunks)

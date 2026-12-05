@@ -113,10 +113,10 @@ def _history_user_turns(history):
 
 def _is_inventory_followup(raw):
     """Return True only when `raw` looks like an inventory/stock follow-up, not a topic change."""
-    if _SELF_CONTAINED_QUESTION.search(raw):
-        return False
     if LOOKUP.search(raw) or ITEM_ID.search(raw) or _FOLLOWUP_INVENTORY_CUE.search(raw) or _FOLLOWUP_ELLIPSIS.search(raw):
         return True
+    if _SELF_CONTAINED_QUESTION.search(raw):
+        return False
     words = re.findall(r"[A-Za-z0-9][A-Za-z0-9._-]*", raw)
     return 1 <= len(words) <= 3 and bool(_query_entity_keys(raw))
 
