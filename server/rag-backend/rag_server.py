@@ -29,6 +29,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from wiki_inventory import (
+    ATTACHMENT_DOWNLOAD_LINK,
     INVENTORY_SECTION,
     ITEM_ID,
     STORAGE_QUERY,
@@ -1026,6 +1027,9 @@ class HybridIndex:
             sparse_order = [idx for idx in ranked[:pool] if bm25_scores[idx] > 0]
 
         resolved_scope = inventory_scope(query, state.chunks) if scope is None else scope
+        explicit_attachment_link = bool(ATTACHMENT_DOWNLOAD_LINK.search(query))
+        if explicit_attachment_link and resolved_scope is not None and not resolved_scope:
+            return []
         proto_index = state.protocol_index or build_protocol_index(state.chunks)
         proto_ctx = (
             protocol_context
@@ -1060,19 +1064,24 @@ class HybridIndex:
             proto_limit = min(top_k, max(2, (top_k * 2) // 3))
         else:
             proto_limit = max(1, top_k // 2)
-        protocols = protocol_hits(
-            query,
-            state.chunks,
-            bm25_scores,
-            dense_order,
-            proto_limit,
-            protocol_index=proto_index,
-            context=proto_ctx,
+        protocols = (
+            []
+            if explicit_attachment_link
+            else protocol_hits(
+                query,
+                state.chunks,
+                bm25_scores,
+                dense_order,
+                proto_limit,
+                protocol_index=proto_index,
+                context=proto_ctx,
+            )
         )
-
         if resolved_scope is not None:
             def belongs(index):
                 chunk = state.chunks[index]
+                if explicit_attachment_link:
+                    return in_inventory_scope(chunk, resolved_scope)
                 return not chunk.get("inventory_scopes") or in_inventory_scope(chunk, resolved_scope)
 
             dense_order = [i for i in dense_order if belongs(i)]

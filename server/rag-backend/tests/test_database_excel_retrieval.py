@@ -213,6 +213,107 @@ class DatabaseExcelRetrievalTests(unittest.TestCase):
         # 4. Ordinary non-inventory ancestor link (Office Home 100) must NOT resolve to Cell/Plasmid Database
         self.assertEqual(inventory_scope(f"Summarize {WIKI_BASE}/pages/100", chunks), set())
 
+    def test_explicit_download_url_requires_actual_parent_and_empty_unresolved_results(self):
+        """Missing download links return empty search/chat source lists, and download URLs match only the actual parent page."""
+        chunks = [
+            *rag.parse_and_chunk_markdown(sync.render_markdown(
+                "Office Home",
+                "100",
+                f"{WIKI_BASE}/pages/100",
+                "General office landing page and shared calendar.",
+            )),
+            *rag.parse_and_chunk_markdown(sync.render_markdown(
+                "Parts Database",
+                "500",
+                f"{WIKI_BASE}/pages/500",
+                "Parent parts inventory index.",
+                parent_id="100",
+                scopes=("500",),
+                ancestor_ids=("100",),
+            )),
+            *rag.parse_and_chunk_markdown(sync.render_markdown(
+                "Printer Records",
+                "510",
+                f"{WIKI_BASE}/pages/510",
+                "Printer spare parts subpage.",
+                parent_id="500",
+                scopes=("500",),
+                ancestor_ids=("100", "500"),
+            )),
+            *rag.parse_and_chunk_markdown(sync.render_markdown(
+                "Printer Records — Parts.xlsx",
+                "attachment-510",
+                f"{WIKI_BASE}/pages/viewpage.action?pageId=510&preview=%2F510%2F510%2FParts.xlsx",
+                "## Worksheet Printer_Parts\n\nRow 2 | A (ID): P101 | B (Name): ThermalHead",
+                parent_id="510",
+                scopes=("500",),
+                ancestor_ids=("100", "500", "510"),
+            )),
+            *rag.parse_and_chunk_markdown(sync.render_markdown(
+                "Scanner Records",
+                "520",
+                f"{WIKI_BASE}/pages/520",
+                "Scanner spare parts subpage.",
+                parent_id="500",
+                scopes=("500",),
+                ancestor_ids=("100", "500"),
+            )),
+            *rag.parse_and_chunk_markdown(sync.render_markdown(
+                "Scanner Records — Parts.xlsx",
+                "attachment-520",
+                f"{WIKI_BASE}/pages/viewpage.action?pageId=520&preview=%2F520%2F520%2FParts.xlsx",
+                "## Worksheet Scanner_Parts\n\nRow 2 | A (ID): S202 | B (Name): GlassPlaten",
+                parent_id="520",
+                scopes=("500",),
+                ancestor_ids=("100", "500", "520"),
+            )),
+        ]
+        state = rag.IndexState(chunks, None, rag.BM25Okapi([rag.tokenize_for_bm25(c["text"]) for c in chunks]))
+        index = rag.HybridIndex()
+        index._state = state
+
+        async def run_chat_default(query: str):
+            async def fake_model(messages, **options):
+                yield "OK"
+
+            with patch.object(rag.rag_index, "_state", state), patch.object(rag, "stream_ollama", fake_model):
+                response = await rag.chat(rag.ChatRequest(query=query))
+                events = [
+                    json.loads(part.removeprefix("data: "))
+                    async for part in response.body_iterator
+                    if part.startswith("data: ")
+                ]
+                return events[0]
+
+        # 1. Missing explicit workbook returns completely empty sources on both search (default top_k=8) and /api/chat
+        missing_q = f"Summarize {WIKI_BASE}/download/attachments/510/Missing.xlsx"
+        self.assertEqual(inventory_scope(missing_q, chunks), set())
+        self.assertEqual(asyncio.run(index.search(missing_q)), [])
+        self.assertEqual(asyncio.run(run_chat_default(missing_q))["sources"], [])
+
+        # 2. Ancestor page ID (500) in download URL must NOT resolve to child page's (510) workbook
+        wrong_parent_q = f"Summarize {WIKI_BASE}/download/attachments/500/Parts.xlsx"
+        self.assertEqual(inventory_scope(wrong_parent_q, chunks), set())
+        self.assertEqual(asyncio.run(index.search(wrong_parent_q)), [])
+        self.assertEqual(asyncio.run(run_chat_default(wrong_parent_q))["sources"], [])
+
+        # 3. Actual parent page URLs resolve strictly to the intended sibling workbook (no Office Home padding)
+        for pid, expected_title in (
+            ("510", "Printer Records — Parts.xlsx"),
+            ("520", "Scanner Records — Parts.xlsx"),
+        ):
+            with self.subTest(parent_id=pid):
+                q = f"Summarize {WIKI_BASE}/download/attachments/{pid}/Parts.xlsx"
+                self.assertEqual(inventory_scope(q, chunks), {f"attachment-{pid}"})
+                hits = asyncio.run(index.search(q))
+                self.assertEqual([h["title"] for h in hits], [expected_title])
+                ev = asyncio.run(run_chat_default(q))
+                self.assertEqual([s["title"] for s in ev["sources"]], [expected_title])
+
+        # 4. Ordinary unscoped searches still find Office Home normally
+        hits_home = asyncio.run(index.search("shared calendar"))
+        self.assertTrue(any(h["title"] == "Office Home" for h in hits_home), hits_home)
+
     def test_followups_protocol_guardrails_and_topic_switches(self):
         chunks = _build_database_corpus()
         state = rag.IndexState(chunks, None, rag.BM25Okapi([rag.tokenize_for_bm25(c["text"]) for c in chunks]))

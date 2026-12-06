@@ -639,9 +639,7 @@ def inventory_scope(query, chunks):
                 parent_id = str(chunk.get("parent_id", ""))
                 for dl_key in downloads:
                     dl_host, dl_page, dl_name = dl_key
-                    if dl_name != fname:
-                        continue
-                    if dl_page != parent_id and dl_page not in c_ids:
+                    if dl_name != fname or dl_page != parent_id:
                         continue
                     if dl_host and chunk_host and dl_host != chunk_host:
                         continue
