@@ -14,23 +14,24 @@ function tableToTsv(table) {
 }
 
 export function renderMarkdown(text) {
-  let src = String(text || '');
-  // Collapsible reasoning traces from models that emit <think>...</think>
-  src = src.replace(
-    /<think>([\s\S]*?)(<\/think>|$)/g,
-    (_, t) => `\n<details class="think"><summary>Model reasoning</summary>\n\n${t.trim()}\n\n</details>\n`,
-  );
-
+  const raw = String(text || '');
   const el = document.createElement('div');
   el.className = 'md';
 
   if (window.marked && window.DOMPurify) {
+    // Collapsible reasoning traces from models that emit <think>...</think>
+    const src = raw.replace(
+      /<think>([\s\S]*?)(<\/think>|$)/g,
+      (_, t) => `\n<details class="think"><summary>Model reasoning</summary>\n\n${t.trim()}\n\n</details>\n`,
+    );
     const rawHtml = window.marked.parse(src, { gfm: true, breaks: true });
     el.innerHTML = window.DOMPurify.sanitize(rawHtml, {
       ADD_TAGS: ['details', 'summary'],
+      FORBID_ATTR: ['style'],
+      ALLOW_DATA_ATTR: false,
     });
   } else {
-    el.textContent = src;
+    el.textContent = raw;
     return el;
   }
 

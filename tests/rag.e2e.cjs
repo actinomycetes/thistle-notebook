@@ -249,7 +249,14 @@ const ok = (c, m) => { log.push((c ? 'PASS ' : 'FAIL ') + m); if (!c) process.ex
   await page.fill('#wikiRagInput', 'Try university-hosted ELM model');
   await page.click('#wikiRagSubmit');
   await page.waitForFunction(n => document.querySelectorAll('.wiki-rag-msg.assistant').length >= n, 2);
-  ok(ragRequests.length === countBefore + 1 && ragRequests.at(-1).provider === 'elm' && ragRequests.at(-1).elm_api_key === 'elm-test-key', 'on-campus ELM model succeeds and reuses active TN ELM key');
+  ok(
+    ragRequests.length === countBefore + 1
+      && ragRequests.at(-1).provider === 'elm'
+      && ragRequests.at(-1).model === 'Qwen/Qwen3.5-397B-A17B-FP8'
+      && ragRequests.at(-1).on_campus_only === true
+      && ragRequests.at(-1).elm_api_key === 'elm-test-key',
+    'on-campus ELM model succeeds with explicit model/residency flag and reuses active TN ELM key',
+  );
 
   // 7. Interrupted answers (provider error after partial text, and EOF without done) cannot be inserted as complete and stay marked incomplete after reload
   await page.click('#wikiRagSettingsToggle');

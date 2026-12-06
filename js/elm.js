@@ -2,6 +2,7 @@
 // ELM is the ONLY network destination for user data; the page's Content-Security-Policy enforces this.
 
 export const DEFAULT_BASE = 'https://elm.edina.ac.uk/api/v1';
+export const DEFAULT_ELM_MODEL = 'Qwen/Qwen3.5-397B-A17B-FP8';
 
 // Context windows from the ELM help page (Nov 2026); others are estimated in classify().
 const KNOWN_CONTEXT = {
@@ -11,15 +12,41 @@ const KNOWN_CONTEXT = {
   'meta-llama/Llama-3.3-70B-Instruct': 128000,
 };
 
-export function classify(id) {
-  const low = id.toLowerCase();
-  const local = id.includes('/'); // ELM's University-hosted vLLM models use "org/name" ids
+export const CAMPUS_ELM_ORGS = new Set([
+  'qwen',
+  'meta-llama',
+  'mistralai',
+  'utter-project',
+  'deepseek-ai',
+  'google',
+  'microsoft',
+]);
+
+// University-hosted embedding-only orgs on EDINA ELM (not chat models in RAG backend ON_CAMPUS_ELM_ORGS).
+export const CAMPUS_ELM_EMBEDDING_ORGS = new Set([
+  'snowflake',
+]);
+
+export function classify(id, campusOrgs = null) {
+  const s = String(id || '').trim();
+  const low = s.toLowerCase();
+  const slash = s.indexOf('/');
+  const org = slash > 0 ? low.slice(0, slash) : '';
+  const name = slash > 0 ? low.slice(slash + 1) : low;
   let kind = 'chat';
   if (low.includes('embed')) kind = 'embedding';
   else if (/whisper|transcribe/.test(low)) kind = 'transcription';
   else if (/tts|dall-e|gpt-image|-audio|realtime/.test(low)) kind = 'other';
   else if (/moderation|safety|guard/.test(low)) kind = 'moderation';
   else if (/^(babbage|davinci)|^gpt-3\.5-turbo-instruct/.test(low)) kind = 'other';
+  // ELM's University-hosted vLLM models come from allowlisted open-weight orgs without cloud suffixes.
+  const orgSet = campusOrgs instanceof Set
+    ? campusOrgs
+    : (Array.isArray(campusOrgs)
+      ? new Set(campusOrgs.map(o => String(o || '').trim().toLowerCase()).filter(Boolean))
+      : CAMPUS_ELM_ORGS);
+  const allowedOrg = orgSet.has(org) || (!campusOrgs && kind === 'embedding' && CAMPUS_ELM_EMBEDDING_ORGS.has(org));
+  const local = slash > 0 && !!name && allowedOrg && !/(?::|-)cloud\b/i.test(name);
   let vision, reasoning, context;
   if (local) {
     vision = /qwen3\.5|mistral-small-4/.test(low);
@@ -90,7 +117,10 @@ export class ELM {
   async models(refresh = false) {
     if (this._models && !refresh) return this._models;
     const j = await this.req('/models', { method: 'GET' });
-    this._models = (j.data || []).map(m => classify(m.id)).sort((a, b) => (b.local - a.local) || a.id.localeCompare(b.id));
+    const qwenRank = id => (id === DEFAULT_ELM_MODEL ? 2 : (/^qwen\//i.test(id) ? 1 : 0));
+    this._models = (j.data || [])
+      .map(m => classify(m.id))
+      .sort((a, b) => (b.local - a.local) || (qwenRank(b.id) - qwenRank(a.id)) || a.id.localeCompare(b.id));
     return this._models;
   }
   info(id) { return (this._models || []).find(m => m.id === id) || classify(id); }

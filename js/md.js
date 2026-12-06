@@ -3,47 +3,65 @@ import { zip } from './zip.js';
 import { esc } from './util.js';
 import { fixTargets } from './labnote.js';
 
-export function renderMarkdown(text, { cites = {}, web = [], onCite, cardSlot, labSlot, tableTools } = {}) {
+export function renderMarkdown(text, { cites = {}, web = [], onCite, cardSlot, labSlot, tableTools, citations = true, cards = true, restrictLinks = false } = {}) {
   let src = String(text || '');
   // reasoning traces from some models
   src = src.replace(/<think>([\s\S]*?)(<\/think>|$)/g, (_, t) => `\n<details class="think"><summary>Model reasoning</summary>\n\n${t.trim()}\n\n</details>\n`);
-  // analysis requests become cards
-  let k = 0;
-  src = src.replace(/```thistle-plot\s*\n[\s\S]*?(```|$)/g, () => `\n<div class="tp-slot" data-k="${k++}"></div>\n`);
-  // lab note updates become cards too (Accept / Edit / Reject); while streaming, an unfinished block shows as a placeholder
-  let j = 0;
-  src = src.replace(/```lab-note\s*\n[\s\S]*?(```|$)/g, (all, end) => end ? `\n<div class="lab-slot" data-k="${j++}"></div>\n` : '\n<div class="lab-slot pending">📓 writing a lab note update…</div>\n');
-  const html = window.DOMPurify.sanitize(window.marked.parse(src, { gfm: true, breaks: false }), { ADD_TAGS: ['details', 'summary'] });
+  if (cards) {
+    // analysis requests become cards
+    let k = 0;
+    src = src.replace(/```thistle-plot\s*\n[\s\S]*?(```|$)/g, () => `\n<div class="tp-slot" data-k="${k++}"></div>\n`);
+    // lab note updates become cards too (Accept / Edit / Reject); while streaming, an unfinished block shows as a placeholder
+    let j = 0;
+    src = src.replace(/```lab-note\s*\n[\s\S]*?(```|$)/g, (all, end) => end ? `\n<div class="lab-slot" data-k="${j++}"></div>\n` : '\n<div class="lab-slot pending">📓 writing a lab note update…</div>\n');
+  }
+  const html = window.DOMPurify.sanitize(window.marked.parse(src, { gfm: true, breaks: false }), {
+    ADD_TAGS: ['details', 'summary'],
+    FORBID_ATTR: ['style'],
+    ALLOW_DATA_ATTR: false,
+    ...(cards ? { ADD_ATTR: ['data-k'] } : {}),
+  });
   const el = document.createElement('div'); el.className = 'md'; el.innerHTML = html;
-  el.querySelectorAll('a[href]').forEach(a => { a.target = '_blank'; a.rel = 'noopener noreferrer'; });
-  // citation chips
-  const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, { acceptNode: n => n.parentElement.closest('code,pre,a') ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT });
-  const nodes = []; while (walker.nextNode()) nodes.push(walker.currentNode);
-  const re = /\[((?:W?\d+)(?:\s*[,;–-]\s*W?\d+)*)\]/g;
-  for (const node of nodes) {
-    if (!re.test(node.nodeValue)) continue; re.lastIndex = 0;
-    const frag = document.createDocumentFragment(); let last = 0, m;
-    while ((m = re.exec(node.nodeValue))) {
-      frag.append(node.nodeValue.slice(last, m.index));
-      const ids = [];
-      m[1].split(/\s*[,;]\s*/).forEach(part => {
-        const r = part.match(/^(W?)(\d+)\s*[–-]\s*W?(\d+)$/);
-        if (r) for (let i = +r[2]; i <= Math.min(+r[3], +r[2] + 30, Number.MAX_SAFE_INTEGER); i++) ids.push(r[1] + i); else ids.push(part.trim());
-      });
-      const wrap = document.createElement('span'); wrap.className = 'cites';
-      ids.forEach(id => {
-        const isW = id.startsWith('W'), n = +id.replace('W', ''), c = isW ? web[n - 1] : cites[n];
-        const b = document.createElement(isW && c ? 'a' : 'button');
-        b.className = 'cite' + (c ? '' : ' missing'); b.textContent = id;
-        if (isW && c) { b.href = c.url; b.target = '_blank'; b.rel = 'noopener noreferrer'; b.title = c.title; }
-        else if (c) { b.title = `${c.source} — ${c.loc}`; b.onclick = e => onCite?.(n, c, e); }
-        else b.title = 'This citation number was not in the context sent to the model';
-        wrap.append(b);
-      });
-      frag.append(wrap); last = re.lastIndex;
+  el.querySelectorAll('a[href]').forEach(a => {
+    const href = (a.getAttribute('href') || '').trim();
+    if (restrictLinks && !/^https?:\/\//i.test(href)) {
+      const span = document.createElement('span');
+      span.textContent = a.textContent;
+      a.replaceWith(span);
+      return;
     }
-    frag.append(node.nodeValue.slice(last));
-    node.replaceWith(frag);
+    a.target = '_blank'; a.rel = 'noopener noreferrer';
+  });
+  // citation chips
+  if (citations) {
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, { acceptNode: n => n.parentElement.closest('code,pre,a') ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT });
+    const nodes = []; while (walker.nextNode()) nodes.push(walker.currentNode);
+    const re = /\[((?:W?\d+)(?:\s*[,;–-]\s*W?\d+)*)\]/g;
+    for (const node of nodes) {
+      if (!re.test(node.nodeValue)) continue; re.lastIndex = 0;
+      const frag = document.createDocumentFragment(); let last = 0, m;
+      while ((m = re.exec(node.nodeValue))) {
+        frag.append(node.nodeValue.slice(last, m.index));
+        const ids = [];
+        m[1].split(/\s*[,;]\s*/).forEach(part => {
+          const r = part.match(/^(W?)(\d+)\s*[–-]\s*W?(\d+)$/);
+          if (r) for (let i = +r[2]; i <= Math.min(+r[3], +r[2] + 30, Number.MAX_SAFE_INTEGER); i++) ids.push(r[1] + i); else ids.push(part.trim());
+        });
+        const wrap = document.createElement('span'); wrap.className = 'cites';
+        ids.forEach(id => {
+          const isW = id.startsWith('W'), n = +id.replace('W', ''), c = isW ? web[n - 1] : cites[n];
+          const b = document.createElement(isW && c ? 'a' : 'button');
+          b.className = 'cite' + (c ? '' : ' missing'); b.textContent = id;
+          if (isW && c) { b.href = c.url; b.target = '_blank'; b.rel = 'noopener noreferrer'; b.title = c.title; }
+          else if (c) { b.title = `${c.source} — ${c.loc}`; b.onclick = e => onCite?.(n, c, e); }
+          else b.title = 'This citation number was not in the context sent to the model';
+          wrap.append(b);
+        });
+        frag.append(wrap); last = re.lastIndex;
+      }
+      frag.append(node.nodeValue.slice(last));
+      node.replaceWith(frag);
+    }
   }
   // Export buttons under each table (index matches extractTables(), which skips reasoning blocks too).
   // Must run before analysis cards are inserted: Thistle Plot result tables are not part of the Markdown
@@ -51,8 +69,8 @@ export function renderMarkdown(text, { cites = {}, web = [], onCite, cardSlot, l
     let ti = 0;
     el.querySelectorAll('table').forEach(t => { if (!t.closest('details.think')) t.after(tableTools(ti++)); });
   }
-  if (cardSlot) el.querySelectorAll('.tp-slot').forEach(s => cardSlot(+s.dataset.k, s));
-  if (labSlot) el.querySelectorAll('.lab-slot:not(.pending)').forEach(s => labSlot(+s.dataset.k, s));
+  if (cards && cardSlot) el.querySelectorAll('.tp-slot').forEach(s => cardSlot(+s.dataset.k, s));
+  if (cards && labSlot) el.querySelectorAll('.lab-slot:not(.pending)').forEach(s => labSlot(+s.dataset.k, s));
   return el;
 }
 

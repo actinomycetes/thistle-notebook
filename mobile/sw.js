@@ -14,6 +14,8 @@ const SHELL_ASSETS = [
   './js/md.js',
   './js/util.js',
   './js/version.js',
+  './js/vendor/marked.min.js',
+  './js/vendor/purify.min.js',
   './manifest.webmanifest',
   './icons/icon.svg',
   './icons/apple-touch-icon.png',
@@ -27,9 +29,9 @@ function shellUrls() {
 }
 
 self.addEventListener('install', event => {
-  const urls = [...shellUrls()];
+  const requests = [...shellUrls()].map(url => new Request(url, { cache: 'reload' }));
   event.waitUntil(
-    caches.open(CACHE_NAME).then(cache => cache.addAll(urls)).then(() => self.skipWaiting()),
+    caches.open(CACHE_NAME).then(cache => cache.addAll(requests)).then(() => self.skipWaiting()),
   );
 });
 
@@ -50,17 +52,23 @@ self.addEventListener('fetch', event => {
   if (url.origin !== self.location.origin) return;
   if (!shellUrls().has(url.href)) return;
 
+  const fallbackFromCache = () =>
+    caches.open(CACHE_NAME)
+      .then(cache => cache.match(req))
+      .then(cached => cached || new Response('Offline', { status: 503, headers: { 'Content-Type': 'text/plain; charset=utf-8' } }));
+
   // Network-first for declared shell assets so GitHub Pages updates appear immediately,
-  // falling back strictly to this app's own cache when offline.
+  // falling back strictly to this app's own cache on 5xx responses or offline errors.
   event.respondWith(
     fetch(req)
       .then(res => {
+        if (res && res.status >= 500) return fallbackFromCache();
         if (res && res.ok && res.type === 'basic') {
           const clone = res.clone();
-          caches.open(CACHE_NAME).then(cache => cache.put(req, clone)).catch(() => {});
+          event.waitUntil(caches.open(CACHE_NAME).then(cache => cache.put(req, clone)).catch(() => {}));
         }
         return res;
       })
-      .catch(() => caches.open(CACHE_NAME).then(cache => cache.match(req))),
+      .catch(fallbackFromCache),
   );
 });
