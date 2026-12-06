@@ -26,6 +26,7 @@ class OwnerAccessTests(unittest.IsolatedAsyncioTestCase):
         }
         self.denied = {"101"}
         self.denied_by_pat = {}
+        self.pat_user_keys = {"owner": "fixture-owner-key"}
         self.version = 3
         self.attachment_parent = "100"
         self.page_failure = None
@@ -79,7 +80,8 @@ class OwnerAccessTests(unittest.IsolatedAsyncioTestCase):
         if request.url.path.endswith("/user/current"):
             if pat == "Bearer shared-lab-token":
                 return httpx.Response(200, json={"type": "anonymous"})
-            key = "fixture-owner-key" if pat == "Bearer owner" else pat.removeprefix("Bearer ") + "-user-key"
+            token = pat.removeprefix("Bearer ")
+            key = self.pat_user_keys.get(token, token + "-user-key")
             return httpx.Response(200, json={"type": "known", "userKey": key})
         source_id = request.url.path.rsplit("/", 1)[-1]
         if source_id in self.denied_by_pat.get(pat, self.denied):
@@ -156,6 +158,45 @@ class OwnerAccessTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Samples.xlsx", colleague.text)
         self.assertNotIn("Restricted notes.", self.model_messages[0][0]["content"])
         self.assertNotIn("Verified notes.", self.model_messages[1][0]["content"])
+
+    async def test_member_elm_uses_only_verified_evidence_and_the_separate_elm_key(self):
+        dispatched = []
+
+        async def elm(messages, model, api_key):
+            dispatched.append((messages, model, api_key))
+            yield "Synthetic University ELM answer."
+
+        campus_model = "Qwen/fixture"
+        with patch.object(rag, "stream_elm", elm):
+            for params in (
+                {"model": "gpt-4o", "elm_api_key": "fixture-elm-key"},
+                {"model": campus_model, "elm_api_key": ""},
+                {"model": campus_model, "elm_api_key": "ordinary"},
+            ):
+                response = await self.chat(provider="elm", on_campus_only=False, **params)
+                self.assertEqual(response.status_code, 400)
+            self.assertEqual(dispatched, [])
+            response = await self.chat(provider="elm", model=campus_model, elm_api_key="fixture-elm-key")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("Synthetic University ELM answer.", response.text)
+        self.assertNotIn("Restricted", response.text)
+        [(messages, model, key)] = dispatched
+        self.assertEqual((model, key), (campus_model, "fixture-elm-key"))
+        self.assertIn("Verified notes.", messages[0]["content"])
+        self.assertNotIn("Restricted notes.", messages[0]["content"])
+
+    async def test_member_health_matches_account_across_pat_rotation(self):
+        async def health(pat):
+            response = await self.client.get("/api/member/health", headers={"Authorization": f"Bearer {pat}"})
+            self.assertEqual(response.status_code, 200)
+            return response.json()
+
+        original = await health("ordinary")
+        self.pat_user_keys["ordinary-renewed"] = "ordinary-user-key"
+        self.assertEqual(original["pat_account"], (await health("ordinary-renewed"))["pat_account"])
+        self.assertNotEqual(original["pat_account"], (await health("colleague"))["pat_account"])
+        self.assertNotIn("ordinary-user-key", str(original))
+        self.assertIn("qwen", original["on_campus_elm_orgs"])
 
     async def test_member_excerpts_sources_and_grid_use_current_permissions(self):
         response = await self.chat(history=[{"role": "assistant", "content": "Untrusted old answer"}])

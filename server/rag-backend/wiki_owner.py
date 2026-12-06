@@ -48,6 +48,7 @@ async def open_wiki(authorization, *, owner_key=None):
                 raise HTTPException(401, "The wiki did not return a verified account identifier.")
             if owner_key is not None and not hmac.compare_digest(actual_key.encode(), owner_key.encode()):
                 raise HTTPException(403, "Owner PAT access is not granted to this account.")
+            access.user_key = actual_key
             yield access
         finally:
             pending = [task for task in access.requests.values() if not task.done()]

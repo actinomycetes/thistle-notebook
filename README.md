@@ -57,7 +57,7 @@ The app's **❓ Help** links to all of these:
 
 1. Open **📘 AI Assist** or press **Alt+W**. In **Settings**, verify your University Wiki personal access token (PAT).
    Use **How to create a wiki PAT** in Settings if you need one.
-2. Select a local Ollama model and ask a wiki question. Each query uses your Wiki permissions for pages and attachments.
+2. Select a local Ollama or University-hosted ELM model and ask a wiki question. ELM uses your own ELM API key. Each query uses your Wiki permissions for pages and attachments.
 3. If the backend offers **Auto**, choose it in the model picker. Each answer shows the model that ran.
 
 The configured owner can search the full synced index from the [owner URL](https://actinomycetes.github.io/thistle-notebook/?wiki-owner=1) with a current owner PAT.

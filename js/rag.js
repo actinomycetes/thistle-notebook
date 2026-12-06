@@ -3,7 +3,7 @@
 // renders cited Markdown safely via js/md.js, respects notebook privacy (On-campus only),
 // and inserts answers through the signed ELN workflow or active Lab note rich editor.
 
-import { WIKI_PAT_AVAILABLE, WIKI_PAT_REQUESTED, WIKI_STATUS_POLL_MS, exchangeWikiPat, patRejectionMessage, wikiPatRequest, preparePatFields, wikiApiUrl, wikiPatServer } from '../mobile/js/wiki-pat-pilot.js';
+import { WIKI_MEMBER_PAT, WIKI_PAT_AVAILABLE, WIKI_PAT_REQUESTED, WIKI_STATUS_POLL_MS, exchangeWikiPat, fetchVerifiedPatHealth, patAccountChanged, patRejectionMessage, wikiPatRequest, preparePatFields, wikiApiUrl, wikiPatServer } from '../mobile/js/wiki-pat-pilot.js';
 
 export const DEFAULT_RAG_URL = 'https://lab-wiki-rag.tagawa-lab.org';
 const CFG_KEY = 'tn.wikiRag';
@@ -631,7 +631,7 @@ export function createWikiRag(ctx) {
       elmModels: currentElmModels(),
       defaultLocalModel: serverModels.defaultLocal,
       defaultElmModel: serverModels.defaultElm,
-      onCampusOnly: !!onCampusOnly?.(),
+      onCampusOnly: WIKI_MEMBER_PAT || !!onCampusOnly?.(),
       localAuto: serverModels.localAuto || (!serverModels.healthChecked && desired === AUTO_MODEL_VALUE),
       classifyModel,
       onCampusElmOrgs: serverModels.onCampusElmOrgs,
@@ -652,7 +652,7 @@ export function createWikiRag(ctx) {
       elmModels: currentElmModels(),
       defaultLocalModel: serverModels.defaultLocal,
       defaultElmModel: serverModels.defaultElm,
-      onCampusOnly: !!onCampusOnly?.(),
+      onCampusOnly: WIKI_MEMBER_PAT || !!onCampusOnly?.(),
       localAuto: serverModels.localAuto || (!serverModels.healthChecked && desired === AUTO_MODEL_VALUE),
       classifyModel,
       onCampusElmOrgs: serverModels.onCampusElmOrgs,
@@ -690,7 +690,7 @@ export function createWikiRag(ctx) {
       elmModels: currentElmModels(),
       defaultLocalModel: serverModels.defaultLocal,
       defaultElmModel: serverModels.defaultElm,
-      onCampusOnly: !!onCampusOnly?.(),
+      onCampusOnly: WIKI_MEMBER_PAT || !!onCampusOnly?.(),
       localAuto: serverModels.localAuto || (!serverModels.healthChecked && desired === AUTO_MODEL_VALUE),
       classifyModel,
       onCampusElmOrgs: serverModels.onCampusElmOrgs,
@@ -798,7 +798,7 @@ export function createWikiRag(ctx) {
 
   let healthTimer;
   let healthRequest = 0;
-  async function checkHealth(quiet = false, poll = false) {
+  async function checkHealth(quiet = false, poll = false, verifiedHealth = null) {
     clearTimeout(healthTimer);
     const request = ++healthRequest;
     const norm = WIKI_PAT_REQUESTED ? { ok: true, url: wikiPatServer } : normalizeServerUrl(cfg.serverUrl);
@@ -815,9 +815,9 @@ export function createWikiRag(ctx) {
     try {
       const headers = {};
       if (cfg.token) headers.Authorization = `Bearer ${cfg.token}`;
-      const res = await fetch(wikiApiUrl(norm.url, 'health'), { method: 'GET', headers, ...(WIKI_PAT_REQUESTED && { redirect: 'error', cache: 'no-store' }) });
+      const res = verifiedHealth ? null : await fetch(wikiApiUrl(norm.url, 'health'), { method: 'GET', headers, ...(WIKI_PAT_REQUESTED && { redirect: 'error', cache: 'no-store' }) });
       if (request !== healthRequest) return false;
-      if (!res.ok) {
+      if (res && !res.ok) {
         if (WIKI_PAT_REQUESTED && (res.status === 401 || res.status === 403)) {
           expirePatSession(patRejectionMessage(res.status));
           return false;
@@ -826,7 +826,7 @@ export function createWikiRag(ctx) {
         if (!quiet) toast(`Lab Wiki RAG server returned HTTP ${res.status}`, true);
         return false;
       }
-      const data = await res.json();
+      const data = verifiedHealth ?? await res.json();
       if (request !== healthRequest) return false;
       syncAlert.hidden = data?.wiki_sync_login_required !== true;
       serverModels.healthChecked = true;
@@ -865,6 +865,7 @@ export function createWikiRag(ctx) {
   }
 
   let patEpoch = 0;
+  let patAccount = '';
 
   function resetPatChats() {
     for (const flight of inFlightByNb.values()) {
@@ -884,6 +885,7 @@ export function createWikiRag(ctx) {
     clearTimeout(healthTimer);
     if (cfg.token) resetPatChats();
     cfg.token = '';
+    patAccount = '';
     patUi?.update(false);
     if (WIKI_PAT_AVAILABLE) cfgSaveBtn.disabled = false;
     patAlert.hidden = !message;
@@ -1288,13 +1290,14 @@ export function createWikiRag(ctx) {
 
     const elmKey = String(elmApiKey?.() || '').trim();
     const effectiveModel = currentEffectiveModel(cfg.provider, cfg.model);
-    const check = WIKI_PAT_REQUESTED ? wikiPatRequest(cfg.token, effectiveModel, cfg.topK) : validateRagRequest({
+    const check = WIKI_PAT_REQUESTED && (!WIKI_MEMBER_PAT || !cfg.token)
+      ? wikiPatRequest(cfg.token, effectiveModel, cfg.topK) : validateRagRequest({
       serverUrl: cfg.serverUrl,
       token: cfg.token,
       provider: cfg.provider,
       model: effectiveModel,
       elmKey,
-      onCampusOnly: !!onCampusOnly?.(),
+      onCampusOnly: WIKI_MEMBER_PAT || !!onCampusOnly?.(),
       classifyModel,
       onCampusElmOrgs: serverModels.onCampusElmOrgs,
     });
@@ -1334,7 +1337,7 @@ export function createWikiRag(ctx) {
       history: priorHistory,
       provider: check.provider,
       model: check.model,
-      on_campus_only: !!onCampusOnly?.(),
+      on_campus_only: WIKI_MEMBER_PAT || !!onCampusOnly?.(),
     };
     if (Number.isInteger(check.topK)) payload.top_k = check.topK;
     if (check.provider === 'elm') payload.elm_api_key = elmKey;
@@ -1529,12 +1532,13 @@ export function createWikiRag(ctx) {
       : cfgModel.value.trim();
     if (WIKI_PAT_REQUESTED) {
       if (!WIKI_PAT_AVAILABLE) return;
+      const provider = WIKI_MEMBER_PAT && cfgProvider.value === 'elm' ? 'elm' : 'local';
       const pat = cfgToken.value.trim();
       cfgToken.value = '';
       // If a verified PAT is already active and the token field was left blank, update model
       // preferences without wiping the active session.
       if (!pat && cfg.token) {
-        cfg = { ...cfg, model: chosenModel };
+        cfg = { ...cfg, provider, model: chosenModel };
         syncAllModelSelects();
         settingsPanel.hidden = true;
         toast('Lab Wiki RAG settings updated');
@@ -1549,29 +1553,20 @@ export function createWikiRag(ctx) {
       try {
         const verifiedToken = await exchangeWikiPat(pat);
         if (opEpoch !== patEpoch) return;
-        if (prevToken !== verifiedToken) resetPatChats();
-        cfg.token = verifiedToken;
-        cfg = { ...cfg, model: chosenModel };
+        const health = await fetchVerifiedPatHealth(verifiedToken);
+        if (opEpoch !== patEpoch) return;
+        if (patAccountChanged(patAccount, health.pat_account, prevToken, verifiedToken)) resetPatChats();
+        patAccount = health.pat_account || '';
+        cfg = { ...cfg, token: verifiedToken, provider, model: chosenModel };
         patAlert.hidden = true;
         patAlert.textContent = '';
         patUi?.update(true);
-        const healthy = await checkHealth(false);
-        if (opEpoch !== patEpoch) return;
-        if (healthy) {
-          settingsPanel.hidden = true;
-          toast(hadActiveToken ? 'Wiki PAT replaced and verified' : 'Wiki PAT verified');
-        } else if (hadActiveToken && cfg.token === verifiedToken) {
-          cfg.token = prevToken;
-          patUi?.update(true);
-          checkHealth(true);
-        } else if (cfg.token) {
-          expirePatSession();
-        }
+        settingsPanel.hidden = true;
+        toast(hadActiveToken ? 'Wiki PAT replaced and verified' : 'Wiki PAT verified');
+        await checkHealth(false, false, health);
       } catch (err) {
         if (opEpoch !== patEpoch) return;
         if (hadActiveToken) {
-          cfg.token = prevToken;
-          patUi?.update(true);
           checkHealth(true);
           toast(`Replacement PAT failed: ${err.message} (previous PAT kept)`, true, 5000);
         } else {

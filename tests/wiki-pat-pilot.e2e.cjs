@@ -129,6 +129,10 @@ async function checkProductionFrontend(browser, origin, mobile, owner = true) {
     let crawlerLoginRequired = true;
     let expectedPat = 'synthetic-owner-pat';
     let pendingHealthGate = null;
+    let candidateHealthChecks = 0;
+    let expectedProvider = 'local';
+    const campusModel = 'Qwen/Qwen3.5-397B-A17B-FP8';
+    const accountFor = pat => pat === 'synthetic-other-account-pat' ? 'fixture-account-2' : 'fixture-account-1';
     const armHealthGate = pat => {
       let arrivedResolve;
       let release;
@@ -143,6 +147,15 @@ async function checkProductionFrontend(browser, origin, mobile, owner = true) {
       assert.equal(route.request().headers().authorization, undefined);
       const localPath = url.pathname.replace(/^\/thistle-notebook/, '');
       await route.fulfill({ response: await route.fetch({ url: origin + localPath + url.search }) });
+    });
+    await context.addInitScript(() => sessionStorage.setItem('tn.key', 'synthetic-elm-key'));
+    await context.route('https://elm.edina.ac.uk/api/v1/**', async route => {
+      const request = route.request();
+      const headers = { 'Access-Control-Allow-Origin': hosted, 'Access-Control-Allow-Headers': 'Authorization' };
+      if (request.method() === 'OPTIONS') return route.fulfill({ status: 204, headers });
+      assert.equal(request.headers().authorization, 'Bearer synthetic-elm-key');
+      const data = request.url().endsWith('/models') ? { data: [{ id: campusModel }] } : { usage: 0, limit: 50 };
+      await route.fulfill({ headers, json: data });
     });
     await context.route(`${api}/**`, async route => {
       const request = route.request();
@@ -166,19 +179,32 @@ async function checkProductionFrontend(browser, origin, mobile, owner = true) {
           gate.arrivedResolve();
           await gate.releasePromise;
         }
-        if (auth !== `Bearer ${expectedPat}`) {
+        if (auth === 'Bearer synthetic-health-failure-pat') {
+          candidateHealthChecks += 1;
+          if (candidateHealthChecks === 2) {
+            await route.fulfill({ status: 503, headers, json: { detail: 'Synthetic health failure' } });
+            return;
+          }
+        } else if (auth !== `Bearer ${expectedPat}`) {
           await route.fulfill({ status: 401, headers, json: { detail: 'Invalid PAT' } });
           return;
         }
         await route.fulfill({ headers, json: { status: 'ok', default_local_model: 'fixture-local',
-          wiki_sync_login_required: crawlerLoginRequired } });
+          wiki_sync_login_required: crawlerLoginRequired, pat_account: accountFor(auth.slice(7)),
+          default_elm_model: campusModel, on_campus_elm_orgs: ['qwen'] } });
       } else if (endpoint === `${apiPrefix}/models`) {
         assert.equal(auth, `Bearer ${expectedPat}`);
         await route.fulfill({ headers, json: { local_models: ['fixture-local'] } });
       } else {
         assert.equal(auth, `Bearer ${expectedPat}`);
         assert.equal(endpoint, chatEndpoint);
-        assert.equal(request.postDataJSON().provider, 'local');
+        const body = request.postDataJSON();
+        assert.equal(body.provider, expectedProvider);
+        if (expectedProvider === 'elm') {
+          assert.equal(body.elm_api_key, 'synthetic-elm-key');
+          assert.equal(body.model, campusModel);
+          assert.equal(body.on_campus_only, true);
+        }
         await route.fulfill(revoke
           ? { status: 401, headers, json: { detail: 'PAT revoked' } }
           : { headers, contentType: 'text/event-stream',
@@ -217,6 +243,28 @@ async function checkProductionFrontend(browser, origin, mobile, owner = true) {
     assert.equal(await statusRow.getAttribute('data-pat-status'), 'active');
     assert.equal(await page.locator(controls.input).isDisabled(), false);
 
+    assert.equal(await page.getByText('Owner fixture answer', { exact: true }).count(), 1);
+    const healthFailed = page.waitForResponse(res => res.url().endsWith(`${apiPrefix}/health`) && res.status() === 503);
+    await page.fill(controls.token, 'synthetic-health-failure-pat');
+    await page.click(controls.verify);
+    await healthFailed;
+    await page.waitForFunction(selector => !document.querySelector(selector).disabled, controls.verify);
+    assert.equal(await page.getByText('Owner fixture answer', { exact: true }).count(), 1);
+    assert.equal(await statusRow.getAttribute('data-pat-status'), 'active');
+
+    expectedPat = 'synthetic-rotated-pat';
+    await page.fill(controls.token, expectedPat);
+    await page.click(controls.verify);
+    await page.locator(controls.verify).waitFor({ state: 'hidden' });
+    assert.equal(await page.getByText('Owner fixture answer', { exact: true }).count(), 1);
+    await page.click(controls.openSettings);
+    expectedPat = 'synthetic-other-account-pat';
+    await page.fill(controls.token, expectedPat);
+    await page.click(controls.verify);
+    await page.locator(controls.verify).waitFor({ state: 'hidden' });
+    assert.equal(await page.getByText('Owner fixture answer', { exact: true }).count(), 0);
+    await page.click(controls.openSettings);
+
     // Clear PAT during an in-flight replacement that later FAILS must keep PAT inactive & chat locked
     const failGate = armHealthGate('synthetic-slow-bad-pat');
     const failResp = page.waitForResponse(res => res.url().endsWith(`${apiPrefix}/health`) && res.status() === 401);
@@ -236,6 +284,7 @@ async function checkProductionFrontend(browser, origin, mobile, owner = true) {
     assert.equal(await page.locator(controls.input).isDisabled(), true);
 
     // Re-verify active PAT, then Clear PAT during an in-flight replacement that later SUCCEEDS
+    expectedPat = 'synthetic-owner-pat';
     await page.fill(controls.token, 'synthetic-owner-pat');
     await page.click(controls.verify);
     await page.waitForFunction(selector => !document.querySelector(selector).disabled, controls.input);
@@ -280,6 +329,22 @@ async function checkProductionFrontend(browser, origin, mobile, owner = true) {
     await page.waitForFunction(selector => !document.querySelector(selector).disabled, controls.input);
     await renewal.waitFor({ state: 'hidden' });
     await syncAlert.waitFor({ state: 'hidden' });
+    if (!owner) {
+      await page.click(controls.openSettings);
+      await page.selectOption(mobile ? '#cfgProvider' : '#ragCfgProvider', 'elm');
+      if (mobile) {
+        await page.fill('#cfgElmKey', expectedPat);
+        await page.click(controls.verify);
+        await page.getByText('Use a separate University ELM API key.', { exact: true }).waitFor();
+        await page.fill('#cfgElmKey', 'synthetic-elm-key');
+      }
+      await page.selectOption(mobile ? '#cfgModelSelect' : '#ragCfgModelSelect', campusModel);
+      await page.click(controls.verify);
+      expectedProvider = 'elm';
+      await page.fill(controls.input, 'Search with University ELM');
+      await page.click(controls.send);
+      await page.getByText('Owner fixture answer', { exact: true }).waitFor();
+    }
     assert.equal(paths[0], `${apiPrefix}/access`);
     assert.ok(paths.includes(`${apiPrefix}/models`));
     console.log(`PASS ${mobile ? 'mobile' : 'desktop'} ${mode} PAT, status/replace/clear, revocation and renewal`);

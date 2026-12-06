@@ -1630,6 +1630,11 @@ async def reindex(_auth: None = Depends(verify_token)) -> dict[str, Any]:
 
 
 async def chat(req: ChatRequest, _auth: None = Depends(verify_token)) -> StreamingResponse:
+    validate_chat_request(req)
+    return chat_response(req)
+
+
+def validate_chat_request(req: ChatRequest) -> None:
     requested_model = (req.model or "").strip()
     if req.on_campus_only:
         if req.provider == "local":
@@ -1659,7 +1664,6 @@ async def chat(req: ChatRequest, _auth: None = Depends(verify_token)) -> Streami
                 detail="elm_api_key must contain only printable ASCII characters without spaces.",
             )
 
-    return chat_response(req)
 
 
 def chat_response(req: ChatRequest, authorized=None, *, private=False) -> StreamingResponse:
@@ -1804,13 +1808,17 @@ async def member_health(response: Response, authorization: str | None = Depends(
 
 
 async def pat_health(response, authorization, *, owner_key=None):
-    async with open_wiki(authorization, owner_key=owner_key):
+    async with open_wiki(authorization, owner_key=owner_key) as access:
         models = pat_inference()
+        account = hashlib.sha256(f"thistle-wiki-pat:{access.user_key}".encode()).hexdigest()
     auto_model = AUTO_COMPLEX_MODEL if AUTO_COMPLEX_MODEL not in (AUTO_MODEL, DEFAULT_LOCAL_MODEL) else ""
     response.headers["Cache-Control"] = "no-store"
-    return {"status": "ok", "reindexing": rag_index.is_building,
-            "wiki_sync_login_required": CRAWLER_LOGIN_MARKER.is_file(), "default_local_model": DEFAULT_LOCAL_MODEL,
-            "local_auto": len(models) > 1 and bool(auto_model), "local_auto_complex_model": auto_model or None}
+    return {
+        "status": "ok", "reindexing": rag_index.is_building, "pat_account": account,
+        "wiki_sync_login_required": CRAWLER_LOGIN_MARKER.is_file(), "default_local_model": DEFAULT_LOCAL_MODEL,
+        "local_auto": len(models) > 1 and bool(auto_model), "local_auto_complex_model": auto_model or None,
+        **(elm_member_settings() if owner_key is None else {}),
+    }
 
 
 @app.get("/api/owner/models")
@@ -1828,7 +1836,14 @@ async def pat_models(response, authorization, *, owner_key=None):
     async with open_wiki(authorization, owner_key=owner_key):
         models = pat_inference()
     response.headers["Cache-Control"] = "no-store"
-    return {"default_local_model": DEFAULT_LOCAL_MODEL, "local_models": models}
+    return {
+        "default_local_model": DEFAULT_LOCAL_MODEL, "local_models": models,
+        **(elm_member_settings() if owner_key is None else {}),
+    }
+
+
+def elm_member_settings():
+    return {"default_elm_model": DEFAULT_ELM_MODEL, "on_campus_elm_orgs": sorted(ON_CAMPUS_ELM_ORGS)}
 
 
 @app.get("/api/member/access")
@@ -1904,8 +1919,13 @@ async def member_evidence(req, access):
     return hits, boxes_for_query(req.query, verified_locations, scope=scope)
 
 
-def validate_pat_model(req):
+def validate_pat_model(req, *, member=False):
     models = pat_inference()
+    if member and req.provider == "elm":
+        if ELM_BASE_URL != "https://elm.edina.ac.uk/api/v1":
+            raise HTTPException(503, "Wiki member search requires the University's ELM endpoint.")
+        validate_chat_request(req.model_copy(update={"on_campus_only": True}))
+        return
     if req.provider != "local" or (req.model and req.model not in [*models, AUTO_MODEL]):
         raise HTTPException(400, "Wiki PAT search uses configured local models only.")
 
@@ -1914,7 +1934,11 @@ def validate_pat_model(req):
 async def member_chat(req: ChatRequest, authorization: str | None = Depends(pat_authorization)):
     async with member_chat_semaphore:
         async with open_wiki(authorization) as access:
-            validate_pat_model(req)
+            validate_pat_model(req, member=True)
+            if req.provider == "elm" and hmac.compare_digest(
+                (req.elm_api_key or "").strip().encode(), (authorization or "").removeprefix("Bearer ").encode()
+            ):
+                raise HTTPException(400, "Use a separate University ELM API key.")
             authorized = await member_evidence(req, access)
     # Prior assistant turns could refer to sources whose permissions have changed.
     return chat_response(req.model_copy(update={"history": []}), authorized=authorized, private=True)

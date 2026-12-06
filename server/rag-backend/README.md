@@ -19,11 +19,11 @@ The pilot accepts PATs only on HTTP or HTTPS origins at `127.0.0.1` or `localhos
 
 ## Wiki Assist access
 
-On the [desktop](https://actinomycetes.github.io/thistle-notebook/) and [mobile](https://actinomycetes.github.io/thistle-notebook/mobile/) sites, each lab member verifies their own University Wiki PAT in AI Assist Settings. Each query checks the caller's access to the candidate pages and attachments before sending excerpts to the local model or returning sources and inventory graphics. A page excerpt must match the current page rendered for that caller. An attachment must be readable, have a readable parent, and match the indexed version. Members reuse the shared index and include any item name or ID again in a follow-up.
+On the [desktop](https://actinomycetes.github.io/thistle-notebook/) and [mobile](https://actinomycetes.github.io/thistle-notebook/mobile/) sites, each lab member verifies their own University Wiki PAT in AI Assist Settings. Each query checks the caller's access to the candidate pages and attachments before sending excerpts to inference or returning sources and inventory graphics. A page excerpt must match the current page rendered for that caller. An attachment must be readable, have a readable parent, and match the indexed version. Members reuse the shared index and include any item name or ID again in a follow-up.
 
 The [desktop owner URL](https://actinomycetes.github.io/thistle-notebook/?wiki-owner=1) and [mobile owner URL](https://actinomycetes.github.io/thistle-notebook/mobile/?wiki-owner=1) grant full synced-index search after the backend verifies that a valid PAT belongs to the configured owner. This role can read indexed excerpts even when the Wiki currently denies the owner access to the source. To enable owner mode, set `WIKI_PAT_OWNER_USER_KEY` to the stable `userKey` returned by the Edinburgh Wiki's `GET /rest/api/user/current` for the owner account. Keep the PAT out of the environment file.
 
-Both paths use configured loopback Ollama models with cloud disabled. The browser keeps the PAT and chat in memory. Clearing, replacing or losing a PAT clears its chat. If the Wiki rejects an expired or revoked PAT, verify a replacement in Settings. The deployment's lab token authenticates maintenance and health checks.
+Both paths support configured loopback Ollama models with cloud disabled. Members can also choose a University-hosted ELM model using their own ELM API key. The backend always applies the on-campus policy to Wiki evidence sent to ELM. The Wiki PAT authenticates only to the Wiki. The browser keeps the PAT and chat in memory. Clearing or losing the PAT clears its chat. A verified replacement for the same account keeps the chat, and a successful switch to another account clears it. If the Wiki rejects an expired or revoked PAT, verify a replacement in Settings. The deployment's lab token authenticates maintenance and health checks.
 
 After upgrading, sync and reindex to populate stable page IDs and pinned attachment versions for permission-filtered search.
 
@@ -36,7 +36,7 @@ The crawler operator runs `python sync_wiki.py --login` on the crawler host usin
 ## Architecture
 
 - **`sync_wiki.py`** — Exports Confluence wiki pages (via an authenticated browser session saved in `auth_state.json`), linearizes HTML tables into self-contained `- **Column**: Value | ...` records so plasmid/cell-line rows stay paired with their headers across chunks, writes Markdown with frontmatter under `wiki_export/`, and triggers `POST /api/reindex`.
-- **`rag_server.py`** — Serves hybrid dense (`bge-m3` via Ollama) + sparse (`BM25Okapi`) retrieval fused with Reciprocal Rank Fusion (RRF), streaming cited answers over SSE through the member and owner PAT routes using local Ollama models.
+- **`rag_server.py`** — Serves hybrid dense (`bge-m3` via Ollama) + sparse (`BM25Okapi`) retrieval fused with Reciprocal Rank Fusion (RRF), streaming cited answers over SSE using local Ollama for both PAT routes and University-hosted ELM for the member route.
 
 ## Quick Start
 

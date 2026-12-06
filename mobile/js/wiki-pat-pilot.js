@@ -39,7 +39,7 @@ export function wikiPatRequest(token, model, topK) {
 
 export function preparePatFields(input, remember, provider, submit, { onClear } = {}) {
   remember.closest('label').style.display = 'none';
-  provider.disabled = true;
+  provider.disabled = !WIKI_MEMBER_PAT;
   const label = input.labels[0];
   const note = document.createElement('p');
   if (!WIKI_PAT_AVAILABLE) {
@@ -115,6 +115,22 @@ export function preparePatFields(input, remember, provider, submit, { onClear } 
   return { update, statusRow, clearBtn };
 }
 
+export async function fetchVerifiedPatHealth(token) {
+  const response = await fetch(wikiApiUrl(wikiPatServer, 'health'), {
+    cache: 'no-store', redirect: 'error',
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (response.status === 401 || response.status === 403) throw new Error(patRejectionMessage(response.status));
+  if (!response.ok) throw new Error(`Could not verify the PAT with the wiki (HTTP ${response.status}).`);
+  const health = await response.json();
+  if (health?.status !== 'ok') throw new Error('The Wiki backend did not confirm the PAT session.');
+  return health;
+}
+
+export function patAccountChanged(previousAccount, nextAccount, previousToken, nextToken) {
+  return previousAccount && nextAccount ? previousAccount !== nextAccount : previousToken !== nextToken;
+}
+
 export async function exchangeWikiPat(value) {
   if (!WIKI_PAT_AVAILABLE) throw new Error(WIKI_PAT_INSTRUCTION);
   const pat = value.trim();
@@ -125,11 +141,7 @@ export async function exchangeWikiPat(value) {
     if (!access.ok || (await access.json().catch(() => null))?.mode !== (owner ? 'wiki-owner-pat' : 'wiki-member-pat')) {
       throw new Error('Wiki PAT access is unavailable on this server.');
     }
-    const verified = await fetch(wikiApiUrl(wikiPatServer, 'health'), {
-      ...options, headers: { Authorization: `Bearer ${pat}` },
-    });
-    if (verified.status === 401 || verified.status === 403) throw new Error(patRejectionMessage(verified.status));
-    if (!verified.ok) throw new Error('Could not verify the PAT with the wiki.');
+    await fetchVerifiedPatHealth(pat);
     return pat;
   }
   const discovery = await fetch('/api/pat', { cache: 'no-store', redirect: 'error' });

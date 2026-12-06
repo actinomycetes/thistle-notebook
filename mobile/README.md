@@ -11,7 +11,7 @@ Built in the same zero-build vanilla HTML/CSS/ES-module style as the Thistle sui
   - **iPad / tablet (≥ 820px):** persistent collapsible split-view chat sidebar + centred reading column for wide protocol and plasmid tables.
 - **Full `rag_server.py` protocol compatibility**
   - Verifies a personal Wiki PAT and checks the caller’s access to sources on each search.
-  - Supports **Local LLM (Ollama)** including **Auto** model routing and per-answer model labels (`Answered by …` / `Auto picked …`), using the backend’s configured local models.
+  - Supports **Local LLM (Ollama)** including **Auto** model routing and per-answer model labels (`Answered by …` / `Auto picked …`), using the backend’s configured local models. Members can also select University-hosted ELM and enter their own ELM API key in Settings.
   - Renders cited Markdown safely with `marked` + `DOMPurify` (SRI-verified), horizontally scrollable tables with one-tap **Copy table (TSV)**, wiki source pills with URL sanitization, **Copy**, native iOS/iPadOS **Share**, **Retry**, and **Stop**.
   - Saves chat threads locally in the browser with search, relative date grouping, and per-message or per-chat deletion.
 - **Privacy & CORS**
