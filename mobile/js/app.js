@@ -35,6 +35,7 @@ import {
 } from './rag-core.js';
 
 const THEME_KEY = 'tn.theme';
+const INITIAL_VISIBLE_SOURCES = 2;
 const STARTER_PROMPTS = [
   {
     emoji: '🧫',
@@ -113,7 +114,6 @@ const sidebarStatusTitle = $('#sidebarStatusTitle');
 const sidebarStatusSub = $('#sidebarStatusSub');
 const modelPillLabel = $('#modelPillLabel');
 const privacyBanner = $('#privacyBanner');
-const autoHintBar = $('#autoHintBar');
 
 const modelSheetOverlay = $('#modelSheetOverlay');
 const modelSheetSub = $('#modelSheetSub');
@@ -133,6 +133,7 @@ const elmKeyHint = $('#elmKeyHint');
 const cfgRememberElmKey = $('#cfgRememberElmKey');
 const elmKeyField = $('#elmKeyField');
 const cfgModelSelect = $('#cfgModelSelect');
+const cfgModelHint = $('#cfgModelHint');
 const cfgCustomModel = $('#cfgCustomModel');
 const cfgTopK = $('#cfgTopK');
 const cfgOnCampusOnly = $('#cfgOnCampusOnly');
@@ -287,6 +288,11 @@ function renderPrivacyBanner() {
   privacyBanner.hidden = !cfg.onCampusOnly;
 }
 
+function autoRoutingDescription() {
+  const alternate = serverModels.autoComplex ? localModelDisplayName(serverModels.autoComplex) : 'another local model';
+  return `Routine lookups use ${localModelDisplayName(serverModels.defaultLocal)}; comparisons and calculations may use ${alternate}.`;
+}
+
 function renderModelPillAndHint() {
   const prov = cfg.provider === 'elm' ? 'elm' : 'local';
   const effective = currentEffectiveModel(prov, cfg.model);
@@ -294,14 +300,9 @@ function renderModelPillAndHint() {
     ? '✦ Auto'
     : (prov === 'elm' ? `${classifyElmModel(effective).local ? '🏛 ' : '☁ '}${localModelDisplayName(effective)}` : localModelDisplayName(effective));
   modelPillLabel.textContent = display || 'Model';
-  btnModelPicker.title = `Model: ${effective} (${prov === 'elm' ? 'University ELM API' : 'Local Ollama'})`;
-
-  const showAuto = prov === 'local' && effective === AUTO_MODEL_VALUE && serverModels.localAuto;
-  autoHintBar.hidden = !showAuto;
-  if (showAuto) {
-    const alternate = serverModels.autoComplex ? localModelDisplayName(serverModels.autoComplex) : 'another local model';
-    autoHintBar.textContent = `Auto: routine lookups use ${localModelDisplayName(serverModels.defaultLocal)}; comparisons and calculations may use ${alternate}.`;
-  }
+  btnModelPicker.title = effective === AUTO_MODEL_VALUE && serverModels.localAuto
+    ? `Auto — ${autoRoutingDescription()}`
+    : `Model: ${effective} (${prov === 'elm' ? 'University ELM API' : 'Local Ollama'})`;
 }
 
 // ---- Health & Model Discovery ----
@@ -613,7 +614,7 @@ function createAssistantMessage(existingMsg = null) {
   const noticeEl = h('div', { hidden: true });
   const actionsEl = h('div', { class: 'msg-actions', hidden: true });
 
-  const card = h('div', { class: 'asst-card' }, headEl, sourcesEl, boxesEl, bodyEl, noticeEl, actionsEl);
+  const card = h('div', { class: 'asst-card' }, headEl, boxesEl, bodyEl, noticeEl, sourcesEl, actionsEl);
   const wrap = h('div', { class: 'msg assistant', 'data-msg-id': existingMsg?.id || '' }, card);
   chatMessagesEl.append(wrap);
 
@@ -667,11 +668,31 @@ function createAssistantMessage(existingMsg = null) {
       sourcesEl.hidden = true;
       return;
     }
-    const limit = expandedSources ? lastSources.length : 4;
+    const collapsible = lastSources.length > INITIAL_VISIBLE_SOURCES;
+    const limit = expandedSources ? lastSources.length : INITIAL_VISIBLE_SOURCES;
     const visible = lastSources.slice(0, limit);
+    const toggleSources = () => {
+      expandedSources = !expandedSources;
+      renderSources(lastSources);
+    };
+
+    const headChildren = [
+      h('span', { class: 'sources-label' }, collapsible ? `Sources (${lastSources.length})` : 'Sources'),
+    ];
+    if (collapsible && expandedSources) {
+      headChildren.push(h('button', {
+        type: 'button',
+        class: 'sources-collapse-btn',
+        'aria-expanded': 'true',
+        onclick: toggleSources,
+      }, 'Collapse ▴'));
+    }
+    sourcesEl.append(h('div', { class: 'sources-head' }, ...headChildren));
+
+    const listEl = h('div', { class: 'sources-list' });
     for (const src of visible) {
       if (src.url) {
-        sourcesEl.append(h('a', {
+        listEl.append(h('a', {
           class: 'source-pill',
           href: src.url,
           target: '_blank',
@@ -679,20 +700,19 @@ function createAssistantMessage(existingMsg = null) {
           title: src.url,
         }, '📄 ', h('span', {}, src.label)));
       } else {
-        sourcesEl.append(h('span', { class: 'source-pill nolink' }, '📄 ', h('span', {}, src.label)));
+        listEl.append(h('span', { class: 'source-pill nolink' }, '📄 ', h('span', {}, src.label)));
       }
     }
-    const remaining = lastSources.length - visible.length;
-    if (remaining > 0) {
-      sourcesEl.append(h('button', {
+    if (collapsible) {
+      const remaining = lastSources.length - visible.length;
+      listEl.append(h('button', {
         type: 'button',
         class: 'source-more-btn',
-        onclick: () => {
-          expandedSources = true;
-          renderSources(lastSources);
-        },
-      }, `+${remaining} more`));
+        'aria-expanded': String(expandedSources),
+        onclick: toggleSources,
+      }, expandedSources ? 'Show less ▴' : `+${remaining} more ▾`));
     }
+    sourcesEl.append(listEl);
     sourcesEl.hidden = false;
   };
 
@@ -1051,6 +1071,9 @@ function renderModelSheet() {
     ...opts.map(opt => {
       const isSelected = opt.value === CUSTOM_MODEL_VALUE ? isCustomActive : opt.value === activeVal;
       const title = opt.value === CUSTOM_MODEL_VALUE && isCustomActive ? `Custom: ${cfg.model}` : opt.title;
+      const subtitle = opt.disabled
+        ? 'Blocked in On-campus only mode'
+        : (opt.value === AUTO_MODEL_VALUE && serverModels.localAuto ? autoRoutingDescription() : opt.subtitle);
       return h('button', {
         type: 'button',
         role: 'radio',
@@ -1064,6 +1087,7 @@ function renderModelSheet() {
             cfgModelSelect.value = CUSTOM_MODEL_VALUE;
             cfgCustomModel.hidden = false;
             cfgCustomModel.value = cfg.model || '';
+            updateSettingsModelHint();
             cfgCustomModel.focus();
             return;
           }
@@ -1071,12 +1095,18 @@ function renderModelSheet() {
           saveConfig(cfg);
           renderModelPillAndHint();
           closeModelSheet();
-          toast(`Model switched to ${opt.title}`);
+          toast(
+            opt.value === AUTO_MODEL_VALUE && serverModels.localAuto
+              ? `Auto: ${autoRoutingDescription()}`
+              : `Model switched to ${opt.title}`,
+            false,
+            opt.value === AUTO_MODEL_VALUE ? 4200 : 2800,
+          );
         },
       },
         h('span', { class: 'model-opt-main' },
           h('span', { class: 'model-opt-title' }, title),
-          h('span', { class: 'model-opt-sub' }, opt.disabled ? 'Blocked in On-campus only mode' : opt.subtitle),
+          h('span', { class: 'model-opt-sub' }, subtitle),
         ),
         h('span', { class: 'model-opt-check', 'aria-hidden': 'true' }, isSelected ? '✓' : ''),
       );
@@ -1099,6 +1129,15 @@ function showSettingsDiag(text, state = '') {
   settingsDiag.hidden = !text;
   settingsDiag.textContent = text;
   settingsDiag.className = `diag-box${state ? ` ${state}` : ''}`;
+}
+
+function updateSettingsModelHint() {
+  if (!cfgModelHint) return;
+  const showAuto = cfgProvider.value !== 'elm'
+    && cfgModelSelect.value === AUTO_MODEL_VALUE
+    && serverModels.localAuto;
+  cfgModelHint.hidden = !showAuto;
+  cfgModelHint.textContent = showAuto ? autoRoutingDescription() : '';
 }
 
 function renderSettingsModelSelect(providerOverride = null, modelOverride = null) {
@@ -1129,6 +1168,7 @@ function renderSettingsModelSelect(providerOverride = null, modelOverride = null
     if (pick) cfgModelSelect.value = pick.value;
     cfgCustomModel.hidden = true;
     cfgCustomModel.value = '';
+    updateSettingsModelHint();
     return;
   }
   const match = concrete.find(o => o.value === desired);
@@ -1141,6 +1181,7 @@ function renderSettingsModelSelect(providerOverride = null, modelOverride = null
     cfgCustomModel.hidden = false;
     cfgCustomModel.value = desired;
   }
+  updateSettingsModelHint();
 }
 
 function updateElmKeyHint() {
@@ -1352,6 +1393,7 @@ function wireEvents() {
   cfgModelSelect.addEventListener('change', () => {
     const isCustom = cfgModelSelect.value === CUSTOM_MODEL_VALUE;
     cfgCustomModel.hidden = !isCustom;
+    updateSettingsModelHint();
     if (isCustom) cfgCustomModel.focus();
   });
 
