@@ -1,0 +1,240 @@
+// Both frontends exercise the real pilot service with an injected synthetic PAT verifier.
+const assert = require('node:assert/strict');
+const { spawn } = require('node:child_process');
+const path = require('node:path');
+const { chromium, devices } = require('playwright');
+
+const backend = path.resolve(__dirname, '../server/rag-backend');
+const serverCode = [
+  'import uvicorn',
+  'from pat_pilot import create_app',
+  'async def verify(pat): return pat == "synthetic-valid-pat"',
+  'uvicorn.run(create_app(verify), host="127.0.0.1", port=0, access_log=False)',
+].join('\n');
+
+async function checkFrontend(browser, origin, mobile) {
+  const context = await browser.newContext(mobile ? devices['iPhone 13'] : {});
+  try {
+    await context.addInitScript(() => {
+      sessionStorage.setItem('tn.wikiRagToken', 'existing-shared-token');
+    });
+    const page = await context.newPage();
+    const controls = mobile
+      ? { settings: '#btnTopSettings', token: '#cfgToken', verify: '#btnSaveSettings', input: '#chatInput', send: '#btnSend' }
+      : { settings: '#btnWikiRag', token: '#ragCfgToken', verify: '#ragCfgSave', input: '#wikiRagInput', send: '#wikiRagSubmit' };
+    const target = `${origin}${mobile ? '/mobile/' : '/'}?wiki-pat-pilot=1`;
+    await page.goto(target);
+    await page.click(controls.settings);
+    assert.equal(await page.locator(controls.input).isDisabled(), true);
+    assert.equal(await page.locator(controls.token).inputValue(), '');
+    await page.getByText('How to create a wiki PAT', { exact: true }).click();
+    assert.equal(await page.getByRole('link', { name: 'Edinburgh University Wiki' }).getAttribute('href'),
+      'https://www.wiki.ed.ac.uk/');
+    assert.equal(await page.getByText(/Settings → Personal access tokens/).isVisible(), true);
+
+    await page.fill(controls.token, 'synthetic-invalid-pat');
+    const rejected = page.waitForResponse(res => res.url().endsWith('/api/pat/session'));
+    await page.click(controls.verify);
+    assert.equal((await rejected).status(), 401);
+    await page.waitForFunction(selector => !document.querySelector(selector).disabled, controls.verify);
+    assert.equal(await page.locator(controls.input).isDisabled(), true);
+
+    await page.fill(controls.token, 'synthetic-valid-pat');
+    const accepted = page.waitForResponse(res => res.url().endsWith('/api/pat/session'));
+    await page.click(controls.verify);
+    const response = await accepted;
+    assert.equal(response.status(), 200);
+    const { session } = await response.json();
+    await page.waitForFunction(selector => !document.querySelector(selector).disabled, controls.input);
+    await page.fill(controls.input, 'Find the synthetic fixture');
+    const chat = page.waitForRequest(req => req.url().endsWith('/api/chat'));
+    await page.click(controls.send);
+    assert.equal((await chat).headers().authorization, `Bearer ${session}`);
+    await page.getByText('PAT verified. This is a synthetic answer from the Wiki Assist pilot.').waitFor();
+
+    const stored = await page.evaluate(() => {
+      return JSON.stringify({ local: { ...localStorage }, session: { ...sessionStorage } });
+    });
+    assert.ok(stored.includes('existing-shared-token'));
+    assert.ok(!stored.includes('synthetic-valid-pat') && !stored.includes(session));
+    assert.ok(!stored.includes('Find the synthetic fixture'));
+    await page.reload();
+    await page.click(controls.settings);
+    assert.equal(await page.locator(controls.input).isDisabled(), true);
+    console.log(`PASS ${mobile ? 'mobile' : 'desktop'} PAT gate, synthetic chat, and reload isolation`);
+  } finally {
+    await context.close();
+  }
+}
+
+async function checkHostedFrontend(browser, origin, mobile, owner = false) {
+  const hosted = 'https://wiki-pat-test.invalid';
+  const context = await browser.newContext(mobile ? devices['iPhone 13'] : {});
+  try {
+    const apiRequests = [];
+    await context.addInitScript(() => {
+      sessionStorage.setItem('tn.wikiRagToken', 'existing-shared-token');
+    });
+    await context.route(`${hosted}/**`, async route => {
+      const url = new URL(route.request().url());
+      if (url.pathname.startsWith('/api/')) {
+        apiRequests.push(url.pathname);
+        await route.abort();
+      } else {
+        await route.fulfill({ response: await route.fetch({ url: origin + url.pathname + url.search }) });
+      }
+    });
+    await context.route('https://lab-wiki-rag.tagawa-lab.org/**', async route => {
+      apiRequests.push(route.request().url());
+      await route.abort();
+    });
+    const page = await context.newPage();
+    await page.goto(`${hosted}${mobile ? '/mobile/' : '/'}?${owner ? 'wiki-owner' : 'wiki-pat-pilot'}=1`);
+    await page.click(mobile ? '#btnTopSettings' : '#btnWikiRag');
+    const input = page.locator(mobile ? '#cfgToken' : '#ragCfgToken');
+    assert.equal(await input.isVisible(), false);
+    assert.equal(await input.isDisabled(), true);
+    assert.equal(await input.inputValue(), '');
+    assert.equal(await page.locator(mobile ? '#chatInput' : '#wikiRagInput').isDisabled(), true);
+    const settings = page.locator(mobile ? '#settingsSheetOverlay' : '#wikiRagSettings');
+    await settings.getByText(owner ? 'Open owner PAT access from the official Thistle Notebook site.'
+      : 'Open the local PAT pilot at localhost or 127.0.0.1 on the machine running it.',
+      { exact: true }).waitFor({ state: 'visible' });
+    const rejected = await page.evaluate(async () => {
+      const pilot = await import('/mobile/js/wiki-pat-pilot.js');
+      try {
+        await pilot.exchangeWikiPat('synthetic-valid-pat');
+        return false;
+      } catch (error) {
+        return !pilot.WIKI_PAT_AVAILABLE && error.message === pilot.WIKI_PAT_INSTRUCTION;
+      }
+    });
+    assert.equal(rejected, true);
+    assert.deepEqual(apiRequests, []);
+    console.log(`PASS ${mobile ? 'mobile' : 'desktop'} unapproved host blocks ${owner ? 'owner' : 'pilot'} PAT access`);
+  } finally {
+    await context.close();
+  }
+}
+
+async function checkOwnerFrontend(browser, origin, mobile) {
+  const hosted = 'https://actinomycetes.github.io';
+  const api = 'https://lab-wiki-rag.tagawa-lab.org';
+  const context = await browser.newContext({ ...(mobile ? devices['iPhone 13'] : {}), serviceWorkers: 'block' });
+  try {
+    let revoke = false;
+    let crawlerLoginRequired = true;
+    let expectedPat = 'synthetic-owner-pat';
+    const paths = [];
+    await context.route(`${hosted}/**`, async route => {
+      const url = new URL(route.request().url());
+      assert.equal(route.request().headers().authorization, undefined);
+      const localPath = url.pathname.replace(/^\/thistle-notebook/, '');
+      await route.fulfill({ response: await route.fetch({ url: origin + localPath + url.search }) });
+    });
+    await context.route(`${api}/**`, async route => {
+      const request = route.request();
+      const endpoint = new URL(request.url()).pathname;
+      const headers = { 'Access-Control-Allow-Origin': hosted, 'Access-Control-Allow-Headers': 'Authorization, Content-Type' };
+      if (request.method() === 'OPTIONS') {
+        await route.fulfill({ status: 204, headers });
+        return;
+      }
+      paths.push(endpoint);
+      const auth = request.headers().authorization;
+      if (endpoint === '/api/owner/access') {
+        assert.equal(auth, undefined);
+        await route.fulfill({ headers, json: { mode: 'wiki-owner-pat' } });
+        return;
+      }
+      assert.equal(auth, `Bearer ${expectedPat}`);
+      if (endpoint === '/api/owner/health') {
+        await route.fulfill({ headers, json: { status: 'ok', default_local_model: 'fixture-local',
+          wiki_sync_login_required: crawlerLoginRequired } });
+      } else if (endpoint === '/api/owner/models') {
+        await route.fulfill({ headers, json: { local_models: ['fixture-local'] } });
+      } else {
+        assert.equal(endpoint, '/api/owner/chat');
+        assert.equal(request.postDataJSON().provider, 'local');
+        await route.fulfill(revoke
+          ? { status: 401, headers, json: { detail: 'PAT revoked' } }
+          : { headers, contentType: 'text/event-stream',
+            body: 'data: {"type":"token","content":"Owner fixture answer"}\n\ndata: {"type":"done"}\n\n' });
+      }
+    });
+    const page = await context.newPage();
+    const controls = mobile
+      ? { settings: '#btnTopSettings', token: '#cfgToken', verify: '#btnSaveSettings', input: '#chatInput', send: '#btnSend' }
+      : { settings: '#btnWikiRag', token: '#ragCfgToken', verify: '#ragCfgSave', input: '#wikiRagInput', send: '#wikiRagSubmit' };
+    await page.goto(`${hosted}/thistle-notebook/${mobile ? 'mobile/' : ''}?wiki-owner=1`);
+    await page.click(controls.settings);
+    assert.equal(await page.locator(controls.input).isDisabled(), true);
+    await page.fill(controls.token, 'synthetic-owner-pat');
+    await page.click(controls.verify);
+    await page.waitForFunction(selector => !document.querySelector(selector).disabled, controls.input);
+    const syncAlert = page.getByText(/Wiki updates are paused/);
+    await syncAlert.waitFor({ state: 'visible' });
+    await page.fill(controls.input, 'Find the owner fixture');
+    await page.click(controls.send);
+    await page.getByText('Owner fixture answer', { exact: true }).waitFor();
+    const storage = await page.evaluate(() => JSON.stringify([ { ...localStorage }, { ...sessionStorage } ]));
+    assert.ok(!storage.includes('synthetic-owner-pat') && !storage.includes('Owner fixture answer'));
+    revoke = true;
+    await page.fill(controls.input, 'Check the fixture again');
+    const denied = page.waitForResponse(res => res.url().endsWith('/api/owner/chat'));
+    await page.click(controls.send);
+    assert.equal((await denied).status(), 401);
+    await page.waitForFunction(selector => document.querySelector(selector).disabled, controls.input);
+    const renewal = page.locator(mobile ? '#patAlert' : '#wikiRagPatAlert');
+    await renewal.waitFor({ state: 'visible' });
+    assert.match(await renewal.textContent(), /create a new PAT and verify it in Settings/);
+    if (mobile) await page.click(controls.settings);
+    revoke = false;
+    crawlerLoginRequired = false;
+    expectedPat = 'synthetic-renewed-pat';
+    await page.fill(controls.token, expectedPat);
+    await page.click(controls.verify);
+    await page.waitForFunction(selector => !document.querySelector(selector).disabled, controls.input);
+    await renewal.waitFor({ state: 'hidden' });
+    await syncAlert.waitFor({ state: 'hidden' });
+    assert.equal(paths[0], '/api/owner/access');
+    assert.ok(paths.includes('/api/owner/models'));
+    console.log(`PASS ${mobile ? 'mobile' : 'desktop'} owner PAT, revocation and renewal, crawler sign-in alert and recovery`);
+  } finally {
+    await context.close();
+  }
+}
+
+async function main() {
+  const server = spawn(process.env.PAT_PILOT_TEST_PYTHON || 'python3', ['-c', serverCode], { cwd: backend });
+  let browser;
+  let startupTimer;
+  try {
+    const origin = await new Promise((resolve, reject) => {
+      let output = '';
+      startupTimer = setTimeout(() => reject(new Error(output || 'Pilot server startup timed out')), 10000);
+      server.once('error', reject);
+      server.once('exit', code => reject(new Error(output || `Pilot server exited with ${code}`)));
+      server.stderr.on('data', chunk => {
+        output += chunk;
+        const match = output.match(/Uvicorn running on (http:\/\/127\.0\.0\.1:\d+)/);
+        if (match) resolve(match[1]);
+      });
+    });
+    browser = await chromium.launch();
+    await checkFrontend(browser, origin, false);
+    await checkFrontend(browser, origin, true);
+    await checkHostedFrontend(browser, origin, false);
+    await checkHostedFrontend(browser, origin, true);
+    await checkHostedFrontend(browser, origin, false, true);
+    await checkHostedFrontend(browser, origin, true, true);
+    await checkOwnerFrontend(browser, origin, false);
+    await checkOwnerFrontend(browser, origin, true);
+  } finally {
+    clearTimeout(startupTimer);
+    await browser?.close();
+    server.kill();
+  }
+}
+
+main().catch(error => { console.error(error); process.exitCode = 1; });

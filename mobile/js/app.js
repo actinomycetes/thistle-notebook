@@ -5,6 +5,7 @@ import {
   $, $$, h, toast, copyText, maskSecret, IS_COARSE_POINTER, formatRelativeDay, formatTimeShort,
 } from './util.js';
 import { renderMarkdown } from './md.js';
+import { WIKI_PAT_INSTRUCTION, WIKI_PAT_AVAILABLE, WIKI_PAT_REQUESTED, WIKI_STATUS_POLL_MS, exchangeWikiPat, patRejectionMessage, wikiPatRequest, preparePatFields, wikiApiUrl, wikiPatServer } from './wiki-pat-pilot.js';
 import {
   AUTO_MODEL_VALUE,
   CUSTOM_MODEL_VALUE,
@@ -26,8 +27,8 @@ import {
   normalizeTaggedGemmaModel,
   normalizeTopK,
   parseSseLines,
-  saveConfig,
-  saveSessions,
+  saveConfig as storeConfig,
+  saveSessions as storeSessions,
   sessionToHistory,
   testElmKey,
   validateHeaderSecret,
@@ -67,8 +68,10 @@ const STARTER_PROMPTS = [
 document.title = `${APP_NAME} v${APP_VERSION} (Beta)`;
 
 // ---- App State ----
-let cfg = loadConfig();
-let store = loadSessions();
+let cfg = WIKI_PAT_REQUESTED ? { ...loadConfig(null, null), serverUrl: wikiPatServer } : loadConfig();
+let store = WIKI_PAT_REQUESTED ? loadSessions(null) : loadSessions();
+const saveConfig = value => { if (!WIKI_PAT_REQUESTED) storeConfig(value); };
+const saveSessions = value => { if (!WIKI_PAT_REQUESTED) storeSessions(value); };
 let elmModels = [];
 let serverModels = {
   defaultLocal: 'qwen2.5:7b',
@@ -114,6 +117,8 @@ const sidebarStatusTitle = $('#sidebarStatusTitle');
 const sidebarStatusSub = $('#sidebarStatusSub');
 const modelPillLabel = $('#modelPillLabel');
 const privacyBanner = $('#privacyBanner');
+const patAlert = $('#patAlert');
+const syncAlert = $('#wikiSyncAlert');
 
 const modelSheetOverlay = $('#modelSheetOverlay');
 const modelSheetSub = $('#modelSheetSub');
@@ -236,10 +241,11 @@ function autoResizeInput() {
 
 function syncSendButton() {
   const busy = !!inFlight;
+  const locked = WIKI_PAT_REQUESTED && !cfg.token;
   btnSend.hidden = busy;
   btnStop.hidden = !busy;
-  btnSend.disabled = busy || !chatInputEl.value.trim();
-  chatInputEl.disabled = busy;
+  btnSend.disabled = busy || locked || !chatInputEl.value.trim();
+  chatInputEl.disabled = busy || locked;
   btnModelPicker.disabled = busy;
   btnTopNew.disabled = busy;
   btnSidebarNew.disabled = busy;
@@ -308,8 +314,12 @@ function renderModelPillAndHint() {
 // ---- Health & Model Discovery ----
 async function refreshServerModels(url, headers, reqId) {
   try {
-    const res = await fetch(`${url}/api/models`, { method: 'GET', headers });
-    if (!res.ok || reqId !== healthRequest) return;
+    const res = await fetch(wikiApiUrl(url, 'models'), { method: 'GET', headers, ...(WIKI_PAT_REQUESTED && { redirect: 'error', cache: 'no-store' }) });
+    if (reqId !== healthRequest) return;
+    if (WIKI_PAT_REQUESTED && (res.status === 401 || res.status === 403)) {
+      expirePatSession(patRejectionMessage(res.status));
+    }
+    if (!res.ok) return;
     const data = await res.json();
     if (reqId !== healthRequest) return;
     if (typeof data?.default_local_model === 'string' && data.default_local_model.trim()) {
@@ -349,12 +359,16 @@ async function refreshElmModelsIfNeeded() {
 async function checkHealth(quiet = false, poll = false) {
   clearTimeout(healthTimer);
   const reqId = ++healthRequest;
-  const norm = normalizeServerUrl(cfg.serverUrl);
+  const norm = WIKI_PAT_REQUESTED ? { ok: true, url: wikiPatServer } : normalizeServerUrl(cfg.serverUrl);
   if (!norm.ok) {
     setConnectionStatus('Not configured', 'Open Settings to enter server URL', 'err');
     return { ok: false, message: norm.error };
   }
   if (!cfg.token) {
+    if (WIKI_PAT_REQUESTED) {
+      expirePatSession(patAlert.textContent);
+      return { ok: false, message: WIKI_PAT_AVAILABLE ? 'Verify your wiki PAT in Settings to unlock AI Assist.' : WIKI_PAT_INSTRUCTION };
+    }
     setConnectionStatus('Token needed', 'Open Settings to enter lab token', 'warn');
     return { ok: false, message: 'Enter the Lab access token in Settings.' };
   }
@@ -363,9 +377,14 @@ async function checkHealth(quiet = false, poll = false) {
   const t0 = performance.now();
   try {
     const headers = { Authorization: `Bearer ${cfg.token}` };
-    const res = await fetch(`${norm.url}/api/health`, { method: 'GET', headers });
+    const res = await fetch(wikiApiUrl(norm.url, 'health'), { method: 'GET', headers, ...(WIKI_PAT_REQUESTED && { redirect: 'error', cache: 'no-store' }) });
     if (reqId !== healthRequest) return { ok: false, message: 'Superseded' };
     if (!res.ok) {
+      if (WIKI_PAT_REQUESTED && (res.status === 401 || res.status === 403)) {
+        const message = patRejectionMessage(res.status);
+        expirePatSession(message);
+        return { ok: false, message };
+      }
       const label = res.status === 401 ? 'Unauthorised' : `HTTP ${res.status}`;
       setConnectionStatus(label, res.status === 401 ? 'Check your lab access token' : norm.url, 'err');
       const msg = res.status === 401
@@ -376,6 +395,7 @@ async function checkHealth(quiet = false, poll = false) {
     }
     const data = await res.json();
     if (reqId !== healthRequest) return { ok: false, message: 'Superseded' };
+    syncAlert.hidden = data?.wiki_sync_login_required !== true;
 
     const latencyMs = Math.round(performance.now() - t0);
     serverModels.localAuto = data?.local_auto === true;
@@ -395,15 +415,16 @@ async function checkHealth(quiet = false, poll = false) {
     setConnectionStatus(shortStatus, detail, reindexing ? 'warn' : 'ok');
 
     renderModelPillAndHint();
-    if (reindexing && !document.hidden) {
-      healthTimer = setTimeout(() => checkHealth(true, true), 15000);
+    if (!document.hidden) {
+      healthTimer = setTimeout(() => checkHealth(true, true), reindexing ? 15000 : WIKI_STATUS_POLL_MS);
     }
     if (!poll) {
       await Promise.all([
         refreshServerModels(norm.url, headers, reqId),
-        refreshElmModelsIfNeeded(),
+        WIKI_PAT_REQUESTED ? Promise.resolve() : refreshElmModelsIfNeeded(),
       ]);
     }
+    if (WIKI_PAT_REQUESTED && !cfg.token) return { ok: false, message: patAlert.textContent };
     return { ok: true, message: `Connected (${chunkText}${reindexing ? ', reindexing in progress' : ''}, ${latencyMs} ms).` };
   } catch {
     if (reqId !== healthRequest) return { ok: false, message: 'Superseded' };
@@ -516,7 +537,8 @@ function renderEmptyState() {
   });
 
   const setupCard = needsSetup ? h('div', { class: 'setup-callout' },
-    h('p', {}, 'Enter your Lab Wiki RAG server URL and lab access token to start asking questions from your phone or iPad.'),
+    h('p', {}, WIKI_PAT_REQUESTED ? (WIKI_PAT_AVAILABLE ? 'Verify your university wiki PAT in Settings to unlock AI Assist.' : WIKI_PAT_INSTRUCTION)
+      : 'Enter your Lab Wiki RAG server URL and lab access token to start asking questions from your phone or iPad.'),
     h('button', {
       type: 'button',
       class: 'btn primary full-width',
@@ -852,7 +874,7 @@ async function sendQuery(rawQuery) {
   const query = String(rawQuery || '').trim();
   if (!query || inFlight) return;
 
-  const check = validateRagRequest({
+  const check = WIKI_PAT_REQUESTED ? wikiPatRequest(cfg.token, cfg.model, cfg.topK) : validateRagRequest({
     serverUrl: cfg.serverUrl,
     token: cfg.token,
     provider: cfg.provider,
@@ -985,8 +1007,9 @@ async function sendQuery(rawQuery) {
   };
 
   try {
-    const res = await fetch(`${check.url}/api/chat`, {
+    const res = await fetch(wikiApiUrl(check.url, 'chat'), {
       method: 'POST',
+      ...(WIKI_PAT_REQUESTED && { redirect: 'error', cache: 'no-store' }),
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${check.token}`,
@@ -996,6 +1019,9 @@ async function sendQuery(rawQuery) {
     });
 
     if (!res.ok) {
+      if (WIKI_PAT_REQUESTED && check.token === cfg.token && (res.status === 401 || res.status === 403)) {
+        expirePatSession(patRejectionMessage(res.status));
+      }
       let detail = `HTTP ${res.status}`;
       try {
         const errJson = await res.json();
@@ -1211,7 +1237,7 @@ function syncSettingsProviderUi() {
 function openSettingsSheet() {
   closeMobileSidebar();
   cfgUrl.value = cfg.serverUrl;
-  cfgToken.value = cfg.token;
+  cfgToken.value = WIKI_PAT_REQUESTED ? '' : cfg.token;
   cfgRememberToken.checked = !!cfg.rememberToken;
   cfgProvider.value = cfg.provider === 'elm' ? 'elm' : 'local';
   cfgElmKey.value = cfg.elmKey;
@@ -1228,7 +1254,41 @@ function closeSettingsSheet() {
   settingsSheetOverlay.hidden = true;
 }
 
+function expirePatSession(message = '') {
+  clearTimeout(healthTimer);
+  cfg.token = '';
+  patAlert.hidden = !message;
+  patAlert.textContent = message;
+  setConnectionStatus(WIKI_PAT_AVAILABLE ? 'Wiki PAT required' : 'PAT access unavailable',
+    WIKI_PAT_AVAILABLE ? 'Verify your PAT in Settings' : WIKI_PAT_INSTRUCTION, 'warn');
+  syncSendButton();
+}
+
+async function handlePatSettings() {
+  if (!WIKI_PAT_AVAILABLE) return;
+  const pat = cfgToken.value;
+  cfgToken.value = '';
+  btnSaveSettings.disabled = true;
+  expirePatSession();
+  showSettingsDiag('Verifying wiki PAT…');
+  try {
+    cfg.token = await exchangeWikiPat(pat);
+    const result = await checkHealth(true);
+    if (!result.ok) throw new Error(result.message);
+    syncSendButton();
+    if (!activeSession().messages.length) renderEmptyState();
+    closeSettingsSheet();
+    toast('Wiki PAT verified');
+  } catch (err) {
+    expirePatSession(err.message);
+    showSettingsDiag(err.message, 'err');
+  } finally {
+    btnSaveSettings.disabled = false;
+  }
+}
+
 async function handleSaveSettings() {
+  if (WIKI_PAT_REQUESTED) return handlePatSettings();
   const norm = normalizeServerUrl(cfgUrl.value);
   if (!norm.ok) {
     showSettingsDiag(norm.error, 'err');
@@ -1438,6 +1498,11 @@ function init() {
   $('#appVersion').textContent = `v${APP_VERSION}`;
   initTheme();
   initViewportSync();
+  if (WIKI_PAT_REQUESTED) {
+    preparePatFields(cfgToken, cfgRememberToken, cfgProvider, btnSaveSettings);
+    cfgUrl.readOnly = true;
+    cfgUrl.parentElement.querySelector('.preset-row').hidden = true;
+  }
   wireEvents();
   renderPrivacyBanner();
   renderModelPillAndHint();
@@ -1445,7 +1510,7 @@ function init() {
   renderActiveSession();
   syncSendButton();
   checkHealth(true);
-  registerServiceWorker();
+  if (!WIKI_PAT_REQUESTED) registerServiceWorker();
 }
 
 init();

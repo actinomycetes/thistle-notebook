@@ -468,16 +468,23 @@ def inventory_hits(query, chunks, sparse_scores, limit, *, scope=None):
     return list(dict.fromkeys([*ordered_exact_name, *ordered_ranked]))[:limit]
 
 
+def matching_location_chunks(query, chunks, *, scope=None):
+    """Find location records for the requested IDs within the resolved scope."""
+    ids = {m.group().upper() for m in ITEM_ID.finditer(query)}
+    if not ids:
+        return
+    scope = inventory_scope(query, chunks) if scope is None else scope
+    for hit in chunks:
+        if (in_inventory_scope(hit, scope) and hit.get("parent_id") and hit["section"].startswith(INVENTORY_SECTION)
+                and any(item in ids for item, *_ in BATCH_LINE.findall(hit["text"]))):
+            yield hit
+
+
 def boxes_for_query(query, chunks, *, scope=None):
     """Group positions from matching source rows. Model output never supplies coordinates."""
     ids = {m.group().upper() for m in ITEM_ID.finditer(query)}
-    if not ids:
-        return []
-    scope = inventory_scope(query, chunks) if scope is None else scope
     boxes = {}
-    for hit in chunks:
-        if not in_inventory_scope(hit, scope) or not hit.get("parent_id") or not hit["section"].startswith(INVENTORY_SECTION):
-            continue
+    for hit in matching_location_chunks(query, chunks, scope=scope):
         for item, _, batch, codes, restriction in BATCH_LINE.findall(hit["text"]):
             if item not in ids:
                 continue
