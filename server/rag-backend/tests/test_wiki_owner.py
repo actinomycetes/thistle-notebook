@@ -1,0 +1,172 @@
+"""Exercise the owner API against synthetic Confluence identities and content."""
+
+from contextlib import ExitStack
+import unittest
+from unittest.mock import patch
+
+import httpx
+
+import rag_server as rag
+from sync_wiki import render_markdown, render_page_markdown
+import wiki_owner
+
+
+class OwnerAccessTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.wiki_requests = []
+        self.model_messages = []
+        self.revoked = False
+        self.pages = {
+            "100": {"title": "Fixture", "body": {"view": {"value": "<h2>Notes</h2><p>Verified notes.</p>"}}},
+            "101": {"title": "Restricted", "body": {"view": {"value": "<h2>Notes</h2><p>Restricted notes.</p>"}}},
+        }
+        self.denied = {"101"}
+        self.version = 3
+        self.attachment_parent = "100"
+        self.page_failure = None
+
+        def page(source_id, title, body):
+            return render_page_markdown(title, source_id, f"{wiki_owner.WIKI_ORIGIN}/pages/{source_id}", body)
+
+        attachment = render_markdown(
+            "Fixture — Samples.xlsx", "attachment-200", f"{wiki_owner.WIKI_ORIGIN}/attachment/200",
+            "## Inventory locations · Worksheet Samples\n\nItem C9001 | Worksheet row 2 | Batch 2025-12-01 | Locations: RZ3_L05_12",
+            parent_id="100", attachment_version=3, scopes=("100",),
+        )
+        chunks = [
+            chunk for document in (
+                page("100", "Fixture", "<h2>Notes</h2><p>Verified notes.</p><h2>Old</h2><p>Stale text.</p>"),
+                page("101", "Restricted", self.pages["101"]["body"]["view"]["value"]),
+                attachment,
+            )
+            for chunk in rag.parse_and_chunk_markdown(document)
+        ]
+        stack = self.enterContext(ExitStack())
+        for name, value in {
+            "WIKI_PAT_OWNER_USER_KEY": "fixture-owner-key",
+            "OLLAMA_BASE_URL": "http://127.0.0.1:11434",
+            "DEFAULT_LOCAL_MODEL": "fixture-local",
+            "AUTO_COMPLEX_MODEL": "",
+            "EMBED_MODEL": "fixture-embed",
+            "stream_ollama": self.stream,
+        }.items():
+            stack.enter_context(patch.object(rag, name, value))
+        stack.enter_context(patch.object(rag.rag_index, "_state", rag.IndexState(chunks, None, None)))
+        stack.enter_context(patch.object(wiki_owner, "wiki_client", self.wiki_client))
+
+    async def asyncSetUp(self):
+        self.client = await self.enterAsyncContext(
+            httpx.AsyncClient(transport=httpx.ASGITransport(app=rag.app), base_url="http://test")
+        )
+
+    def wiki_client(self, pat):
+        return httpx.AsyncClient(
+            base_url=wiki_owner.WIKI_ORIGIN, transport=httpx.MockTransport(self.wiki),
+            headers={"Authorization": f"Bearer {pat}"},
+        )
+
+    def wiki(self, request):
+        self.assertEqual(str(request.url.copy_with(path="/", query=None)), wiki_owner.WIKI_ORIGIN + "/")
+        self.wiki_requests.append(request.url.path)
+        pat = request.headers["Authorization"]
+        if pat == "Bearer expired" or self.revoked:
+            return httpx.Response(401)
+        if request.url.path.endswith("/user/current"):
+            if pat == "Bearer shared-lab-token":
+                return httpx.Response(200, json={"type": "anonymous"})
+            key = "fixture-owner-key" if pat == "Bearer owner" else "ordinary-user-key"
+            return httpx.Response(200, json={"type": "known", "userKey": key})
+        source_id = request.url.path.rsplit("/", 1)[-1]
+        if source_id in self.denied:
+            return httpx.Response(403)
+        if self.page_failure and source_id == "100":
+            return httpx.Response(self.page_failure)
+        if source_id == "200":
+            self.assertEqual(request.url.params["expand"], "container,version")
+            return httpx.Response(200, json={
+                "id": source_id, "type": "attachment", "status": "current", "title": "Samples.xlsx",
+                "container": {"id": self.attachment_parent}, "version": {"number": self.version},
+            })
+        self.assertEqual(request.url.params["expand"], "body.view")
+        return httpx.Response(200, json={
+            "id": source_id, "type": "page", "status": "current", **self.pages[source_id],
+        })
+
+    async def stream(self, messages, model):
+        self.assertEqual(model, "fixture-local")
+        self.model_messages.append(messages)
+        yield "Synthetic answer."
+
+    async def chat(self, pat="owner", **params):
+        return await self.client.post(
+            "/api/owner/chat",
+            headers={"Authorization": f"Bearer {pat}"},
+            json={"query": "Find C9001", **params},
+        )
+
+    async def test_identity_expiry_revocation_and_legacy_token(self):
+        for token, status in [("ordinary", 403), ("expired", 401), ("shared-lab-token", 401)]:
+            with self.subTest(token=token):
+                self.assertEqual((await self.chat(token)).status_code, status)
+        self.assertEqual(self.wiki_requests, ["/rest/api/user/current"] * 3)
+        self.assertEqual(self.model_messages, [])
+        self.assertEqual((await self.chat()).status_code, 200)
+        self.revoked = True
+        self.assertEqual((await self.chat()).status_code, 401)
+        self.assertEqual(len(self.model_messages), 1)
+
+    async def test_owner_excerpts_sources_and_grid_use_current_permissions(self):
+        response = await self.chat(history=[{"role": "assistant", "content": "Untrusted old answer"}])
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers["cache-control"], "no-store")
+        self.assertIn("inventory_boxes", response.text)
+        self.assertIn("Samples.xlsx", response.text)
+        self.assertNotIn("Restricted", response.text)
+        messages = str(self.model_messages)
+        self.assertIn("Verified notes.", messages)
+        self.assertIn("C9001", messages)
+        for denied in ("Untrusted old answer", "Stale text.", "Restricted notes."):
+            self.assertNotIn(denied, messages)
+        self.assertEqual(self.wiki_requests.count("/rest/api/content/100"), 1)
+
+        self.denied.add("100")
+        response = await self.chat()
+        self.assertIn("No verified wiki excerpts", response.text)
+        self.assertNotIn("Samples.xlsx", response.text)
+        self.assertNotIn("inventory_boxes", response.text)
+        self.assertEqual(len(self.model_messages), 1)
+
+    async def test_changed_version_denied_attachment_and_wrong_parent(self):
+        for version, parent, denied in [(4, "100", set()), (3, "101", set()), (3, "100", {"200"})]:
+            with self.subTest(version=version, parent=parent, denied=denied):
+                self.version, self.attachment_parent = version, parent
+                self.denied = {"101"} | denied
+                response = await self.chat()
+                self.assertEqual(response.status_code, 200)
+                self.assertNotIn("inventory_boxes", response.text)
+                self.assertNotIn("Samples.xlsx", response.text)
+                self.assertNotIn("RZ3_L05_12", str(self.model_messages))
+
+    async def test_content_verification_errors_stop_inference(self):
+        for upstream, expected in [(401, 401), (503, 502)]:
+            self.page_failure = upstream
+            self.assertEqual((await self.chat()).status_code, expected)
+        self.assertEqual(self.model_messages, [])
+
+    async def test_owner_mode_is_opt_in_and_local_only(self):
+        with patch.object(rag, "WIKI_PAT_OWNER_USER_KEY", ""):
+            self.assertEqual((await self.client.get("/api/owner/access")).status_code, 404)
+            self.assertEqual((await self.chat()).status_code, 404)
+        self.assertEqual(self.wiki_requests, [])
+        self.assertEqual((await self.client.get("/api/owner/access")).json(), {"mode": "wiki-owner-pat"})
+        self.assertEqual((await self.client.get("/api/owner/health")).status_code, 401)
+        self.assertEqual((await self.client.get("/api/owner/models",
+                                                headers={"Authorization": "Bearer ordinary"})).status_code, 403)
+        self.assertEqual((await self.chat(provider="elm")).status_code, 400)
+        self.assertEqual((await self.chat(model="unapproved-tag")).status_code, 400)
+        with patch.object(rag, "load_expected_token", return_value="fixture-lab-token"):
+            reindex = await self.client.post("/api/reindex", headers={"Authorization": "Bearer owner"})
+            self.assertEqual(reindex.status_code, 401)
+        with patch.object(rag, "OLLAMA_BASE_URL", "https://remote.invalid"):
+            self.assertEqual((await self.chat()).status_code, 503)
+        self.assertEqual(self.model_messages, [])

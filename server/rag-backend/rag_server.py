@@ -23,8 +23,9 @@ from dataclasses import dataclass
 from itertools import islice
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Iterable, Literal, Sequence
+from urllib.parse import urlsplit
 
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
@@ -36,8 +37,11 @@ from wiki_inventory import (
     indexed_inventory_entities,
     inventory_hits,
     inventory_scope,
+    matching_location_chunks,
     resolve_inventory_context,
 )
+from wiki_owner import WIKI_ORIGIN, open_owner_wiki, require_owner_enabled
+from wiki_sync_status import crawler_login_marker
 
 try:
     import httpx
@@ -86,6 +90,8 @@ WIKI_BASE_URL = os.getenv("WIKI_BASE_URL", "https://www.wiki.ed.ac.uk").rstrip("
 WIKI_EXPORT_DIR = Path(os.getenv("WIKI_EXPORT_DIR", str(BASE_DIR / "wiki_export")))
 RAG_INDEX_DIR = Path(os.getenv("RAG_INDEX_DIR", str(BASE_DIR / "rag_index")))
 LAB_TOKEN_FILE = Path(os.getenv("LAB_TOKEN_FILE", str(BASE_DIR / "lab_token.txt")))
+WIKI_PAT_OWNER_USER_KEY = os.getenv("WIKI_PAT_OWNER_USER_KEY", "").strip()
+CRAWLER_LOGIN_MARKER = crawler_login_marker(BASE_DIR)
 
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
 EMBED_MODEL = os.getenv("EMBED_MODEL", "bge-m3")
@@ -411,8 +417,9 @@ def parse_and_chunk_markdown(
                     "text": f"# {title} — {section}\n{buf}",
                 }
             )
-    relationship = {key: meta[key] for key in ("parent_id", "inventory_scopes", "ancestor_ids") if meta.get(key)}
-    if relationship:
+    relationship = {key: meta[key] for key in ("parent_id", "inventory_scopes", "ancestor_ids", "attachment_version")
+                    if meta.get(key)}
+    if source_id:
         for chunk in chunks:
             chunk.update(relationship, source_id=source_id)
     return chunks
@@ -471,11 +478,15 @@ def normalize_embeddings(vectors: Any) -> Any:
     return out
 
 
+def ollama_trust_env() -> bool:
+    return urlsplit(OLLAMA_BASE_URL).hostname not in {"localhost", "127.0.0.1", "::1"}
+
+
 async def get_embeddings(texts: Sequence[str], batch_size: int = 32) -> Any:
     if httpx is None or np is None:
         raise RuntimeError("httpx and numpy are required to compute embeddings.")
     vectors: list[list[float]] = []
-    async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=10.0)) as client:
+    async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=10.0), trust_env=ollama_trust_env()) as client:
         for i in range(0, len(texts), batch_size):
             batch = list(texts[i : i + batch_size])
             res = await client.post(
@@ -953,9 +964,10 @@ class HybridIndex:
         embed_fn: Callable[[Sequence[str]], Any] = get_embeddings,
         *,
         scope: set[str] | None = None,
+        snapshot: IndexState | None = None,
     ) -> list[dict[str, str]]:
         # Snapshot immutable state BEFORE any await so concurrent reindexing cannot desync indices
-        state = self._state
+        state = self._state if snapshot is None else snapshot
         if not state.chunks:
             return []
 
@@ -1092,7 +1104,7 @@ def build_ollama_chat_payload(
 async def _stream_ollama_raw(messages: list[dict[str, str]], model: str) -> AsyncIterator[str]:
     if httpx is None:
         raise RuntimeError("httpx is required for Ollama streaming.")
-    async with httpx.AsyncClient(timeout=httpx.Timeout(300.0, connect=10.0)) as client:
+    async with httpx.AsyncClient(timeout=httpx.Timeout(300.0, connect=10.0), trust_env=ollama_trust_env()) as client:
         for attempt_include_think in (True, False):
             payload = build_ollama_chat_payload(
                 messages,
@@ -1299,6 +1311,7 @@ async def health(_auth: None = Depends(verify_token)) -> dict[str, Any]:
         "status": "ok",
         "indexed_chunks": rag_index.chunk_count,
         "reindexing": rag_index.is_building,
+        "wiki_sync_login_required": CRAWLER_LOGIN_MARKER.is_file(),
         "default_local_model": DEFAULT_LOCAL_MODEL,
         "local_auto": bool(auto_model),
         "local_auto_complex_model": auto_model or None,
@@ -1342,14 +1355,21 @@ async def chat(req: ChatRequest, _auth: None = Depends(verify_token)) -> Streami
                 detail="elm_api_key must contain only printable ASCII characters without spaces.",
             )
 
+    return chat_response(req)
+
+
+def chat_response(req: ChatRequest, authorized=None) -> StreamingResponse:
     async def event_generator() -> AsyncIterator[str]:
         try:
-            retrieval_query, resolved_scope = rag_index.resolve_inventory(req.query, req.history)
-            boxes = rag_index.inventory_boxes(req.query, scope=resolved_scope)
-            if resolved_scope is not None:
-                hits = await rag_index.search(retrieval_query, top_k=req.top_k, scope=resolved_scope)
+            if authorized is not None:
+                hits, boxes = authorized
             else:
-                hits = await rag_index.search(retrieval_query, top_k=req.top_k)
+                retrieval_query, resolved_scope = rag_index.resolve_inventory(req.query, req.history)
+                boxes = rag_index.inventory_boxes(req.query, scope=resolved_scope)
+                if resolved_scope is not None:
+                    hits = await rag_index.search(retrieval_query, top_k=req.top_k, scope=resolved_scope)
+                else:
+                    hits = await rag_index.search(retrieval_query, top_k=req.top_k)
             sources = [
                 {
                     "title": c.get("title", "Wiki Page"),
@@ -1367,6 +1387,9 @@ async def chat(req: ChatRequest, _auth: None = Depends(verify_token)) -> Streami
             if boxes:
                 event["inventory_boxes"] = boxes
             yield _sse(event)
+            if authorized is not None and not hits:
+                yield _sse({"type": "token", "content": "No verified wiki excerpts were available for this question."})
+                return
 
             context = "\n\n---\n\n".join(c.get("text", "") for c in hits) or "(No indexed Lab Wiki pages found.)"
             system_prompt = SYSTEM_PROMPT_TEMPLATE.format(context=context)
@@ -1383,8 +1406,12 @@ async def chat(req: ChatRequest, _auth: None = Depends(verify_token)) -> Streami
                 else:
                     yield _sse({"type": "token", "content": token})
         except Exception as exc:
-            logger.exception("Chat streaming error")
-            yield _sse({"type": "error", "message": str(exc) or "Internal RAG server error."})
+            if authorized is None:
+                logger.exception("Chat streaming error")
+            else:
+                logger.error("Owner chat streaming error (%s)", type(exc).__name__)
+            yield _sse({"type": "error", "message": "Internal RAG server error." if authorized is not None
+                        else str(exc) or "Internal RAG server error."})
         finally:
             yield _sse({"type": "done"})
 
@@ -1392,10 +1419,110 @@ async def chat(req: ChatRequest, _auth: None = Depends(verify_token)) -> Streami
         event_generator(),
         media_type="text/event-stream",
         headers={
-            "Cache-Control": "no-cache",
+            "Cache-Control": "no-store" if authorized is not None else "no-cache",
             "X-Accel-Buffering": "no",
         },
     )
+
+
+def owner_inference():
+    endpoint = urlsplit(OLLAMA_BASE_URL)
+    models = list(dict.fromkeys(model for model in (DEFAULT_LOCAL_MODEL, AUTO_COMPLEX_MODEL)
+                                if model and model != AUTO_MODEL))
+    if (endpoint.hostname not in {"localhost", "127.0.0.1", "::1"}
+            or endpoint.scheme not in {"http", "https"}
+            or endpoint.username is not None or endpoint.path or endpoint.query or endpoint.fragment
+            or any(model.lower().endswith((":cloud", "-cloud")) for model in [*models, EMBED_MODEL])):
+        raise HTTPException(503, "Owner search requires a local inference endpoint.")
+    return models
+
+
+@app.get("/api/owner/access")
+async def owner_discovery(response: Response):
+    require_owner_enabled(WIKI_PAT_OWNER_USER_KEY)
+    response.headers["Cache-Control"] = "no-store"
+    return {"mode": "wiki-owner-pat"}
+
+
+@app.get("/api/owner/health")
+async def owner_health(response: Response, authorization: str | None = Header(default=None)):
+    async with open_owner_wiki(authorization, WIKI_PAT_OWNER_USER_KEY):
+        models = owner_inference()
+    response.headers["Cache-Control"] = "no-store"
+    return {"status": "ok", "reindexing": rag_index.is_building,
+            "wiki_sync_login_required": CRAWLER_LOGIN_MARKER.is_file(), "default_local_model": DEFAULT_LOCAL_MODEL,
+            "local_auto": len(models) > 1, "local_auto_complex_model": AUTO_COMPLEX_MODEL or None}
+
+
+@app.get("/api/owner/models")
+async def owner_models(response: Response, authorization: str | None = Header(default=None)):
+    async with open_owner_wiki(authorization, WIKI_PAT_OWNER_USER_KEY):
+        models = owner_inference()
+    response.headers["Cache-Control"] = "no-store"
+    return {"default_local_model": DEFAULT_LOCAL_MODEL, "local_models": models}
+
+
+async def owner_evidence(req, access):
+    from sync_wiki import render_page_markdown
+
+    state = rag_index._state
+    scope = inventory_scope(req.query, state.chunks)
+    ranked = await rag_index.search(req.query, top_k=req.top_k * 4, scope=scope, snapshot=state)
+    locations = list(matching_location_chunks(req.query, state.chunks, scope=scope))
+    verified_page_text = {}
+
+    async def readable(chunk):
+        url = urlsplit(chunk.get("url", ""))
+        if f"{url.scheme}://{url.netloc}" != WIKI_ORIGIN:
+            return False
+        source_id = chunk.get("source_id", "")
+        if source_id.startswith("attachment-"):
+            parent_id = chunk.get("parent_id", "")
+            version = chunk.get("attachment_version", "")
+            if not version.isdecimal():
+                return False
+            attachment = await access.content(source_id.removeprefix("attachment-"), kind="attachment")
+            if (not attachment or str((attachment.get("container") or {}).get("id")) != parent_id
+                    or str((attachment.get("version") or {}).get("number")) != version):
+                return False
+            parent = await access.content(parent_id, kind="page")
+            return bool(parent and chunk.get("title") == f"{parent.get('title')} — {attachment.get('title')}")
+        if chunk.get("section") == "Wiki attachments":
+            return False
+        live_page = await access.content(source_id, kind="page")
+        if not live_page:
+            return False
+        if source_id not in verified_page_text:
+            # Render macros as the requester. An indexed fragment can still contain material
+            # that was expanded using the crawler's account or that has since been removed.
+            body = ((live_page.get("body") or {}).get("view") or {}).get("value")
+            title = live_page.get("title")
+            rendered = render_page_markdown(title, source_id, "", body) if isinstance(body, str) and isinstance(title, str) else ""
+            verified_page_text[source_id] = {match["text"] for match in parse_and_chunk_markdown(rendered)}
+        return chunk["text"] in verified_page_text[source_id]
+
+    candidates = {id(chunk): chunk for chunk in [*ranked, *locations]}
+    decisions = await asyncio.gather(*(readable(chunk) for chunk in candidates.values()), return_exceptions=True)
+    authorized_ids = set()
+    for candidate, allowed in zip(candidates, decisions):
+        if isinstance(allowed, Exception):
+            raise allowed
+        if allowed is True:
+            authorized_ids.add(candidate)
+    hits = [chunk for chunk in ranked if id(chunk) in authorized_ids][:req.top_k]
+    verified_locations = [chunk for chunk in locations if id(chunk) in authorized_ids]
+    return hits, boxes_for_query(req.query, verified_locations, scope=scope)
+
+
+@app.post("/api/owner/chat")
+async def owner_chat(req: ChatRequest, authorization: str | None = Header(default=None)):
+    async with open_owner_wiki(authorization, WIKI_PAT_OWNER_USER_KEY) as access:
+        models = owner_inference()
+        if req.provider != "local" or (req.model and req.model not in [*models, AUTO_MODEL]):
+            raise HTTPException(400, "Owner search uses configured local models only.")
+        authorized = await owner_evidence(req, access)
+    # Prior assistant turns could contain information whose permission has since changed.
+    return chat_response(req.model_copy(update={"history": []}), authorized=authorized)
 
 
 if __name__ == "__main__":  # pragma: no cover

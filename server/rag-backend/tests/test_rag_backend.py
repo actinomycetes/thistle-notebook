@@ -1093,7 +1093,7 @@ class OllamaPayloadAndFallbackTests(unittest.TestCase):
                     yield line
 
         class _FakeClient:
-            def __init__(self, timeout: Any = None) -> None:
+            def __init__(self, timeout: Any = None, trust_env: bool = True) -> None:
                 self.timeout = timeout
 
             async def __aenter__(self) -> "_FakeClient":

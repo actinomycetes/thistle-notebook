@@ -68,6 +68,8 @@ class Wiki:
         self.files = {"Schedule.xlsx": workbook()}
         self.fail_download = False
         self.visited = []
+        self.attachment_version = None
+        self.download_query = ""
 
     def get(self, url, *, max_redirects):
         self.visited.append(url)
@@ -78,7 +80,8 @@ class Wiki:
             start = int(parse_qs(parsed.query)["start"][0])
             files = list(self.files)
             # No _links metadata: the second request must stay on the attachment endpoint.
-            rows = [{"id": "21", "title": name, "_links": {"download": "/wiki/download/21"}}
+            rows = [{"id": "21", "title": name, "version": {"number": self.attachment_version},
+                     "_links": {"download": "/wiki/download/21" + self.download_query}}
                     for name in files[start:start+1]]
             return Response({"results": rows})
         if parsed.path.endswith("/download/21"):
@@ -88,6 +91,16 @@ class Wiki:
 
 @unittest.skipUnless(readers_installed, "Install the backend document readers to test attachments")
 class AttachmentTests(unittest.TestCase):
+    def test_records_version_only_for_pinned_attachment_download(self):
+        wiki = Wiki()
+        wiki.attachment_version = 3
+        for query, expected in (("", None), ("?version=2", None), ("?version=3", 3)):
+            with self.subTest(query=query):
+                wiki.download_query = query
+                page, attachment = sync.crawl_with_attachments(wiki, wiki.base, "TEST", 2)
+                self.assertEqual(attachment["parent_id"], page["id"])
+                self.assertEqual(attachment["attachment_version"], expected)
+
     def test_inventory_database_relationships_and_batch_coordinates(self):
         root = {"id": "100", "title": "Parts Database"}
         child = {"id": "101", "title": "Reference cases", "ancestors": [root]}

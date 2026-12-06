@@ -67,7 +67,7 @@ async function checkFrontend(browser, origin, mobile) {
   }
 }
 
-async function checkHostedFrontend(browser, origin, mobile) {
+async function checkHostedFrontend(browser, origin, mobile, owner = false) {
   const hosted = 'https://wiki-pat-test.invalid';
   const context = await browser.newContext(mobile ? devices['iPhone 13'] : {});
   try {
@@ -84,8 +84,12 @@ async function checkHostedFrontend(browser, origin, mobile) {
         await route.fulfill({ response: await route.fetch({ url: origin + url.pathname + url.search }) });
       }
     });
+    await context.route('https://lab-wiki-rag.tagawa-lab.org/**', async route => {
+      apiRequests.push(route.request().url());
+      await route.abort();
+    });
     const page = await context.newPage();
-    await page.goto(`${hosted}${mobile ? '/mobile/' : '/'}?wiki-pat-pilot=1`);
+    await page.goto(`${hosted}${mobile ? '/mobile/' : '/'}?${owner ? 'wiki-owner' : 'wiki-pat-pilot'}=1`);
     await page.click(mobile ? '#btnTopSettings' : '#btnWikiRag');
     const input = page.locator(mobile ? '#cfgToken' : '#ragCfgToken');
     assert.equal(await input.isVisible(), false);
@@ -93,7 +97,8 @@ async function checkHostedFrontend(browser, origin, mobile) {
     assert.equal(await input.inputValue(), '');
     assert.equal(await page.locator(mobile ? '#chatInput' : '#wikiRagInput').isDisabled(), true);
     const settings = page.locator(mobile ? '#settingsSheetOverlay' : '#wikiRagSettings');
-    await settings.getByText('Open the local PAT pilot at localhost or 127.0.0.1 on the machine running it.',
+    await settings.getByText(owner ? 'Open owner PAT access from the official Thistle Notebook site.'
+      : 'Open the local PAT pilot at localhost or 127.0.0.1 on the machine running it.',
       { exact: true }).waitFor({ state: 'visible' });
     const rejected = await page.evaluate(async () => {
       const pilot = await import('/mobile/js/wiki-pat-pilot.js');
@@ -101,12 +106,100 @@ async function checkHostedFrontend(browser, origin, mobile) {
         await pilot.exchangeWikiPat('synthetic-valid-pat');
         return false;
       } catch (error) {
-        return !pilot.PAT_PILOT && error.message === pilot.LOCAL_PILOT_INSTRUCTION;
+        return !pilot.WIKI_PAT_AVAILABLE && error.message === pilot.WIKI_PAT_INSTRUCTION;
       }
     });
     assert.equal(rejected, true);
     assert.deepEqual(apiRequests, []);
-    console.log(`PASS ${mobile ? 'mobile' : 'desktop'} hosted page shows guidance and sends no PAT or API request`);
+    console.log(`PASS ${mobile ? 'mobile' : 'desktop'} unapproved host blocks ${owner ? 'owner' : 'pilot'} PAT access`);
+  } finally {
+    await context.close();
+  }
+}
+
+async function checkOwnerFrontend(browser, origin, mobile) {
+  const hosted = 'https://actinomycetes.github.io';
+  const api = 'https://lab-wiki-rag.tagawa-lab.org';
+  const context = await browser.newContext({ ...(mobile ? devices['iPhone 13'] : {}), serviceWorkers: 'block' });
+  try {
+    let revoke = false;
+    let crawlerLoginRequired = true;
+    let expectedPat = 'synthetic-owner-pat';
+    const paths = [];
+    await context.route(`${hosted}/**`, async route => {
+      const url = new URL(route.request().url());
+      assert.equal(route.request().headers().authorization, undefined);
+      const localPath = url.pathname.replace(/^\/thistle-notebook/, '');
+      await route.fulfill({ response: await route.fetch({ url: origin + localPath + url.search }) });
+    });
+    await context.route(`${api}/**`, async route => {
+      const request = route.request();
+      const endpoint = new URL(request.url()).pathname;
+      const headers = { 'Access-Control-Allow-Origin': hosted, 'Access-Control-Allow-Headers': 'Authorization, Content-Type' };
+      if (request.method() === 'OPTIONS') {
+        await route.fulfill({ status: 204, headers });
+        return;
+      }
+      paths.push(endpoint);
+      const auth = request.headers().authorization;
+      if (endpoint === '/api/owner/access') {
+        assert.equal(auth, undefined);
+        await route.fulfill({ headers, json: { mode: 'wiki-owner-pat' } });
+        return;
+      }
+      assert.equal(auth, `Bearer ${expectedPat}`);
+      if (endpoint === '/api/owner/health') {
+        await route.fulfill({ headers, json: { status: 'ok', default_local_model: 'fixture-local',
+          wiki_sync_login_required: crawlerLoginRequired } });
+      } else if (endpoint === '/api/owner/models') {
+        await route.fulfill({ headers, json: { local_models: ['fixture-local'] } });
+      } else {
+        assert.equal(endpoint, '/api/owner/chat');
+        assert.equal(request.postDataJSON().provider, 'local');
+        await route.fulfill(revoke
+          ? { status: 401, headers, json: { detail: 'PAT revoked' } }
+          : { headers, contentType: 'text/event-stream',
+            body: 'data: {"type":"token","content":"Owner fixture answer"}\n\ndata: {"type":"done"}\n\n' });
+      }
+    });
+    const page = await context.newPage();
+    const controls = mobile
+      ? { settings: '#btnTopSettings', token: '#cfgToken', verify: '#btnSaveSettings', input: '#chatInput', send: '#btnSend' }
+      : { settings: '#btnWikiRag', token: '#ragCfgToken', verify: '#ragCfgSave', input: '#wikiRagInput', send: '#wikiRagSubmit' };
+    await page.goto(`${hosted}/thistle-notebook/${mobile ? 'mobile/' : ''}?wiki-owner=1`);
+    await page.click(controls.settings);
+    assert.equal(await page.locator(controls.input).isDisabled(), true);
+    await page.fill(controls.token, 'synthetic-owner-pat');
+    await page.click(controls.verify);
+    await page.waitForFunction(selector => !document.querySelector(selector).disabled, controls.input);
+    const syncAlert = page.getByText(/Wiki updates are paused/);
+    await syncAlert.waitFor({ state: 'visible' });
+    await page.fill(controls.input, 'Find the owner fixture');
+    await page.click(controls.send);
+    await page.getByText('Owner fixture answer', { exact: true }).waitFor();
+    const storage = await page.evaluate(() => JSON.stringify([ { ...localStorage }, { ...sessionStorage } ]));
+    assert.ok(!storage.includes('synthetic-owner-pat') && !storage.includes('Owner fixture answer'));
+    revoke = true;
+    await page.fill(controls.input, 'Check the fixture again');
+    const denied = page.waitForResponse(res => res.url().endsWith('/api/owner/chat'));
+    await page.click(controls.send);
+    assert.equal((await denied).status(), 401);
+    await page.waitForFunction(selector => document.querySelector(selector).disabled, controls.input);
+    const renewal = page.locator(mobile ? '#patAlert' : '#wikiRagPatAlert');
+    await renewal.waitFor({ state: 'visible' });
+    assert.match(await renewal.textContent(), /create a new PAT and verify it in Settings/);
+    if (mobile) await page.click(controls.settings);
+    revoke = false;
+    crawlerLoginRequired = false;
+    expectedPat = 'synthetic-renewed-pat';
+    await page.fill(controls.token, expectedPat);
+    await page.click(controls.verify);
+    await page.waitForFunction(selector => !document.querySelector(selector).disabled, controls.input);
+    await renewal.waitFor({ state: 'hidden' });
+    await syncAlert.waitFor({ state: 'hidden' });
+    assert.equal(paths[0], '/api/owner/access');
+    assert.ok(paths.includes('/api/owner/models'));
+    console.log(`PASS ${mobile ? 'mobile' : 'desktop'} owner PAT, revocation and renewal, crawler sign-in alert and recovery`);
   } finally {
     await context.close();
   }
@@ -133,6 +226,10 @@ async function main() {
     await checkFrontend(browser, origin, true);
     await checkHostedFrontend(browser, origin, false);
     await checkHostedFrontend(browser, origin, true);
+    await checkHostedFrontend(browser, origin, false, true);
+    await checkHostedFrontend(browser, origin, true, true);
+    await checkOwnerFrontend(browser, origin, false);
+    await checkOwnerFrontend(browser, origin, true);
   } finally {
     clearTimeout(startupTimer);
     await browser?.close();

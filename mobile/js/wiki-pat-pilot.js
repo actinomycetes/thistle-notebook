@@ -1,15 +1,37 @@
-// Opt-in authentication demo. The real PAT is exchanged only at the page's pilot origin.
-export const PAT_PILOT_REQUESTED = new URLSearchParams(globalThis.location?.search).get('wiki-pat-pilot') === '1';
+// Both opt-in modes keep credentials and chat in memory for the current page.
+const params = new URLSearchParams(globalThis.location?.search);
+const pilotRequested = params.get('wiki-pat-pilot') === '1';
+const ownerRequested = params.get('wiki-owner') === '1';
+const ownerServer = 'https://lab-wiki-rag.tagawa-lab.org';
 const loopback = ['localhost', '127.0.0.1'].includes(globalThis.location?.hostname)
   && ['http:', 'https:'].includes(globalThis.location?.protocol);
-export const PAT_PILOT = PAT_PILOT_REQUESTED && loopback;
-export const LOCAL_PILOT_INSTRUCTION = 'Open the local PAT pilot at localhost or 127.0.0.1 on the machine running it.';
-export const PAT_PILOT_MODEL = 'synthetic-fixture';
+const pilot = pilotRequested && !ownerRequested && loopback;
+const owner = ownerRequested && !pilotRequested
+  && ['https://actinomycetes.github.io', ownerServer].includes(globalThis.location?.origin);
+export const WIKI_PAT_REQUESTED = ownerRequested || pilotRequested;
+export const WIKI_PAT_AVAILABLE = owner || pilot;
+export const WIKI_PAT_INSTRUCTION = ownerRequested
+  ? 'Open owner PAT access from the official Thistle Notebook site.'
+  : 'Open the local PAT pilot at localhost or 127.0.0.1 on the machine running it.';
+export const wikiPatServer = ownerRequested ? ownerServer : globalThis.location?.origin;
+export const WIKI_STATUS_POLL_MS = 300_000;
 
-export function pilotRequest(token) {
-  if (!PAT_PILOT) return { ok: false, reason: LOCAL_PILOT_INSTRUCTION };
+export function patRejectionMessage(status) {
+  if (status === 403) return 'This wiki account has not been granted owner access.';
+  return owner
+    ? 'Your wiki PAT was rejected. If it expired or was revoked, create a new PAT and verify it in Settings.'
+    : 'Your pilot session ended. Verify your wiki PAT again in Settings.';
+}
+
+export function wikiApiUrl(server, endpoint) {
+  return owner ? `${ownerServer}/api/owner/${endpoint}` : `${server}/api/${endpoint}`;
+}
+
+export function wikiPatRequest(token, model, topK) {
+  if (!WIKI_PAT_AVAILABLE) return { ok: false, reason: WIKI_PAT_INSTRUCTION };
   if (!token) return { ok: false, reason: 'Verify your wiki PAT in Settings to unlock AI Assist.' };
-  return { ok: true, url: location.origin, token, provider: 'local', model: PAT_PILOT_MODEL, topK: 1 };
+  return { ok: true, url: wikiPatServer, token, provider: 'local',
+    model: owner ? model : 'synthetic-fixture', topK: owner ? (topK ?? 5) : 1 };
 }
 
 export function preparePatFields(input, remember, provider, submit) {
@@ -17,21 +39,23 @@ export function preparePatFields(input, remember, provider, submit) {
   provider.disabled = true;
   const label = input.labels[0];
   const note = document.createElement('p');
-  if (!PAT_PILOT) {
+  if (!WIKI_PAT_AVAILABLE) {
     input.value = '';
     input.disabled = true;
     (input.closest('.secret-input-wrap') || input).style.display = 'none';
     label.style.display = 'none';
     submit.disabled = true;
     submit.style.display = 'none';
-    note.textContent = LOCAL_PILOT_INSTRUCTION;
+    note.textContent = WIKI_PAT_INSTRUCTION;
     label.before(note);
     return;
   }
   label.textContent = 'University wiki personal access token';
   input.placeholder = 'Paste your wiki PAT';
   submit.textContent = 'Verify wiki PAT';
-  note.textContent = 'PAT pilot. This connection searches synthetic examples only.';
+  note.textContent = owner
+    ? 'Owner access uses your current Wiki permissions. The PAT stays in memory until you close or reload this page.'
+    : 'PAT pilot. This connection searches synthetic examples only.';
   const help = document.createElement('details');
   const summary = document.createElement('summary');
   summary.textContent = 'How to create a wiki PAT';
@@ -58,9 +82,22 @@ export function preparePatFields(input, remember, provider, submit) {
 }
 
 export async function exchangeWikiPat(value) {
-  if (!PAT_PILOT) throw new Error(LOCAL_PILOT_INSTRUCTION);
+  if (!WIKI_PAT_AVAILABLE) throw new Error(WIKI_PAT_INSTRUCTION);
   const pat = value.trim();
-  if (!/^[\x21-\x7e]+$/.test(pat)) throw new Error('Enter the university wiki PAT by itself.');
+  if (!/^[\x21-\x7e]{1,2048}$/.test(pat)) throw new Error('Enter the university wiki PAT by itself.');
+  if (owner) {
+    const options = { cache: 'no-store', redirect: 'error' };
+    const access = await fetch(wikiApiUrl(wikiPatServer, 'access'), options);
+    if (!access.ok || (await access.json().catch(() => null))?.mode !== 'wiki-owner-pat') {
+      throw new Error('Owner PAT access is unavailable on this server.');
+    }
+    const verified = await fetch(wikiApiUrl(wikiPatServer, 'health'), {
+      ...options, headers: { Authorization: `Bearer ${pat}` },
+    });
+    if (verified.status === 401 || verified.status === 403) throw new Error(patRejectionMessage(verified.status));
+    if (!verified.ok) throw new Error('Could not verify owner access with the wiki.');
+    return pat;
+  }
   const discovery = await fetch('/api/pat', { cache: 'no-store', redirect: 'error' });
   if (!discovery.ok || (await discovery.json().catch(() => null))?.mode !== 'wiki-pat-pilot') {
     throw new Error('Open the local PAT pilot before entering a token.');
