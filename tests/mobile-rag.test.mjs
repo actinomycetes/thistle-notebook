@@ -628,3 +628,127 @@ test('preparePatFields exposes PAT status, replace hints, and Clear PAT action',
     globalThis.document = prevDocument;
   }
 });
+
+test('Clear PAT takes precedence over both succeeding and failing in-flight PAT replacements', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const script = `
+    import assert from 'node:assert/strict';
+    const ownerUrl = new URL('https://actinomycetes.github.io/thistle-notebook/?wiki-owner=1');
+    globalThis.location = ownerUrl;
+    globalThis.window = { location: ownerUrl };
+    const mem = () => { const m = new Map(); return { getItem: k => m.get(k) ?? null, setItem: (k, v) => m.set(k, String(v)), removeItem: k => m.delete(k) }; };
+    globalThis.localStorage = mem();
+    globalThis.sessionStorage = mem();
+    const makeEl = (tag, id = '') => ({
+      tagName: tag.toUpperCase(), id, style: {}, dataset: {}, hidden: false, disabled: false, readOnly: false,
+      checked: false, value: '', textContent: '', placeholder: '', children: [], beforeNodes: [], labels: [],
+      listeners: new Map(), classList: { toggle() {}, add() {}, remove() {}, contains() { return false; } },
+      append(...n) { this.children.push(...n); }, appendChild(n) { this.children.push(n); return n; },
+      replaceChildren(...n) { this.children = n; }, before(...n) { this.beforeNodes.push(...n); },
+      closest() { return { style: {} }; }, querySelector() { return null; }, focus() {}, scrollTo() {},
+      setAttribute() {}, removeAttribute() {}, contains() { return false; },
+      addEventListener(ev, fn) { if (!this.listeners.has(ev)) this.listeners.set(ev, []); this.listeners.get(ev).push(fn); },
+      click() { return Promise.all((this.listeners.get('click') || []).map(fn => fn({ preventDefault() {}, target: this }))); },
+    });
+    const els = {};
+    for (const id of [
+      'wikiRagDrawer', 'btnWikiRag', 'wikiRagStatus', 'wikiRagPrivacy', 'wikiRagPatAlert',
+      'wikiRagSyncAlert', 'wikiRagSettings', 'wikiRagMessages', 'wikiRagInput', 'wikiRagSubmit',
+      'wikiRagStop', 'wikiRagClear', 'wikiRagClose', 'wikiRagSettingsToggle', 'wikiRagSelectionBtn',
+      'ragCfgUrl', 'ragCfgToken', 'ragCfgRemember', 'ragCfgProvider', 'ragCfgModelSelect',
+      'ragCfgModel', 'wikiRagQuickModel', 'wikiRagAutoHint', 'wikiRagSessionSelect',
+      'wikiRagNewChat', 'wikiRagDeleteChat', 'ragCfgElmNote', 'ragCfgSave',
+    ]) els['#' + id] = makeEl('div', id);
+    const tokenLabel = makeEl('label');
+    els['#ragCfgToken'].labels = [tokenLabel];
+    globalThis.document = { createElement: makeEl, addEventListener() {}, activeElement: null };
+
+    let expectedPat = 'pat-initial';
+    let gate = null;
+    const armGate = pat => {
+      let arrivedResolve, release;
+      const arrived = new Promise(r => { arrivedResolve = r; });
+      const released = new Promise(r => { release = r; });
+      gate = { pat, arrivedResolve, released };
+      return { arrived, release };
+    };
+    globalThis.fetch = async (url, init = {}) => {
+      const auth = init.headers?.Authorization || '';
+      if (url.endsWith('/api/owner/access')) return { ok: true, status: 200, json: async () => ({ mode: 'wiki-owner-pat' }) };
+      if (url.endsWith('/api/owner/health')) {
+        if (gate && auth === 'Bearer ' + gate.pat) {
+          const g = gate; gate = null; g.arrivedResolve(); await g.released;
+        }
+        if (auth !== 'Bearer ' + expectedPat) return { ok: false, status: 401, json: async () => ({ detail: 'Invalid PAT' }) };
+        return { ok: true, status: 200, json: async () => ({ status: 'ok', default_local_model: 'qwen2.5:7b' }) };
+      }
+      if (url.endsWith('/api/owner/models')) return { ok: true, status: 200, json: async () => ({ default_local_model: 'qwen2.5:7b', local_models: ['qwen2.5:7b'] }) };
+      throw new Error('Unexpected fetch: ' + url);
+    };
+
+    const { classify } = await import('./js/elm.js');
+    const { createWikiRag } = await import('./js/rag.js');
+    createWikiRag({
+      $: s => els[s] || null,
+      h: (tag, props = {}, ...kids) => Object.assign(makeEl(tag), props, { textContent: kids.join('') }),
+      toast: () => {}, renderMarkdown: s => s, labAddMenu: () => makeEl('div'),
+      hasActiveEditor: () => false, insertIntoActiveEditor: () => {}, notebookId: () => 'nb-1',
+      onCampusOnly: () => false, elmApiKey: () => '', elmKeyHint: () => '', elmChatModels: () => [], classifyModel: classify,
+    });
+    const statusRow = tokenLabel.beforeNodes.find(n => n.className === 'pat-status-row');
+    const clearBtn = statusRow.children.find(n => n.className === 'pat-clear-btn');
+    assert.equal(statusRow.dataset.patStatus, 'inactive');
+    assert.equal(els['#wikiRagInput'].disabled, true);
+
+    // 1. Initial verify
+    els['#ragCfgToken'].value = 'pat-initial';
+    await els['#ragCfgSave'].click();
+    assert.equal(statusRow.dataset.patStatus, 'active');
+    assert.equal(els['#wikiRagInput'].disabled, false);
+
+    // 2. Non-cleared failed replacement keeps active PAT
+    els['#ragCfgToken'].value = 'pat-bad';
+    await els['#ragCfgSave'].click();
+    assert.equal(statusRow.dataset.patStatus, 'active');
+    assert.equal(els['#wikiRagInput'].disabled, false);
+
+    // 3. Clear PAT during in-flight replacement that later FAILS keeps inactive & locked
+    const failGate = armGate('pat-slow-bad');
+    els['#ragCfgToken'].value = 'pat-slow-bad';
+    const failPending = els['#ragCfgSave'].click();
+    await failGate.arrived;
+    await clearBtn.click();
+    assert.equal(statusRow.dataset.patStatus, 'inactive');
+    assert.equal(clearBtn.hidden, true);
+    assert.equal(els['#wikiRagInput'].disabled, true);
+    failGate.release();
+    await failPending;
+    assert.equal(statusRow.dataset.patStatus, 'inactive');
+    assert.equal(clearBtn.hidden, true);
+    assert.equal(els['#wikiRagInput'].disabled, true);
+
+    // 4. Clear PAT during in-flight replacement that later SUCCEEDS keeps inactive & locked
+    els['#ragCfgToken'].value = 'pat-initial';
+    await els['#ragCfgSave'].click();
+    assert.equal(statusRow.dataset.patStatus, 'active');
+    expectedPat = 'pat-slow-ok';
+    const okGate = armGate('pat-slow-ok');
+    els['#ragCfgToken'].value = 'pat-slow-ok';
+    const okPending = els['#ragCfgSave'].click();
+    await okGate.arrived;
+    await clearBtn.click();
+    assert.equal(statusRow.dataset.patStatus, 'inactive');
+    assert.equal(clearBtn.hidden, true);
+    assert.equal(els['#wikiRagInput'].disabled, true);
+    okGate.release();
+    await okPending;
+    assert.equal(statusRow.dataset.patStatus, 'inactive');
+    assert.equal(clearBtn.hidden, true);
+    assert.equal(els['#wikiRagInput'].disabled, true);
+    process.exit(0);
+  `;
+  execFileSync(process.execPath, ['--input-type=module', '-e', script], {
+    cwd: new URL('..', import.meta.url),
+    stdio: 'pipe',
+  });
+});

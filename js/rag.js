@@ -864,10 +864,15 @@ export function createWikiRag(ctx) {
     }
   }
 
+  let patEpoch = 0;
+
   function expirePatSession(message = '') {
+    patEpoch += 1;
+    healthRequest += 1;
     clearTimeout(healthTimer);
     cfg.token = '';
     patUi?.update(false);
+    if (WIKI_PAT_AVAILABLE) cfgSaveBtn.disabled = false;
     patAlert.hidden = !message;
     patAlert.textContent = message;
     settingsPanel.hidden = false;
@@ -1524,17 +1529,21 @@ export function createWikiRag(ctx) {
       }
       const prevToken = cfg.token;
       const hadActiveToken = !!prevToken;
-      cfgSaveBtn.disabled = true;
       if (!hadActiveToken) expirePatSession();
+      const opEpoch = ++patEpoch;
+      cfgSaveBtn.disabled = true;
       setStatus('Verifying wiki PAT…');
       try {
         const verifiedToken = await exchangeWikiPat(pat);
+        if (opEpoch !== patEpoch) return;
         cfg.token = verifiedToken;
         cfg = { ...cfg, model: chosenModel };
         patAlert.hidden = true;
         patAlert.textContent = '';
         patUi?.update(true);
-        if (await checkHealth(false)) {
+        const healthy = await checkHealth(false);
+        if (opEpoch !== patEpoch) return;
+        if (healthy) {
           settingsPanel.hidden = true;
           toast(hadActiveToken ? 'Wiki PAT replaced and verified' : 'Wiki PAT verified');
         } else if (hadActiveToken && cfg.token === verifiedToken) {
@@ -1545,6 +1554,7 @@ export function createWikiRag(ctx) {
           expirePatSession();
         }
       } catch (err) {
+        if (opEpoch !== patEpoch) return;
         if (hadActiveToken) {
           cfg.token = prevToken;
           patUi?.update(true);
@@ -1555,7 +1565,7 @@ export function createWikiRag(ctx) {
           toast(err.message, true);
         }
       } finally {
-        cfgSaveBtn.disabled = false;
+        if (opEpoch === patEpoch) cfgSaveBtn.disabled = false;
         syncStreamingUi();
       }
       return;

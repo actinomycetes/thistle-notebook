@@ -125,6 +125,15 @@ async function checkOwnerFrontend(browser, origin, mobile) {
     let revoke = false;
     let crawlerLoginRequired = true;
     let expectedPat = 'synthetic-owner-pat';
+    let pendingHealthGate = null;
+    const armHealthGate = pat => {
+      let arrivedResolve;
+      let release;
+      const arrivedPromise = new Promise(resolve => { arrivedResolve = resolve; });
+      const releasePromise = new Promise(resolve => { release = resolve; });
+      pendingHealthGate = { pat, arrivedResolve, releasePromise };
+      return { arrivedPromise, release };
+    };
     const paths = [];
     await context.route(`${hosted}/**`, async route => {
       const url = new URL(route.request().url());
@@ -148,6 +157,12 @@ async function checkOwnerFrontend(browser, origin, mobile) {
         return;
       }
       if (endpoint === '/api/owner/health') {
+        if (pendingHealthGate && auth === `Bearer ${pendingHealthGate.pat}`) {
+          const gate = pendingHealthGate;
+          pendingHealthGate = null;
+          gate.arrivedResolve();
+          await gate.releasePromise;
+        }
         if (auth !== `Bearer ${expectedPat}`) {
           await route.fulfill({ status: 401, headers, json: { detail: 'Invalid PAT' } });
           return;
@@ -189,7 +204,7 @@ async function checkOwnerFrontend(browser, origin, mobile) {
     const storage = await page.evaluate(() => JSON.stringify([ { ...localStorage }, { ...sessionStorage } ]));
     assert.ok(!storage.includes('synthetic-owner-pat') && !storage.includes('Owner fixture answer'));
 
-    // Reopen Settings: PAT status is shown, invalid replacement keeps active PAT, Clear PAT signs out
+    // Reopen Settings: PAT status is shown, invalid replacement (without Clear) keeps active PAT
     await page.click(controls.openSettings);
     assert.equal(await statusRow.getAttribute('data-pat-status'), 'active');
     assert.equal(await clearBtn.isVisible(), true);
@@ -199,13 +214,47 @@ async function checkOwnerFrontend(browser, origin, mobile) {
     assert.equal(await statusRow.getAttribute('data-pat-status'), 'active');
     assert.equal(await page.locator(controls.input).isDisabled(), false);
 
-    // Clear PAT drops the in-memory token and re-locks chat input
+    // Clear PAT during an in-flight replacement that later FAILS must keep PAT inactive & chat locked
+    const failGate = armHealthGate('synthetic-slow-bad-pat');
+    const failResp = page.waitForResponse(res => res.url().endsWith('/api/owner/health') && res.status() === 401);
+    await page.fill(controls.token, 'synthetic-slow-bad-pat');
+    await page.click(controls.verify);
+    await failGate.arrivedPromise;
     await clearBtn.click();
+    assert.equal(await statusRow.getAttribute('data-pat-status'), 'inactive');
+    assert.equal(await clearBtn.isVisible(), false);
+    assert.equal(await page.locator(controls.input).isDisabled(), true);
+    failGate.release();
+    await failResp;
+    await page.waitForTimeout(80);
+    assert.equal(await statusRow.getAttribute('data-pat-status'), 'inactive');
+    assert.equal(await clearBtn.isVisible(), false);
+    assert.equal(await page.locator(controls.input).isDisabled(), true);
+
+    // Re-verify active PAT, then Clear PAT during an in-flight replacement that later SUCCEEDS
+    await page.fill(controls.token, 'synthetic-owner-pat');
+    await page.click(controls.verify);
+    await page.waitForFunction(selector => !document.querySelector(selector).disabled, controls.input);
+    await page.click(controls.openSettings);
+    expectedPat = 'synthetic-slow-ok-pat';
+    const okGate = armHealthGate('synthetic-slow-ok-pat');
+    const okResp = page.waitForResponse(res => res.url().endsWith('/api/owner/health') && res.status() === 200);
+    await page.fill(controls.token, 'synthetic-slow-ok-pat');
+    await page.click(controls.verify);
+    await okGate.arrivedPromise;
+    await clearBtn.click();
+    assert.equal(await statusRow.getAttribute('data-pat-status'), 'inactive');
+    assert.equal(await clearBtn.isVisible(), false);
+    assert.equal(await page.locator(controls.input).isDisabled(), true);
+    okGate.release();
+    await okResp;
+    await page.waitForTimeout(80);
     assert.equal(await statusRow.getAttribute('data-pat-status'), 'inactive');
     assert.equal(await clearBtn.isVisible(), false);
     assert.equal(await page.locator(controls.input).isDisabled(), true);
 
     // Verify again, then exercise server-side 401 revocation and renewal
+    expectedPat = 'synthetic-owner-pat';
     await page.fill(controls.token, 'synthetic-owner-pat');
     await page.click(controls.verify);
     await page.waitForFunction(selector => !document.querySelector(selector).disabled, controls.input);

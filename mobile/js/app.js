@@ -93,6 +93,7 @@ let healthRequest = 0;
 let searchFilter = '';
 let userNearBottom = true;
 let patUi = null;
+let patEpoch = 0;
 
 // ---- DOM References ----
 const appShell = $('#appShell');
@@ -1312,9 +1313,12 @@ function closeSettingsSheet() {
 }
 
 function expirePatSession(message = '') {
+  patEpoch += 1;
+  healthRequest += 1;
   clearTimeout(healthTimer);
   cfg.token = '';
   patUi?.update(false);
+  if (WIKI_PAT_AVAILABLE) btnSaveSettings.disabled = false;
   patAlert.hidden = !message;
   patAlert.textContent = message;
   setConnectionStatus(WIKI_PAT_AVAILABLE ? 'Wiki PAT required' : 'PAT access unavailable',
@@ -1341,17 +1345,20 @@ async function handlePatSettings() {
   }
   const prevToken = cfg.token;
   const hadActiveToken = !!prevToken;
-  btnSaveSettings.disabled = true;
   if (!hadActiveToken) expirePatSession();
+  const opEpoch = ++patEpoch;
+  btnSaveSettings.disabled = true;
   showSettingsDiag('Verifying wiki PAT…');
   try {
     const verifiedToken = await exchangeWikiPat(pat);
+    if (opEpoch !== patEpoch) return;
     cfg.token = verifiedToken;
     cfg = { ...cfg, model: chosenModel, topK: chosenTopK };
     patAlert.hidden = true;
     patAlert.textContent = '';
     patUi?.update(true);
     const result = await checkHealth(true);
+    if (opEpoch !== patEpoch) return;
     if (!result.ok && !result.superseded) throw new Error(result.message);
     syncSendButton();
     renderModelPillAndHint();
@@ -1359,6 +1366,7 @@ async function handlePatSettings() {
     closeSettingsSheet();
     toast(hadActiveToken ? 'Wiki PAT replaced and verified' : 'Wiki PAT verified');
   } catch (err) {
+    if (opEpoch !== patEpoch) return;
     if (hadActiveToken) {
       cfg.token = prevToken;
       patUi?.update(true);
@@ -1369,7 +1377,7 @@ async function handlePatSettings() {
       showSettingsDiag(err.message, 'err');
     }
   } finally {
-    btnSaveSettings.disabled = false;
+    if (opEpoch === patEpoch) btnSaveSettings.disabled = false;
   }
 }
 
