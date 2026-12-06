@@ -4,13 +4,17 @@ from contextlib import ExitStack
 import unittest
 from unittest.mock import Mock, patch
 
-import httpx
+try:
+    import httpx
+except ImportError:
+    httpx = None  # type: ignore[assignment]
 
 import rag_server as rag
 from sync_wiki import render_markdown, render_page_markdown
 import wiki_owner
 
 
+@unittest.skipUnless(httpx is not None, "httpx not installed")
 class OwnerAccessTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.wiki_requests = []

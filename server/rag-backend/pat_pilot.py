@@ -7,7 +7,10 @@ import re
 import secrets
 import time
 
-import httpx
+try:
+    import httpx
+except ImportError:  # pragma: no cover - optional for stdlib-only unit tests
+    httpx = None  # type: ignore[assignment]
 from fastapi import Depends, FastAPI, Header, HTTPException, Response
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -19,6 +22,7 @@ REPO = Path(__file__).resolve().parents[2]
 WIKI = "https://www.wiki.ed.ac.uk"
 PILOT_MODEL = "synthetic-fixture"
 SESSION_SECONDS = 15 * 60
+MAX_SESSIONS = 64
 BEARER = re.compile(r"Bearer ([\x21-\x7e]{1,2048})")
 
 
@@ -54,6 +58,7 @@ def create_app(verify_pat: Callable[[str], Awaitable[bool]] = verify_wiki_pat) -
         if sessions.get(session, 0) <= time.monotonic():
             sessions.pop(session, None)
             raise HTTPException(401, "Verify your wiki PAT again.")
+        return session
 
     @app.get("/api/pat")
     async def discovery(response: Response):
@@ -63,26 +68,38 @@ def create_app(verify_pat: Callable[[str], Awaitable[bool]] = verify_wiki_pat) -
     @app.post("/api/pat/session")
     async def activate(response: Response, authorization: str | None = Header(default=None)):
         token = bearer(authorization)
+        http_err = (httpx.HTTPError, ValueError) if httpx is not None else (ValueError,)
         try:
             verified = await verify_pat(token)
-        except (httpx.HTTPError, ValueError):
+        except http_err:
             raise HTTPException(502, "The wiki could not verify this PAT.") from None
         if not verified:
             raise HTTPException(401, "The wiki rejected this PAT.")
         now = time.monotonic()
         for expired in [key for key, expiry in sessions.items() if expiry <= now]:
-            sessions.pop(expired)
+            sessions.pop(expired, None)
+        while len(sessions) >= MAX_SESSIONS:
+            oldest = min(sessions, key=sessions.__getitem__)
+            sessions.pop(oldest, None)
         session = secrets.token_urlsafe(32)
         sessions[session] = now + SESSION_SECONDS
         response.headers["Cache-Control"] = "no-store"
         return {"session": session}
 
+    @app.post("/api/pat/logout")
+    async def logout(response: Response, session: str = Depends(require_session)):
+        sessions.pop(session, None)
+        response.headers["Cache-Control"] = "no-store"
+        return {"status": "ok"}
+
     @app.get("/api/health", dependencies=[Depends(require_session)])
-    async def health():
+    async def health(response: Response):
+        response.headers["Cache-Control"] = "no-store"
         return {"status": "ok", "indexed_chunks": 1, "reindexing": False, "default_local_model": PILOT_MODEL}
 
     @app.get("/api/models", dependencies=[Depends(require_session)])
-    async def models():
+    async def models(response: Response):
+        response.headers["Cache-Control"] = "no-store"
         return {"local_models": [PILOT_MODEL], "default_local_model": PILOT_MODEL}
 
     @app.post("/api/chat", dependencies=[Depends(require_session)])

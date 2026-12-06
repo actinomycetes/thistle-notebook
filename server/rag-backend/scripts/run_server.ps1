@@ -58,7 +58,22 @@ if (-not (Test-Path $DataDir)) {
 }
 
 $env:RAG_ENV_FILE = Join-Path $DataDir ".env"
+$env:NO_PROXY = "127.0.0.1,localhost"
+$env:no_proxy = "127.0.0.1,localhost"
 Set-Location $BackendDir
+
+# Read OLLAMA_BASE_URL from .env if configured, defaulting to local loopback.
+$ollamaBaseUrl = "http://127.0.0.1:11434"
+if (Test-Path $env:RAG_ENV_FILE) {
+    foreach ($line in [System.IO.File]::ReadAllLines($env:RAG_ENV_FILE, [System.Text.Encoding]::UTF8)) {
+        $trimmed = $line.TrimStart([char]0xFEFF).Trim()
+        if ($trimmed -match '^OLLAMA_BASE_URL\s*=\s*(.+)$') {
+            $parsedUrl = $Matches[1].Trim().Trim('"').Trim("'")
+            if ($parsedUrl) { $ollamaBaseUrl = $parsedUrl.TrimEnd('/') }
+            break
+        }
+    }
+}
 
 # Wait up to 20s for Ollama to become reachable, launching `ollama serve` hidden if needed.
 $ollamaExe = Join-Path $env:LOCALAPPDATA "Programs\Ollama\ollama.exe"
@@ -67,12 +82,15 @@ if (-not (Test-Path $ollamaExe)) {
     if ($ollamaCmd) { $ollamaExe = $ollamaCmd.Source }
 }
 
+$ollamaUri = [System.Uri]$ollamaBaseUrl
 for ($i = 0; $i -lt 10; $i++) {
     try {
-        Invoke-RestMethod -Uri "http://127.0.0.1:11434/api/tags" -TimeoutSec 2 | Out-Null
+        Invoke-RestMethod -Uri "$ollamaBaseUrl/api/tags" -TimeoutSec 2 | Out-Null
         break
     } catch {
-        if ($i -eq 0 -and $ollamaExe -and (Test-Path $ollamaExe)) {
+        if ($i -eq 0 -and $ollamaUri.IsLoopback -and $ollamaExe -and (Test-Path $ollamaExe)) {
+            if (-not $env:OLLAMA_HOST) { $env:OLLAMA_HOST = "$($ollamaUri.Host):$($ollamaUri.Port)" }
+            if (-not $env:OLLAMA_NO_CLOUD) { $env:OLLAMA_NO_CLOUD = "1" }
             Start-Process -FilePath $ollamaExe -ArgumentList "serve" -WindowStyle Hidden
         }
         Start-Sleep -Seconds 2

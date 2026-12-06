@@ -5,7 +5,10 @@ from pathlib import Path
 
 
 def crawler_login_marker(base_dir: Path) -> Path:
-    state = Path(os.getenv("AUTH_STATE_FILE", str(base_dir / "auth_state.json")))
+    raw = os.getenv("AUTH_STATE_FILE", "").strip()
+    state = Path(raw) if raw else (base_dir / "auth_state.json")
+    if not state.is_absolute():
+        state = base_dir / state
     return state.with_name(state.name + ".login-required")
 
 

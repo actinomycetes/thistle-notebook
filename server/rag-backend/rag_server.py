@@ -260,7 +260,7 @@ def parse_frontmatter(md_text: str) -> tuple[dict[str, str], str]:
     text = (md_text or "").lstrip("\ufeff")
     if not text.startswith("---"):
         return {}, text
-    lines = text.splitlines()
+    lines = text.replace("\r\n", "\n").split("\n")
     if not lines or lines[0].strip() != "---":
         return {}, text
     meta: dict[str, str] = {}
@@ -826,13 +826,19 @@ class HybridIndex:
     ) -> int:
         async with self._building_guard():
             target_model = self._active_embed_model(embed_model)
-            chunks = self._collect_export_chunks()
+            chunks = await asyncio.to_thread(self._collect_export_chunks)
 
             self.index_dir.mkdir(parents=True, exist_ok=True)
 
             if not chunks:
                 # Publish empty generation atomically so a restart cannot resurrect previous chunks
-                self._publish_generation(chunks=[], embeddings=None, embed_model=target_model, embedding_dim=0)
+                await asyncio.to_thread(
+                    self._publish_generation,
+                    chunks=[],
+                    embeddings=None,
+                    embed_model=target_model,
+                    embedding_dim=0,
+                )
                 self._state = IndexState(
                     chunks=[],
                     embeddings=None,
@@ -932,15 +938,19 @@ class HybridIndex:
             ordered_rows = [cached_by_hash[h] for h in chunk_hashes]
             embeddings = normalize_embeddings(ordered_rows)
             final_dim = _embedding_dim(embeddings)
-            tokenized = [tokenize_for_bm25(c["text"]) for c in chunks]
-            bm25 = BM25Okapi(tokenized) if BM25Okapi is not None else None
 
-            self._publish_generation(
-                chunks=chunks,
-                embeddings=embeddings,
-                embed_model=target_model,
-                embedding_dim=final_dim,
-            )
+            def _build_bm25_and_publish() -> Any:
+                tokenized = [tokenize_for_bm25(c["text"]) for c in chunks]
+                built_bm25 = BM25Okapi(tokenized) if BM25Okapi is not None else None
+                self._publish_generation(
+                    chunks=chunks,
+                    embeddings=embeddings,
+                    embed_model=target_model,
+                    embedding_dim=final_dim,
+                )
+                return built_bm25
+
+            bm25 = await asyncio.to_thread(_build_bm25_and_publish)
 
             # Single atomic swap so concurrent search() calls never see mismatched arrays
             self._state = IndexState(
@@ -1172,7 +1182,7 @@ async def iter_with_keepalive(
     Uses a background producer task + asyncio.Queue so heartbeat timeouts never cancel the upstream
     HTTP stream; closing/cancelling the consumer cleanly cancels the producer and releases resources.
     """
-    queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+    queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue(maxsize=256)
 
     async def _produce() -> None:
         try:
@@ -1253,7 +1263,8 @@ async def _stream_ollama_raw(messages: list[dict[str, str]], model: str) -> Asyn
                             body.strip(),
                         )
                         continue
-                    raise RuntimeError(f"Ollama returned HTTP {res.status_code}: {body}")
+                    logger.warning("Ollama /api/chat failed with HTTP %d for model %s", res.status_code, model)
+                    raise RuntimeError(f"Local model request failed with HTTP {res.status_code}.")
                 async for line in res.aiter_lines():
                     if not line.strip():
                         continue
@@ -1295,8 +1306,9 @@ async def stream_elm(
             json={"model": model, "messages": messages, "stream": True},
         ) as res:
             if res.status_code >= 400:
-                body = (await res.aread()).decode("utf-8", errors="replace")[:300]
-                raise RuntimeError(f"ELM API returned HTTP {res.status_code}: {body}")
+                await res.aread()
+                logger.warning("ELM /chat/completions failed with HTTP %d for model %s", res.status_code, model)
+                raise RuntimeError(f"ELM API returned HTTP {res.status_code}.")
             async for raw_line in res.aiter_lines():
                 line = raw_line.strip()
                 if not line.startswith("data:"):
@@ -1321,6 +1333,29 @@ async def stream_elm(
 # FastAPI application
 # ---------------------------------------------------------------------------
 
+ON_CAMPUS_ELM_ORGS = frozenset(
+    org.strip().lower()
+    for org in os.getenv(
+        "ON_CAMPUS_ELM_ORG_PREFIXES",
+        "qwen,meta-llama,mistralai,utter-project,deepseek-ai,google,microsoft",
+    ).split(",")
+    if org.strip()
+)
+
+
+def is_cloud_local_model_tag(model: str) -> bool:
+    low = (model or "").strip().lower()
+    return low.endswith((":cloud", "-cloud"))
+
+
+def is_university_hosted_elm_model(model: str) -> bool:
+    raw = (model or "").strip()
+    if "/" not in raw:
+        return False
+    org, _, name = raw.partition("/")
+    return bool(name.strip()) and org.strip().lower() in ON_CAMPUS_ELM_ORGS
+
+
 class ChatMessage(BaseModel):
     role: Literal["user", "assistant"]
     content: str = Field(..., max_length=20000)
@@ -1328,11 +1363,12 @@ class ChatMessage(BaseModel):
 
 class ChatRequest(BaseModel):
     query: str = Field(..., min_length=1, max_length=8000)
-    history: list[ChatMessage] = Field(default_factory=list)
+    history: list[ChatMessage] = Field(default_factory=list, max_length=40)
     provider: Literal["local", "elm"] = "local"
-    model: str | None = None
-    elm_api_key: str | None = None
+    model: str | None = Field(default=None, max_length=256)
+    elm_api_key: str | None = Field(default=None, max_length=2048)
     top_k: int = Field(default=8, ge=1, le=20)
+    on_campus_only: bool = False
 
 
 rag_index = HybridIndex()
@@ -1344,7 +1380,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     yield
 
 
-app = FastAPI(title="Lab Wiki RAG Server", lifespan=lifespan)
+app = FastAPI(title="Lab Wiki RAG Server", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
@@ -1403,7 +1439,7 @@ async def fetch_local_models(
     if httpx is None:
         return fallback
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        async with httpx.AsyncClient(timeout=timeout, trust_env=ollama_trust_env()) as client:
             res = await client.get(f"{OLLAMA_BASE_URL}/api/tags")
             res.raise_for_status()
             payload = res.json()
@@ -1429,7 +1465,9 @@ async def resolve_local_model(requested: str | None, query: str, hits: Sequence[
 
 
 @app.get("/api/health")
-async def health(_auth: None = Depends(verify_token)) -> dict[str, Any]:
+async def health(response: Response = None, _auth: None = Depends(verify_token)) -> dict[str, Any]:
+    if response is not None:
+        response.headers["Cache-Control"] = "no-store"
     auto_model = AUTO_COMPLEX_MODEL if AUTO_COMPLEX_MODEL not in (AUTO_MODEL, DEFAULT_LOCAL_MODEL) else ""
     return {
         "status": "ok",
@@ -1447,7 +1485,9 @@ async def health(_auth: None = Depends(verify_token)) -> dict[str, Any]:
 
 
 @app.get("/api/models")
-async def models(_auth: None = Depends(verify_token)) -> dict[str, Any]:
+async def models(response: Response = None, _auth: None = Depends(verify_token)) -> dict[str, Any]:
+    if response is not None:
+        response.headers["Cache-Control"] = "no-store"
     local_models = await fetch_local_models(default_model=DEFAULT_LOCAL_MODEL, embed_model=EMBED_MODEL)
     return {
         "default_local_model": DEFAULT_LOCAL_MODEL,
@@ -1469,6 +1509,25 @@ async def reindex(_auth: None = Depends(verify_token)) -> dict[str, Any]:
 
 @app.post("/api/chat")
 async def chat(req: ChatRequest, _auth: None = Depends(verify_token)) -> StreamingResponse:
+    requested_model = (req.model or "").strip()
+    if req.on_campus_only:
+        if req.provider == "local":
+            effective_local = requested_model or DEFAULT_LOCAL_MODEL
+            if is_cloud_local_model_tag(effective_local) or (
+                effective_local == AUTO_MODEL
+                and (is_cloud_local_model_tag(DEFAULT_LOCAL_MODEL) or is_cloud_local_model_tag(AUTO_COMPLEX_MODEL))
+            ):
+                raise HTTPException(
+                    status_code=400,
+                    detail="On-campus only mode blocks cloud-proxied Ollama models.",
+                )
+        else:
+            effective_elm = requested_model or DEFAULT_ELM_MODEL
+            if not is_university_hosted_elm_model(effective_elm):
+                raise HTTPException(
+                    status_code=400,
+                    detail="On-campus only mode requires a University-hosted ELM model.",
+                )
     if req.provider == "elm":
         elm_key = (req.elm_api_key or "").strip()
         if not elm_key:
@@ -1552,11 +1611,15 @@ def chat_response(req: ChatRequest, authorized=None) -> StreamingResponse:
                     yield _sse({"type": "token", "content": token})
         except Exception as exc:
             if authorized is None:
-                logger.exception("Chat streaming error")
+                logger.error("Chat streaming error (%s): %s", type(exc).__name__, exc)
             else:
                 logger.error("Owner chat streaming error (%s)", type(exc).__name__)
-            yield _sse({"type": "error", "message": "Internal RAG server error." if authorized is not None
-                        else str(exc) or "Internal RAG server error."})
+            safe_msg = (
+                "Internal RAG server error."
+                if authorized is not None or req.provider == "elm"
+                else (str(exc) if isinstance(exc, RuntimeError) else "Internal RAG server error.")
+            )
+            yield _sse({"type": "error", "message": safe_msg})
         finally:
             yield _sse({"type": "done"})
 
@@ -1564,10 +1627,15 @@ def chat_response(req: ChatRequest, authorized=None) -> StreamingResponse:
         event_generator(),
         media_type="text/event-stream",
         headers={
-            "Cache-Control": "no-store" if authorized is not None else "no-cache",
+            "Cache-Control": "no-store",
             "X-Accel-Buffering": "no",
         },
     )
+
+
+MAX_OWNER_VERIFY_CANDIDATES = max(12, int(os.getenv("MAX_OWNER_VERIFY_CANDIDATES", "48")))
+MAX_OWNER_VERIFY_LOCATIONS = max(12, int(os.getenv("MAX_OWNER_VERIFY_LOCATIONS", "48")))
+owner_chat_semaphore = asyncio.Semaphore(max(1, int(os.getenv("MAX_CONCURRENT_OWNER_CHATS", "2"))))
 
 
 def owner_inference():
@@ -1593,10 +1661,11 @@ async def owner_discovery(response: Response):
 async def owner_health(response: Response, authorization: str | None = Header(default=None)):
     async with open_owner_wiki(authorization, WIKI_PAT_OWNER_USER_KEY):
         models = owner_inference()
+    auto_model = AUTO_COMPLEX_MODEL if AUTO_COMPLEX_MODEL not in (AUTO_MODEL, DEFAULT_LOCAL_MODEL) else ""
     response.headers["Cache-Control"] = "no-store"
     return {"status": "ok", "reindexing": rag_index.is_building,
             "wiki_sync_login_required": CRAWLER_LOGIN_MARKER.is_file(), "default_local_model": DEFAULT_LOCAL_MODEL,
-            "local_auto": len(models) > 1, "local_auto_complex_model": AUTO_COMPLEX_MODEL or None}
+            "local_auto": len(models) > 1 and bool(auto_model), "local_auto_complex_model": auto_model or None}
 
 
 @app.get("/api/owner/models")
@@ -1608,7 +1677,7 @@ async def owner_models(response: Response, authorization: str | None = Header(de
 
 
 async def owner_evidence(req, access):
-    from sync_wiki import render_page_markdown
+    from sync_wiki import normalize_frontmatter_title, render_page_markdown
 
     state = rag_index._state
     scope = inventory_scope(req.query, state.chunks)
@@ -1631,7 +1700,10 @@ async def owner_evidence(req, access):
                     or str((attachment.get("version") or {}).get("number")) != version):
                 return False
             parent = await access.content(parent_id, kind="page")
-            return bool(parent and chunk.get("title") == f"{parent.get('title')} — {attachment.get('title')}")
+            if not parent:
+                return False
+            expected_title = normalize_frontmatter_title(f"{parent.get('title')} — {attachment.get('title')}")
+            return chunk.get("title") == expected_title
         if chunk.get("section") == "Wiki attachments":
             return False
         live_page = await access.content(source_id, kind="page")
@@ -1659,13 +1731,14 @@ async def owner_evidence(req, access):
 
     hits = []
     batch_size = 6
-    for start in range(0, len(ranked), batch_size):
+    candidate_limit = max(req.top_k * 4, MAX_OWNER_VERIFY_CANDIDATES)
+    for start in range(0, min(len(ranked), candidate_limit), batch_size):
         hits.extend(await verify_batch(ranked[start:start + batch_size]))
         if len(hits) >= req.top_k:
             break
 
     verified_locations = []
-    for start in range(0, len(locations), batch_size):
+    for start in range(0, min(len(locations), MAX_OWNER_VERIFY_LOCATIONS), batch_size):
         verified_locations.extend(await verify_batch(locations[start:start + batch_size]))
     hits = hits[:req.top_k]
     return hits, boxes_for_query(req.query, verified_locations, scope=scope)
@@ -1673,11 +1746,12 @@ async def owner_evidence(req, access):
 
 @app.post("/api/owner/chat")
 async def owner_chat(req: ChatRequest, authorization: str | None = Header(default=None)):
-    async with open_owner_wiki(authorization, WIKI_PAT_OWNER_USER_KEY) as access:
-        models = owner_inference()
-        if req.provider != "local" or (req.model and req.model not in [*models, AUTO_MODEL]):
-            raise HTTPException(400, "Owner search uses configured local models only.")
-        authorized = await owner_evidence(req, access)
+    async with owner_chat_semaphore:
+        async with open_owner_wiki(authorization, WIKI_PAT_OWNER_USER_KEY) as access:
+            models = owner_inference()
+            if req.provider != "local" or (req.model and req.model not in [*models, AUTO_MODEL]):
+                raise HTTPException(400, "Owner search uses configured local models only.")
+            authorized = await owner_evidence(req, access)
     # Prior assistant turns could contain information whose permission has since changed.
     return chat_response(req.model_copy(update={"history": []}), authorized=authorized)
 
