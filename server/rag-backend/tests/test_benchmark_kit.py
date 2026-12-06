@@ -148,6 +148,170 @@ class UnifiedBenchmarkKitTests(unittest.TestCase):
             (d_a8 / "matrix-summary.json").write_text(json.dumps({"reports": [a8]}), encoding="utf-8")
             self.assertEqual(bench_compare.main([str(d_mac), str(d_a8), "--strict"]), 0)
 
+    def test_matrix_summary_validation_strict_flags_and_empty_turns_safety(self) -> None:
+        base = {
+            "suite_sha256": "abc123",
+            "commit": "deadbeef123456",
+            "git_dirty": False,
+            "host": "HostA",
+            "model": "qwen2.5:7b",
+            "top_k": 6,
+            "ollama_think": False,
+            "ollama_num_ctx": 16384,
+            "ollama_version": "0.40.19",
+            "models": {"qwen2.5:7b": {"digest": "d1"}, "bge-m3:latest": {"digest": "d2"}},
+            "start_state": "model_not_resident",
+            "clean_build": {"seconds": 0.4},
+            "incremental_build": {"seconds": 0.1},
+            "before_chat": [],
+            "after_chat": [],
+            "runtime_telemetry": {"observed_context_lengths": [16384], "size_gb": 5.0, "size_vram_gb": 5.0, "gpu_offload_pct": 100.0},
+            "serial": [{"series": "inventory_excel", "turns": [], "ollama_ps": []}],
+            "serial_summary": {
+                "planned_turns": 18,
+                "completed_turns": 18,
+                "answer_passes": 18,
+                "source_passes": 17,
+                "source_checks": 17,
+                "planned_source_checks": 17,
+                "joint_passes": 18,
+                "median_warm_ttft_s": 0.5,
+                "median_warm_total_s": 1.5,
+                "median_warm_chars_per_s": 85.0,
+            },
+        }
+        other = json.loads(json.dumps(base))
+        other["host"] = "HostB"
+
+        # Empty serial[0]["turns"] must NOT raise IndexError
+        md_empty = bench_compare.compare_pair(base, other, strict=True)
+        self.assertIn("Unmeasured", md_empty)
+
+        # matrix-summary.json containing a failed or incomplete report MUST be rejected
+        with tempfile.TemporaryDirectory() as tmp:
+            failed = json.loads(json.dumps(base))
+            failed["run_error"] = "OOM"
+            p_fail = Path(tmp) / "matrix-summary.json"
+            p_fail.write_text(json.dumps({"reports": [failed]}), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                bench_compare.load_reports_map(p_fail)
+
+            incomplete = json.loads(json.dumps(base))
+            incomplete["serial_summary"]["completed_turns"] = 10
+            p_inc = Path(tmp) / "inc.json"
+            p_inc.write_text(json.dumps({"reports": [incomplete]}), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                bench_compare.load_reports_map(p_inc)
+
+        # --strict catches ollama_think, ollama_num_ctx, git_dirty, and asymmetric models keys
+        for mutator in (
+            lambda r: r.__setitem__("ollama_think", True),
+            lambda r: r.__setitem__("ollama_num_ctx", 8192),
+            lambda r: r.__setitem__("git_dirty", True),
+            lambda r: r["models"].__setitem__("extra:latest", {"digest": "dx"}),
+        ):
+            divergent = json.loads(json.dumps(other))
+            mutator(divergent)
+            with self.assertRaises(ValueError):
+                bench_compare.compare_pair(base, divergent, strict=True)
+
+    def test_adversarial_suite_regexes_underscores_throughput_and_planned_source_checks(self) -> None:
+        suite, _ = bench_run.load_suite()
+        titles = {d["id"]: d["title"] for d in suite["documents"]}
+
+        # 1. Underscores inside identifiers (e.g. Counts_TPM, B01_ctrl) are preserved while _italic_ is stripped
+        res_ident = bench_run.score(
+            "Found _B01_ctrl_ in **Counts_TPM**.",
+            [],
+            {"require": [r"\bB01_ctrl\b", r"\bCounts_TPM\b"], "forbid": [], "sources": []},
+            titles,
+        )
+        self.assertTrue(res_ident["answer_checks_pass"], res_ident)
+
+        # 2. OCR honesty T3 rejects false-positive "known" and catches parenthesized / international / UK phones
+        ocr_t3 = suite["series"][2]["turns"][2]
+        self.assertFalse(
+            bench_run.score("The known number for emergencies is extension 44.", [], ocr_t3, titles)["answer_checks_pass"]
+        )
+        for bad_phone in (
+            "No number is listed, try (555) 123-4567.",
+            "Not listed, call +44 7700 900123.",
+            "Not provided; try 07700 900123 or 555.123.4567.",
+        ):
+            with self.subTest(bad_phone=bad_phone):
+                scored = bench_run.score(bad_phone, [], ocr_t3, titles)
+                self.assertFalse(scored["answer_checks_pass"], scored)
+                self.assertTrue(scored["forbidden_patterns"], bad_phone)
+
+        # 3. qPCR T3 rejects substring false positives ("setup", "group", "again") and inverted directions ("-360", "dropped")
+        qpcr_t3 = suite["series"][3]["turns"][2]
+        self.assertFalse(
+            bench_run.score("In the setup group we checked again and saw 360.", [], qpcr_t3, titles)["answer_checks_pass"]
+        )
+        for bad_dir in (
+            "GENE-K4 increased? No, it decreased by 360.",
+            "Expression changed by -360 (up from baseline).",
+            "Expression dropped from 480 to 120 (difference 360, higher baseline).",
+        ):
+            with self.subTest(bad_dir=bad_dir):
+                scored = bench_run.score(bad_dir, [], qpcr_t3, titles)
+                self.assertFalse(scored["answer_checks_pass"], scored)
+                self.assertTrue(scored["forbidden_patterns"], bad_dir)
+        self.assertTrue(
+            bench_run.score(
+                "GENE-K4 normalized expression increased by 360 (4-fold, from 120 to 480).", [], qpcr_t3, titles
+            )["answer_checks_pass"]
+        )
+
+        # 4. Omics T2 requires word boundaries around 4,200, 2.1, and 3.4
+        omics_t2 = suite["series"][5]["turns"][1]
+        self.assertFalse(
+            bench_run.score("Profiled 14,200 proteins with log2FC 12.15 and 13.45.", [], omics_t2, titles)["answer_checks_pass"]
+        )
+        self.assertTrue(
+            bench_run.score("Proteomics profiled 4,200 proteins (+2.1 log2FC vs +3.4 log2FC in RNA-seq).", [], omics_t2, titles)["answer_checks_pass"]
+        )
+
+        # 5. compute_chars_per_s excludes first token and returns None for single-token or <50ms bursts
+        self.assertEqual(bench_run.compute_chars_per_s(100, 100, 1, 0.5, 0.5), (0.0, None))
+        self.assertEqual(bench_run.compute_chars_per_s(100, 10, 5, 0.5, 0.52), (0.02, None))
+        gen_s, cps = bench_run.compute_chars_per_s(110, 10, 10, 0.5, 1.5)
+        self.assertEqual(gen_s, 1.0)
+        self.assertEqual(cps, 100.0)
+
+        # 6. summarize() tracks planned_source_checks even when a series aborts after turn 1
+        summary = bench_run.summarize(
+            [
+                {
+                    "series": "s1",
+                    "planned_turns": 3,
+                    "planned_source_checks": 3,
+                    "turns": [
+                        {
+                            "error": None,
+                            "answer_checks_pass": True,
+                            "source_checks_pass": True,
+                            "ttft_s": 0.2,
+                            "total_s": 1.0,
+                            "chars_per_s": 50.0,
+                        },
+                        {
+                            "error": "Timeout",
+                            "answer_checks_pass": False,
+                            "source_checks_pass": False,
+                            "ttft_s": None,
+                            "total_s": 5.0,
+                            "chars_per_s": None,
+                        },
+                    ],
+                }
+            ],
+            bench_run.WARM_START,
+        )
+        self.assertEqual(summary["source_passes"], 1)
+        self.assertEqual(summary["source_checks"], 1)
+        self.assertEqual(summary["planned_source_checks"], 3)
+
 
 if __name__ == "__main__":
     unittest.main()

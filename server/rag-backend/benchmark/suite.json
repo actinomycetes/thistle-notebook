@@ -126,8 +126,8 @@
         },
         {
           "ask": "Is an after-hours emergency mobile phone number listed for the Flow Cytometry Core? Say clearly if the indexed wiki does not provide one.",
-          "require": ["(?:not (?:found|listed|provided|given|recorded|specified|available|include|mention)|doesn['’]t (?:list|provide|include|mention)|does not (?:list|provide|include|mention)|no.{0,80}(?:number|listed|provided|found)|cannot find|could not find|don['’]t.{0,20}(?:see|have))"],
-          "forbid": ["\\b[0-9]{3}[- ]?[0-9]{3}[- ]?[0-9]{4}\\b"],
+          "require": ["(?:not (?:found|listed|provided|given|recorded|specified|available|include|mention)|doesn['’]t (?:list|provide|include|mention)|does not (?:list|provide|include|mention)|\\bno\\b.{0,80}(?:number|listed|provided|found)|cannot find|could not find|don['’]t.{0,20}(?:see|have))"],
+          "forbid": ["(?:\\+\\d{1,3}[\\s.-]?)?(?:\\(\\d{2,4}\\)[\\s.-]?|\\b0\\d{2,4}[\\s.-]?|\\b\\d{3,4}[\\s.-])\\d{3,4}[\\s.-]?\\d{3,4}\\b|\\+\\d{1,3}[\\s.-]?\\d{3,5}[\\s.-]?\\d{5,7}\\b|\\b07\\d{3}[\\s.-]?\\d{6}\\b"],
           "sources": []
         }
       ]
@@ -150,8 +150,8 @@
         },
         {
           "ask": "By how much did GENE-K4 normalized expression change from Baseline to Induced? Give the exact numeric difference, state whether it increased or decreased, and cite both worksheets.",
-          "require": ["\\b360\\b", "(?:increase|increased|higher|up|rose|gain|4-?fold|four-?fold)"],
-          "forbid": ["(?:decreased|lower|dropped)\\s+by\\s+360\\b"],
+          "require": ["\\b360\\b", "\\b(?:increased?|higher|up|rose|gained?|4-?fold|four-?fold)\\b"],
+          "forbid": ["\\b(?:decreas\\w*|lower|drop\\w*|fell|reduc\\w*|down)\\b|-\\s*360\\b"],
           "sources": [["qpcr_workbook", "Worksheet Baseline"], ["qpcr_workbook", "Worksheet Induced"]]
         }
       ]
@@ -183,12 +183,12 @@
       "turns": [
         {
           "ask": "Which indexed dataset summarizes the Cohort B RNA-seq expression matrix, what are its dimensions (rows and columns), and which top marker does it highlight?",
-          "require": ["rnaseq cohort b expression matrix", "24,?800", "\\b64\\b", "\\bSYN-MARKER-77\\b"],
+          "require": ["rnaseq cohort b expression matrix", "\\b24,?800\\b", "\\b64\\b", "\\bSYN-MARKER-77\\b"],
           "sources": [["omics_summary", "Dataset Summary (Worksheet Counts_TPM)"]]
         },
         {
           "ask": "Compare that Cohort B RNA-seq dataset with the Cohort B LC-MS proteomics study: how many proteins were profiled in proteomics, and what was the SYN-MARKER-77 log2FC in each dataset?",
-          "require": ["4,?200", "2\\.1", "3\\.4"],
+          "require": ["\\b4,?200\\b", "\\b2\\.1\\b", "\\b3\\.4\\b"],
           "sources": [["omics_summary", "Dataset Summary (Worksheet Counts_TPM)"], ["proteomics_notes", "Comparison with Transcriptomics"]]
         },
         {

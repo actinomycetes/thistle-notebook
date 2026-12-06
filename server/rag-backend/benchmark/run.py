@@ -26,13 +26,17 @@ from threading import Barrier
 from time import perf_counter, sleep
 from typing import Any
 
-import httpx
+try:
+    import httpx
+except ImportError:  # pragma: no cover - optional in pure-stdlib unit test environments
+    httpx = None  # type: ignore[assignment]
 
 
 SUITE_PATH = Path(__file__).with_name("suite.json")
 EMBED_MODEL = "bge-m3"
 WARM_START = "already_resident"
 COLD_START = "model_not_resident"
+_ITALIC_UNDERSCORE_RE = re.compile(r"(?<!\w)_|_(?!\w)")
 
 
 def local_model_name(name: str) -> str:
@@ -104,6 +108,8 @@ def start_backend(
     *,
     num_ctx: int = 16384,
     think: bool = False,
+    temperature: float = 0.0,
+    seed: int = 42,
 ) -> tuple[subprocess.Popen[Any], dict[str, str]]:
     token = token_urlsafe(32)
     token_path = root / "token"
@@ -121,6 +127,8 @@ def start_backend(
         "DEFAULT_LOCAL_MODEL": "qwen2.5:7b",
         "OLLAMA_NUM_CTX": str(max(0, int(num_ctx))),
         "OLLAMA_THINK": "true" if think else "false",
+        "OLLAMA_TEMPERATURE": str(float(temperature)),
+        "OLLAMA_SEED": str(int(seed)),
         "MAX_CONCURRENT_LOCAL_CHATS": "2",
         "ALLOWED_ORIGINS": base_url,
         "ELM_BASE_URL": "http://127.0.0.1:1",
@@ -170,7 +178,8 @@ def reindex(client: httpx.Client, headers: dict[str, str]) -> dict[str, Any]:
 
 
 def score(answer: str, sources: list[dict[str, Any]], turn: dict[str, Any], titles: dict[str, str]) -> dict[str, Any]:
-    normalized = re.sub(r"\s+", " ", re.sub(r"[*_`]", "", answer)).strip()
+    cleaned = _ITALIC_UNDERSCORE_RE.sub("", re.sub(r"[*`]", "", answer))
+    normalized = re.sub(r"\s+", " ", cleaned).strip()
     missing_patterns = [rule for rule in turn["require"] if not re.search(rule, normalized, re.IGNORECASE)]
     forbidden_patterns = [rule for rule in turn.get("forbid", []) if re.search(rule, normalized, re.IGNORECASE)]
     expected = [(titles[doc], source_url(doc), section) for doc, section in turn["sources"]]
@@ -185,6 +194,23 @@ def score(answer: str, sources: list[dict[str, Any]], turn: dict[str, Any], titl
     }
 
 
+def compute_chars_per_s(
+    total_chars: int,
+    first_token_chars: int,
+    token_count: int,
+    ttft_s: float | None,
+    last_token_s: float | None,
+) -> tuple[float, float | None]:
+    """Measure post-first-token streaming throughput; return None for single-token or <50ms bursts."""
+    if ttft_s is None or last_token_s is None or token_count < 2:
+        return 0.0, None
+    gen_s = max(0.0, last_token_s - ttft_s)
+    post_first_chars = max(0, total_chars - first_token_chars)
+    if gen_s < 0.05 or post_first_chars <= 0:
+        return round(gen_s, 3), None
+    return round(gen_s, 3), round(post_first_chars / gen_s, 1)
+
+
 def stream_turn(
     client: httpx.Client,
     headers: dict[str, str],
@@ -196,6 +222,9 @@ def stream_turn(
     payload = {"query": question, "history": history, "provider": "local", "model": model, "top_k": top_k}
     started = perf_counter()
     ttft: float | None = None
+    last_token_s: float | None = None
+    first_token_chars = 0
+    token_count = 0
     done = False
     error: str | None = None
     pieces: list[str] = []
@@ -211,9 +240,14 @@ def stream_turn(
                 if event_type == "sources":
                     sources = event["sources"]
                 elif event_type == "token" and event.get("content"):
+                    now = perf_counter() - started
+                    content = str(event["content"])
                     if ttft is None:
-                        ttft = perf_counter() - started
-                    pieces.append(event["content"])
+                        ttft = now
+                        first_token_chars = len(content)
+                    last_token_s = now
+                    token_count += 1
+                    pieces.append(content)
                 elif event_type == "error":
                     error = event.get("message") or "Backend error"
                 elif event_type == "done":
@@ -222,16 +256,19 @@ def stream_turn(
         error = str(exc)
 
     total_s = perf_counter() - started
-    answer = "".join(pieces).strip()
-    gen_s = max(0.001, total_s - (ttft if ttft is not None else total_s))
+    raw_joined = "".join(pieces)
+    answer = raw_joined.strip()
+    gen_s, chars_per_s = compute_chars_per_s(
+        len(raw_joined), first_token_chars, token_count, ttft, last_token_s
+    )
     return {
         "ttft_s": round(ttft, 3) if ttft is not None else None,
         "total_s": round(total_s, 3),
-        "gen_s": round(gen_s, 3),
+        "gen_s": gen_s,
         "chars": len(answer),
-        "chars_per_s": round(len(answer) / gen_s, 1) if answer else 0.0,
+        "chars_per_s": chars_per_s,
         "done": done,
-        "error": error or (None if done and pieces else "Missing completion or answer"),
+        "error": error or (None if done and answer else "Missing completion or answer"),
         "answer": answer,
         "sources": sources,
     }
@@ -270,6 +307,7 @@ def run_series(
         "category": series.get("category", series["id"]),
         "turns": rows,
         "planned_turns": len(series["turns"]),
+        "planned_source_checks": sum(1 for turn in series["turns"] if turn.get("sources")),
     }
 
 
@@ -292,6 +330,21 @@ def unload_model(ollama: httpx.Client, model: str) -> None:
         pass
 
 
+def wait_until_unloaded(ollama: httpx.Client, models_to_clear: set[str], timeout: float = 15.0) -> None:
+    """Poll /api/ps until requested chat models have actually been evicted from memory."""
+    if not models_to_clear:
+        return
+    deadline = perf_counter() + timeout
+    while perf_counter() < deadline:
+        try:
+            resident = {row.get("name", "") for row in model_status(ollama)}
+        except httpx.HTTPError:
+            return
+        if resident.isdisjoint(models_to_clear):
+            return
+        sleep(0.25)
+
+
 def extract_model_runtime_telemetry(samples: list[dict[str, Any]], model_tag: str) -> dict[str, Any]:
     matching = [row for row in samples if row.get("name") == model_tag]
     contexts = sorted({int(row["context_length"]) for row in matching if row.get("context_length")})
@@ -312,16 +365,24 @@ def summarize(series_results: list[dict[str, Any]], start_state: str) -> dict[st
     rows = [row for series in series_results for row in series["turns"]]
     completed = [row for row in rows if not row["error"]]
     assessed_sources = [row for row in completed if row["source_checks_pass"] is not None]
+    planned_source_checks = sum(
+        series.get(
+            "planned_source_checks",
+            sum(1 for t in series["turns"] if t.get("source_checks_pass") is not None),
+        )
+        for series in series_results
+    )
     warm = [row for row in (rows if start_state == WARM_START else rows[1:]) if not row["error"]]
     warm_ttfts = [row["ttft_s"] for row in warm if row["ttft_s"] is not None]
     warm_totals = [row["total_s"] for row in warm]
-    warm_cps = [row["chars_per_s"] for row in warm if row.get("chars_per_s")]
+    warm_cps = [row["chars_per_s"] for row in warm if row.get("chars_per_s") is not None]
     return {
         "planned_turns": sum(series["planned_turns"] for series in series_results),
         "completed_turns": len(completed),
         "answer_passes": sum(bool(row["answer_checks_pass"]) for row in completed),
         "source_passes": sum(bool(row["source_checks_pass"]) for row in assessed_sources),
         "source_checks": len(assessed_sources),
+        "planned_source_checks": planned_source_checks,
         "joint_passes": sum(
             bool(row["answer_checks_pass"]) and row["source_checks_pass"] is not False
             for row in completed
@@ -429,6 +490,11 @@ def render_matrix_markdown(matrix: dict[str, Any]) -> str:
     ]
 
     for rep in matrix["reports"]:
+        if rep.get("run_error") and "serial_summary" not in rep:
+            lines.append(
+                f"| `{rep['model']}` | ERROR | — | — | — | — | — | **ERROR** | — | — | — |"
+            )
+            continue
         s = rep["serial_summary"]
         tel = rep.get("runtime_telemetry", {})
         if rep["start_state"] == COLD_START and rep["serial"] and rep["serial"][0]["turns"]:
@@ -446,10 +512,11 @@ def render_matrix_markdown(matrix: dict[str, Any]) -> str:
         vram_str = f"{tel.get('size_vram_gb', 0):.2f} / {tel.get('size_gb', 0):.2f} GB ({tel.get('gpu_offload_pct', 0):.0f}%)"
         ctxs = tel.get("observed_context_lengths") or []
         ctx_str = ",".join(str(c) for c in ctxs) if ctxs else "—"
+        src_denom = s.get("planned_source_checks", s["source_checks"])
         lines.append(
             f"| `{rep['model']}` | {cold_str} | {w_ttft} | {w_tot} | {w_cps} "
             f"| {s['answer_passes']}/{s['planned_turns']} "
-            f"| {s['source_passes']}/{s['source_checks']} "
+            f"| {s['source_passes']}/{src_denom} "
             f"| **{s['joint_passes']}/{s['planned_turns']}** "
             f"| {par_str} | {vram_str} | {ctx_str} |"
         )
@@ -457,14 +524,16 @@ def render_matrix_markdown(matrix: dict[str, Any]) -> str:
     # Per-category capability breakdown
     if matrix["reports"]:
         lines.extend(["", "## Capability Breakdown (Joint Passes / Total Latency)", ""])
-        series_ids = [s["series"] for s in matrix["reports"][0]["serial"][: len(matrix["categories"])]]
         header = "| Category (`series`) | " + " | ".join(f"`{r['model']}`" for r in matrix["reports"]) + " |"
         sep = "| --- | " + " | ".join("---:" for _ in matrix["reports"]) + " |"
         lines.extend([header, sep])
         for sid, cat in matrix["categories"]:
             cells = []
             for rep in matrix["reports"]:
-                matching = [s for s in rep["serial"] if s["series"] == sid]
+                if rep.get("run_error") and not rep.get("serial"):
+                    cells.append("ERR")
+                    continue
+                matching = [s for s in rep.get("serial") or [] if s["series"] == sid]
                 turns = [t for s in matching for t in s["turns"]]
                 planned = sum(s["planned_turns"] for s in matching)
                 passed = sum(
@@ -491,7 +560,40 @@ def _write_json(path: Path, data: Any, overwrite: bool) -> None:
         fh.write("\n")
 
 
+def _write_text(path: Path, text: str, overwrite: bool) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    mode = "w" if overwrite else "x"
+    with path.open(mode, encoding="utf-8", newline="\n") as fh:
+        fh.write(text)
+
+
+def _check_output_collisions(paths: list[Path], overwrite: bool) -> None:
+    if overwrite:
+        return
+    existing = [str(p) for p in paths if p.exists()]
+    if existing:
+        raise FileExistsError(
+            f"Refusing to overwrite existing output file(s) without --overwrite: {', '.join(existing)}"
+        )
+
+
+def _dump_backend_log_tail(root: Path, max_lines: int = 40) -> None:
+    log_path = root / "backend.log"
+    if not log_path.is_file():
+        return
+    try:
+        lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return
+    if lines:
+        print(f"--- tail of {log_path.name} ({min(len(lines), max_lines)} lines) ---", file=sys.stderr)
+        for line in lines[-max_lines:]:
+            print(line, file=sys.stderr)
+
+
 def main(argv: list[str] | None = None) -> int:
+    if httpx is None:
+        raise RuntimeError("httpx is required to run the benchmark runner.")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", type=Path, default=resolve_default_repo(), help="Thistle repo root (defaults to auto-detected repo).")
     parser.add_argument("--host-label", required=True, help="Host name in report, e.g. MacStudio or GeekomA8.")
@@ -507,6 +609,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repeats", type=int, default=1)
     parser.add_argument("--timeout", type=float, default=240.0, help="HTTP timeout in seconds per request.")
     parser.add_argument("--num-ctx", type=int, default=16384, help="OLLAMA_NUM_CTX passed to isolated backend (0 = Ollama default).")
+    parser.add_argument("--temperature", type=float, default=0.0, help="Sampling temperature passed to isolated backend (default: 0.0 for deterministic scoring).")
+    parser.add_argument("--seed", type=int, default=42, help="Random seed passed to isolated backend (default: 42).")
     parser.add_argument("--think", action="store_true", help="Enable thinking tokens (default: disabled for RAG speed/consistency).")
     parser.add_argument("--parallel", action="store_true", help="Also run two full conversations concurrently.")
     parser.add_argument("--keep-resident", action="store_true", help="Do not unload previous model between models in a multi-model run.")
@@ -520,8 +624,10 @@ def main(argv: list[str] | None = None) -> int:
     if not args.out and not args.out_dir:
         parser.error("Specify either --out <file.json> or --out-dir <dir>.")
 
-    suite, suite_sha = load_suite()
     repo = args.repo.resolve()
+    repo_suite = repo / "server" / "rag-backend" / "benchmark" / "suite.json"
+    suite_path = repo_suite if repo_suite.is_file() else SUITE_PATH
+    suite, suite_sha = load_suite(suite_path)
     commit = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
     git_dirty = bool(
         subprocess.check_output(
@@ -565,6 +671,18 @@ def main(argv: list[str] | None = None) -> int:
         if args.out and len(requested_models) > 1:
             parser.error("Use --out-dir when benchmarking multiple models.")
 
+        # Validate output path collisions upfront before spending minutes running models
+        planned_outputs: list[Path] = []
+        if args.out:
+            planned_outputs.append(args.out)
+        elif args.out_dir:
+            planned_outputs.extend(
+                args.out_dir / f"{slugify(args.host_label)}-{slugify(model_tag)}.json"
+                for model_tag in requested_models
+            )
+            planned_outputs.extend([args.out_dir / "matrix-summary.json", args.out_dir / "matrix-summary.md"])
+        _check_output_collisions(planned_outputs, overwrite=args.overwrite)
+
         with TemporaryDirectory(prefix="thistle-bench-") as scratch:
             root = Path(scratch)
             export_dir = root / "export"
@@ -578,6 +696,8 @@ def main(argv: list[str] | None = None) -> int:
                 args.port,
                 num_ctx=args.num_ctx,
                 think=args.think,
+                temperature=args.temperature,
+                seed=args.seed,
             )
             try:
                 with httpx.Client(base_url=base_url, trust_env=False, timeout=args.timeout) as client:
@@ -618,6 +738,8 @@ def main(argv: list[str] | None = None) -> int:
                     "ollama_version": ollama_version,
                     "ollama_num_ctx": health.get("ollama_num_ctx", args.num_ctx),
                     "ollama_think": health.get("ollama_think", args.think),
+                    "ollama_temperature": args.temperature,
+                    "ollama_seed": args.seed,
                     "top_k": args.top_k,
                     "repeats": args.repeats,
                     "parallel_enabled": args.parallel,
@@ -627,30 +749,41 @@ def main(argv: list[str] | None = None) -> int:
                 }
 
                 reports: list[dict[str, Any]] = []
-                for idx, model_tag in enumerate(requested_models):
+                for model_tag in requested_models:
                     if not args.keep_resident:
-                        # Unload any non-embedding resident models for a fair cold start and clean memory budget
+                        # Unload any non-embedding resident models and wait until evicted from /api/ps
+                        to_clear: set[str] = set()
                         for resident in model_status(ollama):
                             rname = resident.get("name", "")
                             if rname and not is_embedding_model_name(rname, embed_model=EMBED_MODEL):
                                 unload_model(ollama, rname)
-                        if idx > 0:
-                            sleep(1.0)
+                                to_clear.add(rname)
+                        wait_until_unloaded(ollama, to_clear)
 
-                    rep = benchmark_single_model(
-                        model_tag=model_tag,
-                        base_url=base_url,
-                        headers=headers,
-                        ollama=ollama,
-                        tags=tags,
-                        suite=suite,
-                        titles=titles,
-                        common_meta=common_meta,
-                        top_k=args.top_k,
-                        repeats=args.repeats,
-                        timeout=args.timeout,
-                        parallel=args.parallel,
-                    )
+                    try:
+                        rep = benchmark_single_model(
+                            model_tag=model_tag,
+                            base_url=base_url,
+                            headers=headers,
+                            ollama=ollama,
+                            tags=tags,
+                            suite=suite,
+                            titles=titles,
+                            common_meta=common_meta,
+                            top_k=args.top_k,
+                            repeats=args.repeats,
+                            timeout=args.timeout,
+                            parallel=args.parallel,
+                        )
+                    except Exception as exc:
+                        print(f"[{model_tag}] benchmark failed: {exc}", file=sys.stderr, flush=True)
+                        _dump_backend_log_tail(root)
+                        rep = {
+                            **common_meta,
+                            "started_utc": datetime.now(timezone.utc).isoformat(),
+                            "model": model_tag,
+                            "run_error": str(exc),
+                        }
                     reports.append(rep)
                     if args.out:
                         _write_json(args.out, rep, overwrite=args.overwrite)
@@ -660,6 +793,9 @@ def main(argv: list[str] | None = None) -> int:
                         out_path = args.out_dir / fname
                         _write_json(out_path, rep, overwrite=args.overwrite)
                         print(f"Wrote model report: {out_path}", flush=True)
+            except Exception:
+                _dump_backend_log_tail(root)
+                raise
             finally:
                 if process.poll() is None:
                     process.terminate()
@@ -695,16 +831,21 @@ def main(argv: list[str] | None = None) -> int:
         _write_json(args.out_dir / "matrix-summary.json", matrix_payload, overwrite=args.overwrite)
         md = render_matrix_markdown(matrix_payload)
         md_path = args.out_dir / "matrix-summary.md"
-        md_path.write_text(md, encoding="utf-8", newline="\n")
+        _write_text(md_path, md, overwrite=args.overwrite)
         print(f"Wrote matrix summary: {md_path}", flush=True)
         print("\n" + md)
     else:
-        print(json.dumps(reports[0]["serial_summary"], indent=2))
-        if args.parallel:
-            print(json.dumps(reports[0]["parallel_summary"], indent=2))
+        if "serial_summary" in reports[0]:
+            print(json.dumps(reports[0]["serial_summary"], indent=2))
+            if args.parallel and "parallel_summary" in reports[0]:
+                print(json.dumps(reports[0]["parallel_summary"], indent=2))
+        else:
+            print(json.dumps({"model": reports[0]["model"], "run_error": reports[0].get("run_error")}, indent=2))
 
     any_incomplete = any(
-        rep["serial_summary"]["completed_turns"] != rep["serial_summary"]["planned_turns"]
+        bool(rep.get("run_error"))
+        or "serial_summary" not in rep
+        or rep["serial_summary"]["completed_turns"] != rep["serial_summary"]["planned_turns"]
         or (
             "parallel_summary" in rep
             and rep["parallel_summary"]["completed_turns"] != rep["parallel_summary"]["planned_turns"]
