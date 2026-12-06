@@ -22,7 +22,7 @@ ATTACHMENT_DOWNLOAD_LINK = re.compile(
 )
 ATTACHMENT_DOWNLOAD_PATH = re.compile(r"(?:^|/)download/attachments/(\d+)/([^/]+)/?$", re.I)
 PREVIEW_ATTACHMENT_RE = re.compile(r"[?&]preview=(?:%2F|/)(\d+)(?:%2F|/)([A-Za-z0-9_-]+)(?:%2F|/)([^&#\s]+)", re.I)
-_SPREADSHEET_FILE = re.compile(r"(?<=[\w)])\.(?:xlsx|xlsm|xls|csv|tsv)(?![\w-])", re.I)
+_SPREADSHEET_FILE = re.compile(r"(?<=[\w)])\.(?:xlsx|xlsm|xls|csv|tsv)(?![\w-])(?!\.\w)", re.I)
 _PROTOCOL_OR_RECIPE_CUE = re.compile(
     r"\b(?:protocols?|proto[\s-]?cols?|proto\s+ol|sops?|procedures?|workflows?|recipes?|methods?|"
     r"working\s+solutions?|stock\s+solutions?|reconstitut\w*|dissolv\w*|dilut\w*|aliquot\w*|"
@@ -604,6 +604,81 @@ def _link_target(query, match):
     return token
 
 
+def _chunk_workbook_id(chunk):
+    source_id = str(chunk.get("source_id", "")).strip()
+    if source_id:
+        return source_id
+    title = str(chunk.get("title", "")).strip()
+    url = str(chunk.get("url", "")).strip()
+    return f"workbook:{url}|{title}" if (title or url) else ""
+
+
+def _match_workbook_requests(query, chunks, *, inventory_only=False):
+    """Resolve explicit workbook download URLs or bare workbook filenames to matching workbook IDs.
+
+    Returns a set of matched workbook IDs (empty set if any requested workbook is unresolved), or None
+    when `query` makes no explicit workbook request.
+    """
+    raw = str(query or "")
+    downloads = {
+        key for match in ATTACHMENT_DOWNLOAD_LINK.finditer(raw)
+        if (key := _download_key(_link_target(raw, match)))
+    }
+    normalized_query = unicodedata.normalize("NFKC", raw).casefold()
+    workbook_ext_matches = [] if downloads else list(_SPREADSHEET_FILE.finditer(normalized_query))
+    if not downloads and not workbook_ext_matches:
+        return None
+
+    found_downloads = set()
+    download_scopes = set()
+    spreadsheet_scopes = set()
+    covered_ext_indices = set()
+    seen = set()
+
+    for chunk in chunks:
+        if inventory_only and not chunk.get("inventory_scopes"):
+            continue
+        wb_id = _chunk_workbook_id(chunk)
+        if not wb_id:
+            continue
+        if downloads:
+            fname = _chunk_attachment_filename(chunk)
+            if fname:
+                chunk_host = urlsplit(chunk.get("url", "")).netloc.casefold()
+                parent_id = str(chunk.get("parent_id", ""))
+                for dl_key in downloads:
+                    dl_host, dl_page, dl_name = dl_key
+                    if dl_name != fname or dl_page != parent_id:
+                        continue
+                    if dl_host and chunk_host and dl_host != chunk_host:
+                        continue
+                    found_downloads.add(dl_key)
+                    download_scopes.add(wb_id)
+        elif wb_id not in seen and _is_spreadsheet_chunk(chunk):
+            seen.add(wb_id)
+            fname = _chunk_attachment_filename(chunk)
+            if fname:
+                # Allow trailing sentence punctuation (e.g. "Parts.xlsx.") while still rejecting
+                # compound extensions (e.g. "Parts.xlsx.bak") or prefixed stems ("MyParts.xlsx").
+                pattern = rf"(?<![\w.-]){re.escape(fname)}(?![\w-])(?!\.\w)"
+                for m in re.finditer(pattern, normalized_query):
+                    spreadsheet_scopes.add(wb_id)
+                    for ext_idx, ext_m in enumerate(workbook_ext_matches):
+                        if m.start() <= ext_m.start() and ext_m.end() <= m.end():
+                            covered_ext_indices.add(ext_idx)
+
+    if downloads:
+        return download_scopes if found_downloads == downloads else set()
+    if spreadsheet_scopes and len(covered_ext_indices) == len(workbook_ext_matches):
+        return spreadsheet_scopes
+    return set()
+
+
+def workbook_scope(query, chunks):
+    """Resolve explicit workbook URLs or bare filenames across the entire index (inventory or general)."""
+    return _match_workbook_requests(query, chunks, inventory_only=False)
+
+
 def inventory_scope(query, chunks):
     """Return matched pages/attachments, an empty set for unresolved links, or None for unscoped searches."""
     linked = set(PAGE_LINK_ID.findall(query))
@@ -623,14 +698,12 @@ def inventory_scope(query, chunks):
         and not (LOOKUP.search(query) or ITEM_ID.search(query) or is_catalog_lookup(query))
     ):
         return None
+
+    workbook_scopes = _match_workbook_requests(query, chunks, inventory_only=True) if (downloads or has_spreadsheet_name) else None
     words = " " + " ".join(re.findall(r"\w+", normalized_query)) + " "
     linked_scopes = set()
     found_displays = set()
     display_scopes = set()
-    found_downloads = set()
-    download_scopes = set()
-    spreadsheet_scopes = set()
-    covered_ext_indices = set()
     named_scopes = set()
     named_ancestors = set()
     seen = set()
@@ -641,19 +714,6 @@ def inventory_scope(query, chunks):
         if linked:
             linked_scopes.update(linked.intersection(c_ids))
         source_id = chunk.get("source_id", "")
-        if downloads and source_id:
-            fname = _chunk_attachment_filename(chunk)
-            if fname:
-                chunk_host = urlsplit(chunk.get("url", "")).netloc.casefold()
-                parent_id = str(chunk.get("parent_id", ""))
-                for dl_key in downloads:
-                    dl_host, dl_page, dl_name = dl_key
-                    if dl_name != fname or dl_page != parent_id:
-                        continue
-                    if dl_host and chunk_host and dl_host != chunk_host:
-                        continue
-                    found_downloads.add(dl_key)
-                    download_scopes.add(source_id)
         if source_id and source_id not in seen:
             seen.add(source_id)
             if source_id.isdigit():
@@ -667,23 +727,16 @@ def inventory_scope(query, chunks):
                 if title and f" {title} " in words:
                     named_scopes.add(source_id)
                     named_ancestors.update(c_ids - {source_id})
-            elif has_spreadsheet_name and _is_spreadsheet_chunk(chunk):
-                fname = _chunk_attachment_filename(chunk)
-                if fname:
-                    for m in re.finditer(rf"(?<![\w.-]){re.escape(fname)}(?![\w.-])", normalized_query):
-                        spreadsheet_scopes.add(source_id)
-                        named_ancestors.update(c_ids - {source_id})
-                        for ext_idx, ext_m in enumerate(workbook_ext_matches):
-                            if m.start() <= ext_m.start() and ext_m.end() <= m.end():
-                                covered_ext_indices.add(ext_idx)
     if linked or displays or downloads:
-        if linked_scopes == linked and found_displays == displays and found_downloads == downloads:
-            return linked_scopes | display_scopes | download_scopes
+        if (
+            linked_scopes == linked
+            and found_displays == displays
+            and (not downloads or bool(workbook_scopes))
+        ):
+            return linked_scopes | display_scopes | (workbook_scopes or set())
         return set()
     if has_spreadsheet_name:
-        if spreadsheet_scopes and len(covered_ext_indices) == len(workbook_ext_matches):
-            return spreadsheet_scopes
-        return set()
+        return workbook_scopes if workbook_scopes else set()
     return named_scopes - named_ancestors or None
 
 

@@ -223,6 +223,14 @@ class DatabaseExcelRetrievalTests(unittest.TestCase):
                 "General office landing page and shared calendar.",
             )),
             *rag.parse_and_chunk_markdown(sync.render_markdown(
+                "Office Home — Budget.xlsx",
+                "attachment-102",
+                f"{WIKI_BASE}/pages/viewpage.action?pageId=100&preview=%2F100%2F102%2FBudget.xlsx",
+                "## Worksheet Office_Budgeting\n\nRow 2 | A (Category): Office budgeting | B (Quarter): Q1 | C (Amount): 12000",
+                parent_id="100",
+                ancestor_ids=("100",),
+            )),
+            *rag.parse_and_chunk_markdown(sync.render_markdown(
                 "Parts Database",
                 "500",
                 f"{WIKI_BASE}/pages/500",
@@ -310,26 +318,48 @@ class DatabaseExcelRetrievalTests(unittest.TestCase):
                 ev = asyncio.run(run_chat_default(q))
                 self.assertEqual([s["title"] for s in ev["sources"]], [expected_title])
 
-        # 4. Bare missing workbook name (alone or paired with a valid workbook) stays unresolved end-to-end
-        for missing_bare in ("Summarize Missing.xlsx", "Summarize Parts.xlsx and Missing.xlsx"):
+        # 4. Bare missing workbook name (alone, with punctuation, prefixed stem, or paired with valid workbook)
+        for missing_bare in (
+            "Summarize Missing.xlsx",
+            "Summarize Missing.xlsx.",
+            "Summarize MyParts.xlsx",
+            "Summarize Parts.xlsx and Missing.xlsx",
+        ):
             with self.subTest(missing_bare=missing_bare):
                 self.assertEqual(inventory_scope(missing_bare, chunks), set())
                 self.assertEqual(asyncio.run(index.search(missing_bare)), [])
                 self.assertEqual(asyncio.run(run_chat_default(missing_bare))["sources"], [])
 
-        # 5. Bare valid workbook name selects only matching workbook(s) without unrelated Office Home padding
-        bare_hits = asyncio.run(index.search("Summarize Parts.xlsx"))
-        self.assertEqual(
-            {h["title"] for h in bare_hits},
-            {"Printer Records — Parts.xlsx", "Scanner Records — Parts.xlsx"},
-        )
-        bare_chat = asyncio.run(run_chat_default("Summarize Parts.xlsx"))
-        self.assertEqual(
-            {s["title"] for s in bare_chat["sources"]},
-            {"Printer Records — Parts.xlsx", "Scanner Records — Parts.xlsx"},
-        )
+        # 5. Bare valid workbook name (with or without terminal punctuation) selects only matching workbook(s)
+        for bare_q in ("Summarize Parts.xlsx", "Summarize Parts.xlsx.", "Can you summarize Parts.xlsx?"):
+            with self.subTest(bare_q=bare_q):
+                bare_hits = asyncio.run(index.search(bare_q))
+                self.assertEqual(
+                    {h["title"] for h in bare_hits},
+                    {"Printer Records — Parts.xlsx", "Scanner Records — Parts.xlsx"},
+                )
+                bare_chat = asyncio.run(run_chat_default(bare_q))
+                self.assertEqual(
+                    {s["title"] for s in bare_chat["sources"]},
+                    {"Printer Records — Parts.xlsx", "Scanner Records — Parts.xlsx"},
+                )
 
-        # 6. Ordinary unscoped searches still find Office Home normally
+        # 6. Non-inventory indexed workbook (Budget.xlsx under Office Home) resolves for both unscoped and explicit requests
+        hits_budget_unscoped = asyncio.run(index.search("Office budgeting"))
+        self.assertTrue(any(h["title"] == "Office Home — Budget.xlsx" for h in hits_budget_unscoped), hits_budget_unscoped)
+
+        for budget_q in (
+            "Summarize Budget.xlsx",
+            "Summarize Budget.xlsx.",
+            f"Summarize {WIKI_BASE}/download/attachments/100/Budget.xlsx",
+        ):
+            with self.subTest(budget_q=budget_q):
+                hits_b = asyncio.run(index.search(budget_q))
+                self.assertEqual([h["title"] for h in hits_b], ["Office Home — Budget.xlsx"])
+                ev_b = asyncio.run(run_chat_default(budget_q))
+                self.assertEqual([s["title"] for s in ev_b["sources"]], ["Office Home — Budget.xlsx"])
+
+        # 7. Ordinary unscoped searches still find Office Home normally
         hits_home = asyncio.run(index.search("shared calendar"))
         self.assertTrue(any(h["title"] == "Office Home" for h in hits_home), hits_home)
 

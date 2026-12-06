@@ -32,6 +32,7 @@ from wiki_inventory import (
     INVENTORY_SECTION,
     ITEM_ID,
     STORAGE_QUERY,
+    _chunk_workbook_id,
     boxes_for_query,
     build_retrieval_query,
     has_explicit_workbook_request,
@@ -40,6 +41,7 @@ from wiki_inventory import (
     inventory_hits,
     inventory_scope,
     resolve_inventory_context,
+    workbook_scope,
 )
 from wiki_protocols import (
     ProtocolContext,
@@ -1028,8 +1030,29 @@ class HybridIndex:
 
         resolved_scope = inventory_scope(query, state.chunks) if scope is None else scope
         explicit_workbook_request = has_explicit_workbook_request(query)
-        if explicit_workbook_request and resolved_scope is not None and not resolved_scope:
-            return []
+        if explicit_workbook_request:
+            wb_scope = workbook_scope(query, state.chunks)
+            if not wb_scope:
+                return []
+
+            def wb_belongs(index):
+                return _chunk_workbook_id(state.chunks[index]) in wb_scope
+
+            inventory = [
+                i for i in inventory_hits(query, state.chunks, bm25_scores, top_k, scope=wb_scope)
+                if wb_belongs(i)
+            ]
+            dense_wb = [i for i in dense_order if wb_belongs(i)]
+            sparse_wb = [i for i in sparse_order if wb_belongs(i)]
+            fallback_wb = (i for i in range(n) if wb_belongs(i))
+            general_wb = (
+                fuse_rrf_rankings(dense_wb, sparse_wb, top_k=top_k)
+                if dense_wb or sparse_wb
+                else list(islice(fallback_wb, top_k))
+            )
+            top_indices = list(dict.fromkeys([*inventory, *general_wb]))[:top_k]
+            return [state.chunks[i] for i in top_indices]
+
         proto_index = state.protocol_index or build_protocol_index(state.chunks)
         proto_ctx = (
             protocol_context
@@ -1064,24 +1087,18 @@ class HybridIndex:
             proto_limit = min(top_k, max(2, (top_k * 2) // 3))
         else:
             proto_limit = max(1, top_k // 2)
-        protocols = (
-            []
-            if explicit_workbook_request
-            else protocol_hits(
-                query,
-                state.chunks,
-                bm25_scores,
-                dense_order,
-                proto_limit,
-                protocol_index=proto_index,
-                context=proto_ctx,
-            )
+        protocols = protocol_hits(
+            query,
+            state.chunks,
+            bm25_scores,
+            dense_order,
+            proto_limit,
+            protocol_index=proto_index,
+            context=proto_ctx,
         )
         if resolved_scope is not None:
             def belongs(index):
                 chunk = state.chunks[index]
-                if explicit_workbook_request:
-                    return in_inventory_scope(chunk, resolved_scope)
                 return not chunk.get("inventory_scopes") or in_inventory_scope(chunk, resolved_scope)
 
             dense_order = [i for i in dense_order if belongs(i)]
