@@ -60,6 +60,25 @@ if (-not $Python) {
     exit 1
 }
 
+# Ensure loopback calls bypass system proxies and git never hangs awaiting credentials.
+$env:NO_PROXY = "127.0.0.1,localhost"
+$env:no_proxy = "127.0.0.1,localhost"
+$env:GIT_TERMINAL_PROMPT = "0"
+
+function Read-EnvSetting {
+    param([string]$EnvPath, [string]$Key)
+    if (-not (Test-Path $EnvPath)) { return "" }
+    foreach ($line in [System.IO.File]::ReadAllLines($EnvPath, [System.Text.Encoding]::UTF8)) {
+        $trimmed = $line.TrimStart([char]0xFEFF).Trim()
+        if (-not $trimmed -or $trimmed.StartsWith("#") -or ($trimmed.IndexOf("=") -lt 1)) { continue }
+        $parts = $trimmed.Split("=", 2)
+        if ($parts[0].Trim() -eq $Key) {
+            return $parts[1].Trim().Trim('"').Trim("'")
+        }
+    }
+    return ""
+}
+
 function Read-LabToken {
     param([string]$Path)
     if (-not (Test-Path $Path)) {
@@ -74,11 +93,33 @@ function Get-ServerHealth {
         [string]$Url,
         [string]$Token
     )
+    $handler = $null
+    $client = $null
     try {
-        $headers = @{ Authorization = "Bearer $Token" }
-        return Invoke-RestMethod -Uri $Url -Headers $headers -TimeoutSec 5
+        Add-Type -AssemblyName System.Net.Http -ErrorAction SilentlyContinue
+        $uri = [System.Uri]$Url
+        $isLoopback = $uri.IsLoopback
+        $handler = New-Object System.Net.Http.HttpClientHandler
+        if ($isLoopback) {
+            $handler.UseProxy = $false
+            $handler.Proxy = $null
+        }
+        $handler.AllowAutoRedirect = $false
+        $client = New-Object System.Net.Http.HttpClient($handler)
+        $client.Timeout = [TimeSpan]::FromSeconds(5)
+        $req = New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::Get, $uri)
+        if ($Token) {
+            $req.Headers.Authorization = New-Object System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", $Token)
+        }
+        $resp = $client.SendAsync($req).GetAwaiter().GetResult()
+        if (-not $resp.IsSuccessStatusCode) { return $null }
+        $body = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+        return ($body | ConvertFrom-Json)
     } catch {
         return $null
+    } finally {
+        if ($client) { $client.Dispose() }
+        if ($handler) { $handler.Dispose() }
     }
 }
 
@@ -104,12 +145,14 @@ function Wait-ReindexIdle {
         [string]$Url,
         [string]$Token,
         [int]$PollSeconds = 30,
-        [int]$MaxUnreachablePolls = 5
+        [int]$MaxUnreachablePolls = 5,
+        [int]$MaxWaitMinutes = 660
     )
     # Require an explicit reindexing == false response before proceeding so a single transient
     # 5s health-check hiccup while the server saves embeddings cannot prematurely end the wait.
     $unreachable = 0
-    while ($true) {
+    $deadline = (Get-Date).AddMinutes($MaxWaitMinutes)
+    while ((Get-Date) -lt $deadline) {
         $resp = Get-ServerHealth -Url $Url -Token $Token
         if ($resp -and $resp.status -eq "ok" -and $resp.reindexing -is [bool]) {
             $unreachable = 0
@@ -126,6 +169,7 @@ function Wait-ReindexIdle {
         }
         Start-Sleep -Seconds $PollSeconds
     }
+    throw "Timed out after ${MaxWaitMinutes}m waiting for active reindex to finish."
 }
 
 function Invoke-Git {
@@ -144,49 +188,35 @@ function Invoke-Git {
     }
 }
 
-# Stale-aware, PID-checked lockfile to prevent overlapping nightly/manual sync runs.
-if (Test-Path $LockFile) {
-    $lockItem = Get-Item $LockFile -ErrorAction SilentlyContinue
-    if ($lockItem) {
-        $lockAlive = $false
-        try {
-            $lockText = [System.IO.File]::ReadAllText($LockFile, [System.Text.Encoding]::UTF8)
-            if ($lockText -match 'pid=(\d+)') {
-                $existingPid = [int]$Matches[1]
-                if (Get-Process -Id $existingPid -ErrorAction SilentlyContinue) {
-                    $lockAlive = $true
-                }
-            }
-        } catch {
-            # Fall back to age check below.
+function Restart-RagServer {
+    Stop-ScheduledTask -TaskName $ServerTaskName -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 2
+
+    # Terminate only lingering uvicorn rag_server:app processes launched by this venv Python.
+    $lingering = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+        Where-Object {
+            $_.ProcessId -ne $PID -and
+            $_.ExecutablePath -and ($_.ExecutablePath -ieq $Python) -and
+            $_.CommandLine -and ($_.CommandLine -like "*-m uvicorn rag_server:app*")
         }
-        $ageHours = ((Get-Date) - $lockItem.LastWriteTime).TotalHours
-        if ($lockAlive) {
-            Write-SyncLog "Skipping sync: lockfile $LockFile belongs to an active process (age: $([math]::Round($ageHours, 2))h)."
-            exit 0
-        }
-        if ($ageHours -lt $LockStaleHours) {
-            Write-SyncLog "Skipping sync: lockfile $LockFile is recent (age: $([math]::Round($ageHours, 2))h < ${LockStaleHours}h)."
-            exit 0
-        }
-        Write-SyncLog "WARN: Removing stale lockfile $LockFile (age: $([math]::Round($ageHours, 2))h >= ${LockStaleHours}h)."
-        Remove-Item -Path $LockFile -Force -ErrorAction SilentlyContinue
+    foreach ($proc in $lingering) {
+        Write-SyncLog "Stopping lingering RAG server process PID $($proc.ProcessId)..."
+        Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue
     }
+    Start-Sleep -Seconds 2
+    Start-ScheduledTask -TaskName $ServerTaskName
 }
 
-$lockAcquired = $false
+# OS-held exclusive lockfile (automatically released by Windows on process exit/crash, immune to PID reuse).
+$lockStream = $null
 try {
-    $lockPayload = "pid=$PID started=$((Get-Date).ToString('o'))"
-    $fs = [System.IO.File]::Open($LockFile, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
-    try {
-        $bytes = [System.Text.Encoding]::UTF8.GetBytes($lockPayload)
-        $fs.Write($bytes, 0, $bytes.Length)
-    } finally {
-        $fs.Close()
-    }
-    $lockAcquired = $true
+    $lockStream = [System.IO.File]::Open($LockFile, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+    $lockStream.SetLength(0)
+    $lockBytes = [System.Text.Encoding]::UTF8.GetBytes("pid=$PID started=$((Get-Date).ToString('o'))`n")
+    $lockStream.Write($lockBytes, 0, $lockBytes.Length)
+    $lockStream.Flush()
 } catch {
-    Write-SyncLog "Skipping sync: could not acquire lockfile $LockFile ($($_.Exception.Message))."
+    Write-SyncLog "Skipping sync: another process holds lockfile $LockFile ($($_.Exception.Message))."
     exit 0
 }
 
@@ -195,17 +225,42 @@ try {
 
     # ------------------------------------------------------------------
     # Step 1: Auto-update repository to origin/main and restart if HEAD changed
-    #         (skip repo update/restart if a long reindex is currently active)
+    #         (fail closed if health is unknown; skip update/restart during active reindex)
     # ------------------------------------------------------------------
-    $tokenPath = Join-Path $DataDir "lab_token.txt"
-    $token = if (Test-Path $tokenPath) { Read-LabToken -Path $tokenPath } else { "" }
-    $currentHealth = if ($token) { Get-ServerHealth -Url $HealthUrl -Token $token } else { $null }
+    $envFile = Join-Path $DataDir ".env"
+    $configuredToken = Read-EnvSetting -EnvPath $envFile -Key "LAB_TOKEN_FILE"
+    $tokenPath = if ($configuredToken) {
+        if ([System.IO.Path]::IsPathRooted($configuredToken)) { $configuredToken } else { Join-Path $BackendDir $configuredToken }
+    } else {
+        Join-Path $DataDir "lab_token.txt"
+    }
+    $token = if (Test-Path $tokenPath) { Read-LabToken -Path $tokenPath } else { Read-EnvSetting -EnvPath $envFile -Key "LAB_ACCESS_TOKEN" }
 
-    if ($currentHealth -and $currentHealth.reindexing) {
+    $currentHealth = $null
+    if ($token) {
+        for ($attempt = 1; $attempt -le 5; $attempt++) {
+            $probe = Get-ServerHealth -Url $HealthUrl -Token $token
+            if ($probe -and $probe.status -eq "ok" -and $probe.reindexing -is [bool]) {
+                $currentHealth = $probe
+                break
+            }
+            if ($attempt -lt 5) { Start-Sleep -Seconds 3 }
+        }
+    }
+
+    if (-not $currentHealth) {
+        throw "Initial health check did not return a verified status; deferring nightly update and sync to avoid interrupting an active build."
+    }
+
+    if ($currentHealth.reindexing) {
         Write-SyncLog "Active reindex detected on $ServerTaskName; skipping nightly repo update/restart today so indexing can finish cleanly."
         [void](Wait-ReindexIdle -Url $HealthUrl -Token $token -PollSeconds 30)
         Write-SyncLog "Previous indexing finished; proceeding directly to sync_wiki.py for newly added/updated files."
     } else {
+        $prevRes = Invoke-Git -GitArgs @("rev-parse", "HEAD")
+        if ($prevRes.ExitCode -ne 0) { throw "Cannot identify current revision before update." }
+        $prevHead = $prevRes.Output
+
         $markerPath = Join-Path $DataDir "deployed-revision.txt"
         $deployedHead = if (Test-Path $markerPath) { [IO.File]::ReadAllText($markerPath).Trim() } else { "" }
         $updateOk = $true
@@ -231,41 +286,38 @@ try {
 
         if ($deployedHead -ne $afterHead) {
             Write-SyncLog "Deploying $afterHead. Installing dependencies and restarting $ServerTaskName..."
-
-            $reqFile = Join-Path $BackendDir "requirements.txt"
-            $prevPref = $ErrorActionPreference
-            $ErrorActionPreference = "Continue"
             try {
-                & $Python -m pip install -r $reqFile *>> $LogFile
-                $pipCode = $LASTEXITCODE
-            } finally {
-                $ErrorActionPreference = $prevPref
-            }
-            if ($pipCode -ne 0) {
-                throw "pip install -r $reqFile failed with exit code $pipCode."
-            }
+                $reqFile = Join-Path $BackendDir "requirements.txt"
+                $prevPref = $ErrorActionPreference
+                $ErrorActionPreference = "Continue"
+                try {
+                    & $Python -m pip install -r $reqFile *>> $LogFile
+                    $pipCode = $LASTEXITCODE
+                } finally {
+                    $ErrorActionPreference = $prevPref
+                }
+                if ($pipCode -ne 0) {
+                    throw "pip install -r $reqFile failed with exit code $pipCode."
+                }
 
-            Stop-ScheduledTask -TaskName $ServerTaskName -ErrorAction SilentlyContinue
-            Start-Sleep -Seconds 2
+                Restart-RagServer
+                Write-SyncLog "Started $ServerTaskName; waiting for $HealthUrl..."
 
-            # Terminate any lingering uvicorn process serving rag_server:app that survived Stop-ScheduledTask.
-            $lingering = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
-                Where-Object { $_.CommandLine -and ($_.CommandLine -like "*uvicorn*rag_server:app*" -or $_.CommandLine -like "*rag_server:app*") }
-            foreach ($proc in $lingering) {
-                Write-SyncLog "Stopping lingering RAG server process PID $($proc.ProcessId)..."
-                Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue
+                if (-not $token) {
+                    $token = Read-LabToken -Path $tokenPath
+                }
+                $health = Wait-ServerHealth -Url $HealthUrl -Token $token -TimeoutSeconds $HealthTimeoutSeconds
+                [IO.File]::WriteAllText($markerPath, $afterHead)
+                Write-SyncLog "Server healthy after update (indexed_chunks=$($health.indexed_chunks))."
+            } catch {
+                Write-SyncLog "ERROR: Deployment of $afterHead failed ($($_.Exception.Message)); rolling back to $prevHead..."
+                if ($prevHead -and $prevHead -ne $afterHead) {
+                    [void](Invoke-Git -GitArgs @("reset", "--hard", $prevHead))
+                }
+                Restart-RagServer
+                [void](Wait-ServerHealth -Url $HealthUrl -Token $token -TimeoutSeconds $HealthTimeoutSeconds)
+                throw
             }
-            Start-Sleep -Seconds 2
-
-            Start-ScheduledTask -TaskName $ServerTaskName
-            Write-SyncLog "Started $ServerTaskName; waiting for $HealthUrl..."
-
-            if (-not $token) {
-                $token = Read-LabToken -Path $tokenPath
-            }
-            $health = Wait-ServerHealth -Url $HealthUrl -Token $token -TimeoutSeconds $HealthTimeoutSeconds
-            [IO.File]::WriteAllText($markerPath, $afterHead)
-            Write-SyncLog "Server healthy after update (indexed_chunks=$($health.indexed_chunks))."
         } elseif ($updateOk) {
             Write-SyncLog "Repo already up to date at $afterHead; skipping server restart."
         } else {
@@ -276,7 +328,7 @@ try {
     # ------------------------------------------------------------------
     # Step 2: Run wiki + attachment sync sequentially
     # ------------------------------------------------------------------
-    $env:RAG_ENV_FILE = Join-Path $DataDir ".env"
+    $env:RAG_ENV_FILE = $envFile
     Set-Location $BackendDir
 
     $prevPref = $ErrorActionPreference
@@ -298,7 +350,7 @@ try {
     Write-SyncLog "ERROR: $($_.Exception.Message)"
     exit 1
 } finally {
-    if ($lockAcquired -and (Test-Path $LockFile)) {
-        Remove-Item -Path $LockFile -Force -ErrorAction SilentlyContinue
+    if ($lockStream) {
+        $lockStream.Dispose()
     }
 }

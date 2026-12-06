@@ -2,15 +2,20 @@
 
 import asyncio
 from contextlib import asynccontextmanager
+import hmac
 import re
 
 from fastapi import HTTPException
-import httpx
+try:
+    import httpx
+except ImportError:  # pragma: no cover - optional for stdlib-only unit tests
+    httpx = None  # type: ignore[assignment]
 
 
 WIKI_ORIGIN = "https://www.wiki.ed.ac.uk"
 PAT_HEADER = re.compile(r"Bearer ([\x21-\x7e]{1,2048})")
 PAGE_ID = re.compile(r"[0-9]+")
+ATTACHMENT_ID = re.compile(r"[A-Za-z0-9_-]+")
 
 
 def require_owner_enabled(owner_key):
@@ -19,6 +24,8 @@ def require_owner_enabled(owner_key):
 
 
 def wiki_client(pat):
+    if httpx is None:
+        raise HTTPException(503, "Owner PAT access requires httpx.")
     return httpx.AsyncClient(
         base_url=WIKI_ORIGIN, timeout=10, follow_redirects=False, trust_env=False,
         headers={"Authorization": f"Bearer {pat}", "Accept": "application/json"},
@@ -33,12 +40,20 @@ async def open_owner_wiki(authorization, owner_key):
         raise HTTPException(401, "University wiki PAT required.")
     async with wiki_client(match[1]) as client:
         access = OwnerWiki(client)
-        user = await access.get("/rest/api/user/current")
-        if not user or user.get("type") not in ("known", "user"):
-            raise HTTPException(401, "The wiki did not accept this PAT.")
-        if user.get("userKey") != owner_key:
-            raise HTTPException(403, "Owner PAT access is not granted to this account.")
-        yield access
+        try:
+            user = await access.get("/rest/api/user/current")
+            if not user or user.get("type") not in ("known", "user"):
+                raise HTTPException(401, "The wiki did not accept this PAT.")
+            actual_key = user.get("userKey")
+            if not isinstance(actual_key, str) or not hmac.compare_digest(actual_key, str(owner_key)):
+                raise HTTPException(403, "Owner PAT access is not granted to this account.")
+            yield access
+        finally:
+            pending = [task for task in access.requests.values() if not task.done()]
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
 
 
 class OwnerWiki:
@@ -48,6 +63,7 @@ class OwnerWiki:
         self.requests = {}
 
     async def get(self, path, *, expand=""):
+        http_err = (httpx.HTTPError, ValueError) if httpx is not None else (ValueError,)
         try:
             async with self.limit:
                 response = await self.client.get(path, params={"expand": expand} if expand else None)
@@ -57,14 +73,20 @@ class OwnerWiki:
                 return None
             response.raise_for_status()
             payload = response.json()
-        except (httpx.HTTPError, ValueError):
+        except http_err:
             raise HTTPException(502, "The wiki could not verify access.") from None
         if not isinstance(payload, dict):
             raise HTTPException(502, "The wiki could not verify access.")
         return payload
 
     async def content(self, source_id, *, kind):
-        if not PAGE_ID.fullmatch(source_id):
+        if kind == "page":
+            if not PAGE_ID.fullmatch(source_id):
+                return None
+        elif kind == "attachment":
+            if not ATTACHMENT_ID.fullmatch(source_id):
+                return None
+        else:
             return None
         key = (source_id, kind)
         if key not in self.requests:

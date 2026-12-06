@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import os
 import re
@@ -220,6 +221,27 @@ def render_page_markdown(title: str, page_id: str, url: str, body_html: str) -> 
     return render_markdown(title, page_id, url, linearize_html_tables(body_html))
 
 
+_FRONTMATTER_BREAK_RE = re.compile(r"[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]+")
+_PS_UNICODE_SINGLE_QUOTES = str.maketrans({
+    "\u2018": "'",
+    "\u2019": "'",
+    "\u201a": "'",
+    "\u201b": "'",
+})
+
+
+def _sanitize_frontmatter_value(value: Any, *, default: str = "") -> str:
+    """Flatten all Unicode line breaks/control characters and escape double quotes for YAML frontmatter."""
+    raw = "" if value is None else str(value)
+    cleaned = _FRONTMATTER_BREAK_RE.sub(" ", raw).replace('"', "'").strip()
+    return cleaned or default
+
+
+def normalize_frontmatter_title(title: str) -> str:
+    """Return the exact title string produced after render_markdown + parse_frontmatter."""
+    return _sanitize_frontmatter_value(title, default="Untitled").strip('"').strip("'")
+
+
 def render_markdown(
     title: str,
     page_id: str,
@@ -232,17 +254,23 @@ def render_markdown(
     protocol_scopes=(),
     attachment_version=None,
 ) -> str:
-    clean_title = (title or "Untitled").replace('"', "'").replace("\n", " ").strip()
-    parent = f'parent_id: "{parent_id}"\n' if parent_id else ""
-    inventory = f'inventory_scopes: "{",".join(scopes)}"\n' if scopes else ""
-    protocols = f'protocol_scopes: "{",".join(protocol_scopes)}"\n' if protocol_scopes else ""
-    lineage = f'ancestor_ids: "{",".join(ancestor_ids)}"\n' if ancestor_ids else ""
+    clean_title = _sanitize_frontmatter_value(title, default="Untitled")
+    clean_id = _sanitize_frontmatter_value(page_id)
+    clean_url = _sanitize_frontmatter_value(url)
+    clean_parent = _sanitize_frontmatter_value(parent_id)
+    clean_scopes = _sanitize_frontmatter_value(",".join(str(s) for s in scopes))
+    clean_protocols = _sanitize_frontmatter_value(",".join(str(s) for s in protocol_scopes))
+    clean_lineage = _sanitize_frontmatter_value(",".join(str(s) for s in ancestor_ids))
+    parent = f'parent_id: "{clean_parent}"\n' if clean_parent else ""
+    inventory = f'inventory_scopes: "{clean_scopes}"\n' if clean_scopes else ""
+    protocols = f'protocol_scopes: "{clean_protocols}"\n' if clean_protocols else ""
+    lineage = f'ancestor_ids: "{clean_lineage}"\n' if clean_lineage else ""
     version = f'attachment_version: "{attachment_version}"\n' if type(attachment_version) is int else ""
     return (
         "---\n"
         f'title: "{clean_title}"\n'
-        f'id: "{page_id}"\n'
-        f'url: "{url}"\n'
+        f'id: "{clean_id}"\n'
+        f'url: "{clean_url}"\n'
         f"{parent}{inventory}{protocols}{lineage}{version}"
         "---\n\n"
         f"{body_md}\n"
@@ -251,7 +279,8 @@ def render_markdown(
 
 def escape_ps_single_quoted(value: str) -> str:
     """Escape a string for safe inclusion inside a PowerShell single-quoted literal."""
-    return (value or "").replace("\r", " ").replace("\n", " ").replace("'", "''")
+    normalized = _FRONTMATTER_BREAK_RE.sub(" ", value or "").translate(_PS_UNICODE_SINGLE_QUOTES)
+    return normalized.replace("'", "''")
 
 
 def notify_windows(title: str, message: str) -> None:
@@ -279,6 +308,23 @@ def notify_windows(title: str, message: str) -> None:
 def _restrict_file_permissions(path: Path) -> None:
     if os.name == "posix" and path.exists():
         os.chmod(path, 0o600)
+
+
+def _write_private_json_atomic(path: Path, payload: dict[str, Any]) -> None:
+    """Write sensitive JSON (e.g. SSO cookies) atomically with 0o600 permissions and no TOCTOU window."""
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as tmp:
+        pending = Path(tmp.name)
+        try:
+            _restrict_file_permissions(pending)
+            json.dump(payload, tmp, indent=2)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            tmp.close()
+            pending.replace(path)
+            _restrict_file_permissions(path)
+        finally:
+            pending.unlink(missing_ok=True)
 
 
 class CrawlerLoginRequired(RuntimeError):
@@ -314,9 +360,8 @@ def interactive_login() -> None:
         page.goto(f"{WIKI_BASE_URL}/display/{WIKI_SPACE_KEY}")
         input("Complete University SSO login in the browser window, then press Enter here… ")
         verify_crawler_session(context.request, WIKI_BASE_URL)
-        AUTH_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-        context.storage_state(path=str(AUTH_STATE_FILE))
-        _restrict_file_permissions(AUTH_STATE_FILE)
+        state_payload = context.storage_state()
+        _write_private_json_atomic(AUTH_STATE_FILE, state_payload)
         browser.close()
     logger.info("Saved authenticated browser session to %s", AUTH_STATE_FILE)
 
@@ -332,15 +377,17 @@ def trigger_reindex(server_url: str = RAG_SERVER_URL, token: str | None = None) 
         return False
     base = server_url.rstrip("/")
     headers = {"Authorization": f"Bearer {lab_token}"}
+    is_loopback = urlparse(base).hostname in {"localhost", "127.0.0.1", "::1"}
     try:
-        res = httpx.post(
-            f"{base}/api/reindex",
-            headers=headers,
+        with httpx.Client(
             timeout=httpx.Timeout(30.0, read=12 * 60 * 60),
-        )
+            trust_env=not is_loopback,
+            follow_redirects=False,
+        ) as client:
+            res = client.post(f"{base}/api/reindex", headers=headers)
         res.raise_for_status()
         result = res.json()
-        if res.status_code != 200 or result.get("status") != "ok":
+        if res.status_code != 200 or not isinstance(result, dict) or result.get("status") != "ok":
             logger.error("Reindex did not return a completed build result.")
             return False
         logger.info("Reindex succeeded: %s", result)
@@ -493,13 +540,12 @@ def crawl_confluence_pages(
         seen_endpoints.add(endpoint)
 
         resp = get_page_fn(endpoint)
-        status = getattr(resp, "status", None)
-        if status == 401:
-            raise CrawlerLoginRequired("The wiki rejected the crawler session during the crawl.")
-        if not getattr(resp, "ok", False):
-            raise RuntimeError(f"Confluence API returned HTTP {status}")
-
         try:
+            status = getattr(resp, "status", None)
+            if status == 401:
+                raise CrawlerLoginRequired("The wiki rejected the crawler session during the crawl.")
+            if not getattr(resp, "ok", False):
+                raise RuntimeError(f"Confluence API returned HTTP {status}")
             payload = resp.json()
         finally:
             dispose = getattr(resp, "dispose", None)
@@ -593,15 +639,21 @@ class AttachmentReport:
             self.review.append((filename, url, finding))
 
     def write(self, path):
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
         totals = "".join(
             f"<tr><td>{escape(suffix)}</td><td>{escape(outcome)}</td><td>{count:,}</td></tr>"
             for (suffix, outcome), count in sorted(self.counts.items())
         )
-        review = "".join(
-            f'<tr><td><a href="{escape(url, quote=True)}">{escape(filename)}</a></td>'
-            f"<td>{escape(finding)}</td></tr>"
-            for filename, url, finding in sorted(self.review)
-        )
+        review_rows = []
+        for filename, url, finding in sorted(self.review):
+            parsed = urlparse(url or "")
+            if parsed.scheme in ("http", "https") and parsed.netloc:
+                link_cell = f'<a href="{escape(url, quote=True)}">{escape(filename)}</a>'
+            else:
+                link_cell = escape(filename)
+            review_rows.append(f"<tr><td>{link_cell}</td><td>{escape(finding)}</td></tr>")
+        review = "".join(review_rows)
         with NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as output:
             pending = Path(output.name)
             try:
@@ -744,8 +796,8 @@ def _fetch_all_confluence_pages(
                 )
             except CrawlerLoginRequired:
                 raise
-            except RuntimeError:
-                # A crawl can encounter an SSO redirect after the initial session check.
+            except (RuntimeError, ValueError):
+                # A crawl can encounter an SSO redirect or HTTP 200 HTML login page after the initial session check.
                 # Confirm it is an auth failure before asking the operator to sign in.
                 try:
                     verify_crawler_session(context.request, base_url)
@@ -771,6 +823,7 @@ def sync_space(
 ) -> int:
     """Crawl Confluence completely before reconciling export_dir, then propagate reindex failures."""
     target_dir = WIKI_EXPORT_DIR if export_dir is None else Path(export_dir)
+    report: AttachmentReport | None = None
     if get_page_fn is not None:
         pages: Sequence[dict[str, Any]] = crawl_confluence_pages(
             get_page_fn,
@@ -783,11 +836,14 @@ def sync_space(
     else:
         report = AttachmentReport() if attachment_report is not None else None
         pages = _fetch_all_confluence_pages(base_url=base_url, space_key=space_key, limit=limit, report=report)
-        if report is not None:
-            report.write(attachment_report)
 
     exported = reconcile_export_dir(target_dir, pages, base_url=base_url)
     logger.info("Exported %d documents from space %s into %s", exported, space_key, target_dir)
+    if report is not None and attachment_report is not None:
+        try:
+            report.write(attachment_report)
+        except OSError as exc:
+            logger.warning("Could not write attachment report to %s: %s", attachment_report, exc)
     if run_reindex:
         ok = (reindex_fn or trigger_reindex)()
         if not ok:
