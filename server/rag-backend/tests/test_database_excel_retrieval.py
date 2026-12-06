@@ -7,16 +7,28 @@ from contextlib import ExitStack
 import json
 from pathlib import Path
 import sys
+import time
 import unittest
 from unittest.mock import patch
 
-import httpx
+try:
+    import httpx
+except ImportError:  # pragma: no cover - optional dependency in minimal test environments
+    httpx = None
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import rag_server as rag
 import sync_wiki as sync
-import wiki_owner
+
+try:
+    import wiki_owner
+except ImportError:  # pragma: no cover - optional dependency when httpx is absent
+    wiki_owner = None
+
 from wiki_inventory import (
+    BatchRows,
+    ITEM_ID,
+    has_explicit_workbook_request,
     inventory_hits,
     inventory_scope,
     is_catalog_lookup,
@@ -142,6 +154,7 @@ def _build_database_corpus():
     return chunks
 
 
+@unittest.skipUnless(rag.BM25Okapi is not None, "rank_bm25 not installed")
 class DatabaseExcelRetrievalTests(unittest.TestCase):
     def test_excel_sheets_outrank_attached_pdfs_and_respect_domain(self):
         chunks = _build_database_corpus()
@@ -682,6 +695,7 @@ class DatabaseExcelRetrievalTests(unittest.TestCase):
                     expected_titles,
                 )
 
+    @unittest.skipUnless(httpx is not None and wiki_owner is not None, "httpx not installed")
     def test_owner_chat_exhaustive_explicit_workbook_search(self):
         origin = wiki_owner.WIKI_ORIGIN
         chunks = [
@@ -869,6 +883,315 @@ class DatabaseExcelRetrievalTests(unittest.TestCase):
                 self.assertIsNone(sc_u)
                 ev_u = asyncio.run(run_chat(unrelated, history=plasmid_hist, top_k=1))
                 self.assertEqual([s["title"] for s in ev_u["sources"]], ["Notebook Export Guide"])
+
+
+class _StubBM25:
+    """Minimal pure-Python token overlap scorer for running HybridIndex.search tests without rank_bm25."""
+
+    def __init__(self, tokenized_docs: list[list[str]]):
+        self._docs = [set(doc) for doc in tokenized_docs]
+
+    def get_scores(self, query_tokens: list[str]) -> list[float]:
+        q = set(query_tokens)
+        return [float(len(doc & q)) for doc in self._docs]
+
+
+class InventoryRetrievalHardeningTests(unittest.TestCase):
+    def test_preview_attachment_urls_and_bare_workbook_titles_resolve(self):
+        chunks = _build_database_corpus()
+        # Add a benchmark-style workbook whose title is a bare filename (no "Page — File" separator)
+        chunks.extend(rag.parse_and_chunk_markdown(sync.render_markdown(
+            "List of Plasmids.xlsx",
+            "attachment-555",
+            f"{WIKI_BASE}/pages/viewpage.action?pageId=500&preview=%2F500%2F555%2FList+of+Plasmids.xlsx",
+            "## Worksheet Master\n\nRow 2 | A (Plasmid ID): pZZ-909 | B (Name): pZZ-Tag",
+            parent_id="500",
+            scopes=("500",),
+            ancestor_ids=("100", "500"),
+        )))
+
+        # Preview attachment URLs (with or without trailing sentence punctuation) scope strictly
+        preview_url = f"{WIKI_BASE}/pages/viewpage.action?pageId=700&preview=%2F700%2F701%2FLab+Cell+List.xlsx"
+        for q in (
+            f"Summarize {preview_url}",
+            f"Summarize {preview_url}.",
+            f"Check ({preview_url})",
+        ):
+            with self.subTest(q=q):
+                self.assertTrue(has_explicit_workbook_request(q))
+                self.assertEqual(workbook_scope(q, chunks), {"attachment-701"})
+                self.assertEqual(inventory_scope(q, chunks), {"attachment-701"})
+
+        # Trailing period on download URL still resolves cleanly
+        dl_url = f"{WIKI_BASE}/download/attachments/700/Lab%20Cell%20List.xlsx?api=v2."
+        self.assertEqual(workbook_scope(f"Summarize {dl_url}", chunks), {"attachment-701"})
+
+        # Bare workbook title + preposition-containing filename ("List of Plasmids.xlsx")
+        self.assertEqual(workbook_scope("Summarize List of Plasmids.xlsx.", chunks), {"attachment-555"})
+        self.assertEqual(workbook_scope("Check if pZZ-909 is in List of Plasmids.xlsx", chunks), {"attachment-555"})
+        self.assertEqual(workbook_scope("Inspect [List of Plasmids.xlsx]", chunks), {"attachment-555"})
+
+        # Em-dash in parent page title still extracts trailing filename cleanly
+        em_chunks = rag.parse_and_chunk_markdown(sync.render_markdown(
+            "Lab — Cell Database — LineCatalog.xlsx",
+            "attachment-777",
+            f"{WIKI_BASE}/pages/700",
+            "## Worksheet Sheet1\n\nRow 2 | A (Cell Line): Line-Z1",
+            parent_id="700",
+            scopes=("700",),
+        ))
+        self.assertEqual(workbook_scope("Summarize LineCatalog.xlsx", em_chunks), {"attachment-777"})
+
+    def test_cell_value_eol_and_identity_column_tiering(self):
+        chunks = [
+            *rag.parse_and_chunk_markdown(sync.render_markdown(
+                "Cell Database — Lab Cell List.xlsx",
+                "attachment-701",
+                f"{WIKI_BASE}/pages/viewpage.action?pageId=700&preview=%2F700%2F701%2FLab+Cell+List.xlsx",
+                "## Worksheet Derived\n\n"
+                "Row 2 | A (Cell Line): Clone-X9 | B (Notes): Derivative | C (Parental): Line-A7\n\n"
+                "## Worksheet Primary\n\n"
+                "Row 3 | A (Notes): Wild-type stock | B (Cell Line): Line-A7",
+                parent_id="700",
+                scopes=("700",),
+            )),
+        ]
+        hits = inventory_hits("Do we have Line-A7 cells?", chunks, [1.0] * len(chunks), 2)
+        self.assertEqual(len(hits), 2)
+        # Identity column (Cell Line: Line-A7, even in the last column at EOL) MUST outrank Parental: Line-A7
+        self.assertEqual(chunks[hits[0]]["section"], "Worksheet Primary")
+        self.assertEqual(chunks[hits[1]]["section"], "Worksheet Derived")
+
+    def test_item_id_anchoring_catalog_pairing_and_multi_id_round_robin(self):
+        # Anchored ITEM_ID must NOT match C9001 inside plasmid name pLV-C9001
+        self.assertIsNone(ITEM_ID.search("Do we have plasmid pLV-C9001?"))
+        self.assertIsNotNone(ITEM_ID.search("Where is cell line C9001 stored?"))
+
+        chunks = [
+            {
+                "title": "Cell Database — Lab Cell List.xlsx",
+                "url": f"{WIKI_BASE}/pages/700",
+                "section": "Inventory locations · Line_A",
+                "source_id": "attachment-701",
+                "inventory_scopes": ("700",),
+                "text": (
+                    "# Cell Database — Lab Cell List.xlsx — Inventory locations · Line_A\n"
+                    "Item C9101 | Worksheet row 2 | Batch 2026-01-10 | Locations: RZ4-L02-01"
+                ),
+            },
+            {
+                "title": "Cell Database — Lab Cell List.xlsx",
+                "url": f"{WIKI_BASE}/pages/700",
+                "section": "Worksheet Line_A",
+                "source_id": "attachment-701",
+                "inventory_scopes": ("700",),
+                "text": (
+                    "# Cell Database — Lab Cell List.xlsx — Worksheet Line_A\n"
+                    "Row 2 | A (Cell #): C9101 | B (Cell Line): Line-A7 | C (Medium): RPMI1640"
+                ),
+            },
+            {
+                "title": "Cell Database — Lab Cell List.xlsx",
+                "url": f"{WIKI_BASE}/pages/700",
+                "section": "Inventory locations · Line_B",
+                "source_id": "attachment-701",
+                "inventory_scopes": ("700",),
+                "text": (
+                    "# Cell Database — Lab Cell List.xlsx — Inventory locations · Line_B\n"
+                    "Item C9202 | Worksheet row 5 | Batch 2026-02-15 | Locations: RZ4-L03-04"
+                ),
+            },
+            {
+                "title": "Cell Database — Lab Cell List.xlsx",
+                "url": f"{WIKI_BASE}/pages/700",
+                "section": "Worksheet Line_B",
+                "source_id": "attachment-701",
+                "inventory_scopes": ("700",),
+                "text": (
+                    "# Cell Database — Lab Cell List.xlsx — Worksheet Line_B\n"
+                    "Row 5 | A (Cell #): C9202 | B (Cell Line): Line-B9 | C (Medium): DMEM"
+                ),
+            },
+        ]
+        # Single ID query pairs Inventory locations with its Worksheet catalog row
+        single_hits = inventory_hits("Where is C9101 stored and what medium does it use?", chunks, None, 2)
+        self.assertEqual([chunks[i]["section"] for i in single_hits], [
+            "Inventory locations · Line_A",
+            "Worksheet Line_A",
+        ])
+        # Multi-ID query round-robins across both IDs instead of filling all slots from C9101
+        multi_hits = inventory_hits("Where are C9101 and C9202 stored?", chunks, None, 2)
+        self.assertEqual({chunks[i]["section"] for i in multi_hits}, {
+            "Inventory locations · Line_A",
+            "Inventory locations · Line_B",
+        })
+
+    def test_followup_cross_domain_release_negation_and_generic_titles(self):
+        chunks = _build_database_corpus()
+        # Add a generic single-word child page under Cell Database ("Summary")
+        chunks.extend(rag.parse_and_chunk_markdown(sync.render_markdown(
+            "Summary",
+            "705",
+            f"{WIKI_BASE}/pages/705",
+            "Brief notes.",
+            parent_id="700",
+            scopes=("700",),
+            ancestor_ids=("100", "700"),
+        )))
+        state = rag.IndexState(chunks, None, None)
+
+        # 1. Cross-domain follow-up drops stale Plasmid Database scope when asking about Cell lines
+        plasmid_hist = [
+            rag.ChatMessage(role="user", content="Check Plasmid Database for pLV-701"),
+            rag.ChatMessage(role="assistant", content="Found pLV-701 in Plasmid Database."),
+        ]
+        _, scope_cross = resolve_inventory_context(
+            "Do we have Line-A7 cells?",
+            plasmid_hist,
+            chunks,
+            indexed_entities=state.inventory_entities,
+        )
+        self.assertIsNone(scope_cross)
+
+        # 2. Self-contained reagent question after inventory turn does NOT inherit scope
+        _, scope_reagent = resolve_inventory_context(
+            "How do I resuspend Reagent-X and what is its molecular weight?",
+            plasmid_hist,
+            chunks,
+            indexed_entities=state.inventory_entities,
+        )
+        self.assertIsNone(scope_reagent)
+
+        # 3. Non-inventory page link (set() scope) on turn 1 does not poison turn 2 follow-up
+        non_inv_hist = [
+            rag.ChatMessage(role="user", content=f"Summarize {WIKI_BASE}/pages/100"),
+            rag.ChatMessage(role="assistant", content="Office Home summary."),
+        ]
+        _, scope_after_non_inv = resolve_inventory_context(
+            "How about Line-A7?",
+            non_inv_hist,
+            chunks,
+            indexed_entities=state.inventory_entities,
+        )
+        self.assertIsNone(scope_after_non_inv)
+
+        # 4. Generic single-word child title ("Summary") does not hijack inventory_scope
+        self.assertIsNone(inventory_scope("Give me a summary of the lab meeting", chunks))
+
+        # 5. Negation clause stops before conjunction/preposition and preserves explicit workbook requests
+        self.assertEqual(
+            inventory_scope("Find cells without GFP in Cell Database", chunks),
+            {"700"},
+        )
+        self.assertEqual(
+            inventory_scope("Cells without GFP in Lab Cell List.xlsx", chunks),
+            {"attachment-701"},
+        )
+
+        # 6. DISPLAY_LINK requires /display/ (ordinary paths like /pages/ or /spaces/ display word don't trigger)
+        self.assertIsNone(inventory_scope("Check https://example.invalid/wiki/display-guide", chunks))
+
+    def test_redos_patterns_stay_linear_on_large_inputs(self):
+        # 20k chars of adversarial tokens without closing delimiters or spreadsheet extensions
+        pathological_catalog = "a " * 10000 + "cells.xlsx"
+        t0 = time.monotonic()
+        self.assertTrue(is_catalog_lookup(pathological_catalog))
+        elapsed_catalog = time.monotonic() - t0
+        self.assertLess(elapsed_catalog, 0.25)
+
+        pathological_bare = ("word " * 4000) + "Missing.xlsx"
+        t1 = time.monotonic()
+        self.assertEqual(workbook_scope(pathological_bare, []), set())
+        elapsed_bare = time.monotonic() - t1
+        self.assertLess(elapsed_bare, 0.25)
+
+    def test_inventory_section_chunking_no_overlap_and_preserves_oversized_blocks(self):
+        lines = [
+            f"Item C{9000 + i:04d} | Worksheet row {i + 2} | Batch 2026-01-{(i % 28) + 1:02d} | Locations: RZ4-L01-{(i % 80) + 1:02d}"
+            for i in range(40)
+        ]
+        body = f"## {rag.INVENTORY_SECTION}Master\n\n" + "\n".join(lines)
+        md = sync.render_markdown(
+            "Cell Database — Master.xlsx",
+            "attachment-799",
+            f"{WIKI_BASE}/pages/700",
+            body,
+            parent_id="700",
+            scopes=("700",),
+        )
+        chunks = rag.parse_and_chunk_markdown(md, max_chars=400, overlap_chars=120)
+        self.assertGreater(len(chunks), 3)
+        # Every Item line is preserved (none silently dropped) and never duplicated across chunk boundaries
+        seen_items: list[str] = []
+        for ch in chunks:
+            for line in ch["text"].splitlines():
+                if line.startswith("Item C"):
+                    seen_items.append(line.split(" | ", 1)[0])
+        self.assertEqual(seen_items, [f"Item C{9000 + i:04d}" for i in range(40)])
+
+    def test_scoped_search_ranks_beyond_global_pool_and_pads_workbook(self):
+        chunks: list[dict[str, str]] = []
+        # 40 decoy chunks that score higher globally than the target scoped chunks
+        for i in range(40):
+            chunks.append({
+                "title": f"General Note {i}",
+                "url": f"{WIKI_BASE}/pages/{1000 + i}",
+                "section": "Overview",
+                "source_id": str(1000 + i),
+                "text": f"# General Note {i} — Overview\nUnrelated experiment note {i}.",
+            })
+        # 2 target workbook chunks at indices 40 and 41 (past default pool=24)
+        chunks.append({
+            "title": "Finance — Budget.xlsx",
+            "url": f"{WIKI_BASE}/pages/viewpage.action?pageId=200&preview=%2F200%2F201%2FBudget.xlsx",
+            "section": "Worksheet Intro",
+            "source_id": "attachment-201",
+            "parent_id": "200",
+            "text": "# Finance — Budget.xlsx — Worksheet Intro\nRow 2 | A (Topic): Overview",
+        })
+        chunks.append({
+            "title": "Finance — Budget.xlsx",
+            "url": f"{WIKI_BASE}/pages/viewpage.action?pageId=200&preview=%2F200%2F201%2FBudget.xlsx",
+            "section": "Worksheet Reagents",
+            "source_id": "attachment-201",
+            "parent_id": "200",
+            "text": "# Finance — Budget.xlsx — Worksheet Reagents\nRow 2 | A (Topic): Reagent Spend | B (Total): 5000",
+        })
+        # Dense vectors: decoys have dot product 10.0; chunk 40 has 0.1; chunk 41 has 0.9
+        embeddings = [[10.0, 0.0]] * 40 + [[0.1, 0.0], [0.9, 0.0]]
+        bm25 = _StubBM25([rag.tokenize_for_bm25(c["text"]) for c in chunks])
+        state = rag.IndexState(chunks, embeddings, bm25)
+        index = rag.HybridIndex()
+        index._state = state
+
+        async def fake_embed(_texts):
+            return [[1.0, 0.0]]
+
+        # Explicit workbook search must rank chunk 41 ahead of chunk 40 despite 40 higher-scoring global decoys
+        hits = asyncio.run(index.search("Summarize Budget.xlsx", top_k=2, embed_fn=fake_embed))
+        self.assertEqual([h["section"] for h in hits], ["Worksheet Reagents", "Worksheet Intro"])
+
+        # Scoped inventory search also ranks within allowed scope past global pool=24
+        chunks[40]["inventory_scopes"] = ("200",)
+        chunks[41]["inventory_scopes"] = ("200",)
+        scoped_hits = asyncio.run(
+            index.search("reagent spend", top_k=2, embed_fn=fake_embed, scope={"200"})
+        )
+        self.assertTrue(any(h["section"] == "Worksheet Reagents" for h in scoped_hits))
+
+    def test_batch_rows_multi_slot_three_digit_and_date_formats_and_unicode_dashes(self):
+        br = BatchRows()
+        br.add(2, ["C9501", "2026/03/05", "RZ4-L02-001, RZ4-L02-002", "Ready"])
+        br.add(3, ["C9502", "2026-3-9 14:30:00", "RZ4-L02-010", "Do not use"])
+        rendered = "\n".join(br.lines)
+        self.assertIn("Item C9501 | Worksheet row 2 | Batch 2026-03-05 | Locations: RZ4-L02-001, RZ4-L02-002", rendered)
+        self.assertIn("Item C9502 | Worksheet row 3 | Batch 2026-03-09 | Locations: RZ4-L02-010 | Usage: Do not use", rendered)
+
+        # Unicode dashes (en-dash / minus) in user query still match ASCII hyphenated catalog entries
+        chunks = _build_database_corpus()
+        hits = inventory_hits("Do we have Line\u2013A7 cells?", chunks, [1.0] * len(chunks), 2)
+        self.assertTrue(hits)
+        self.assertEqual(chunks[hits[0]]["section"], "Worksheet Line_A")
 
 
 if __name__ == "__main__":  # pragma: no cover

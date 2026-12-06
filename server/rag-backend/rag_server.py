@@ -17,6 +17,7 @@ import os
 import re
 import shutil
 import time
+import unicodedata
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -52,6 +53,7 @@ from wiki_protocols import (
     SOLUTION_PREP_QUERY,
     _in_protocol_scope,
     build_protocol_index,
+    is_solution_prep_query,
     protocol_hits,
     resolve_protocol_context,
 )
@@ -136,6 +138,31 @@ except ValueError:
     OLLAMA_NUM_CTX = 16384
 OLLAMA_THINK = _parse_bool_env("OLLAMA_THINK", False)
 
+
+def _parse_optional_float_env(name: str) -> float | None:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return None
+    try:
+        value = float(raw.strip())
+    except ValueError:
+        return None
+    return value if (value == value and value not in (float("inf"), float("-inf"))) else None
+
+
+def _parse_optional_int_env(name: str) -> int | None:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return None
+    try:
+        return int(raw.strip())
+    except ValueError:
+        return None
+
+
+OLLAMA_TEMPERATURE: float | None = _parse_optional_float_env("OLLAMA_TEMPERATURE")
+OLLAMA_SEED: int | None = _parse_optional_int_env("OLLAMA_SEED")
+
 try:
     MAX_CONCURRENT_LOCAL_CHATS = max(1, int(os.getenv("MAX_CONCURRENT_LOCAL_CHATS", "2")))
 except ValueError:
@@ -148,7 +175,7 @@ except ValueError:
     SSE_KEEPALIVE_SECONDS = 15.0
 
 ELM_BASE_URL = os.getenv("ELM_BASE_URL", "https://elm.edina.ac.uk/api/v1").rstrip("/")
-DEFAULT_ELM_MODEL = os.getenv("DEFAULT_ELM_MODEL", "gpt-4o")
+DEFAULT_ELM_MODEL = os.getenv("DEFAULT_ELM_MODEL", "Qwen/Qwen3.5-397B-A17B-FP8")
 
 DEFAULT_ALLOWED_ORIGINS = (
     "https://actinomycetes.github.io,"
@@ -233,14 +260,19 @@ def verify_token(authorization: str | None = Header(default=None)) -> None:
 # Text tokenization, frontmatter parsing, chunking, and prompt assembly
 # ---------------------------------------------------------------------------
 
-_TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9_.-]*")
+_TOKEN_RE = re.compile(r"[^\W_](?:[^\W_]|[_.-])*")
+_BM25_DASH_RE = re.compile(r"[\u2010-\u2015\u2212]")
+_BM25_MICRO_RE = re.compile(r"[\u00b5\u03bc](?=(?:m|l|g|mol)\b)", re.I)
 _HEADING_RE = re.compile(r"^(#{1,4})\s+(.+?)\s*$")
 
 
 def tokenize_for_bm25(text: str) -> list[str]:
-    """Tokenize text while keeping hyphenated/dotted biological IDs (e.g. pLV-123, BCBL-1/BCBL1, HEK293T-KO) intact."""
+    """Tokenize text while keeping hyphenated/dotted biological & chemical IDs (e.g. pLV-123, MgCl₂, IFN-β, 10 µM) intact."""
+    normalized = unicodedata.normalize("NFKC", text or "")
+    normalized = _BM25_DASH_RE.sub("-", normalized)
+    normalized = _BM25_MICRO_RE.sub("u", normalized).casefold()
     tokens: list[str] = []
-    for tok in _TOKEN_RE.findall((text or "").lower()):
+    for tok in _TOKEN_RE.findall(normalized):
         clean = tok.strip("._-")
         if not clean:
             continue
@@ -260,7 +292,7 @@ def parse_frontmatter(md_text: str) -> tuple[dict[str, str], str]:
     text = (md_text or "").lstrip("\ufeff")
     if not text.startswith("---"):
         return {}, text
-    lines = text.splitlines()
+    lines = text.replace("\r\n", "\n").split("\n")
     if not lines or lines[0].strip() != "---":
         return {}, text
     meta: dict[str, str] = {}
@@ -393,11 +425,34 @@ def parse_and_chunk_markdown(
         if not section_text:
             continue
         raw_blocks = [b.strip() for b in re.split(r"\n{2,}", section_text) if b.strip()]
+        is_inventory_section = section.startswith(INVENTORY_SECTION)
         blocks: list[str] = []
         for blk in raw_blocks:
-            if section.startswith(INVENTORY_SECTION):
+            if is_inventory_section:
                 if len(blk) <= max_chars:
                     blocks.append(blk)
+                else:
+                    # Keep complete Item lines intact rather than silently dropping oversized inventory blocks.
+                    cur = ""
+                    for row in blk.splitlines():
+                        row = row.strip()
+                        if not row:
+                            continue
+                        if len(row) > max_chars:
+                            if cur:
+                                blocks.append(cur)
+                                cur = ""
+                            blocks.extend(_split_long_block(row, max_chars))
+                            continue
+                        cand = f"{cur}\n{row}" if cur else row
+                        if len(cand) <= max_chars:
+                            cur = cand
+                        else:
+                            if cur:
+                                blocks.append(cur)
+                            cur = row
+                    if cur:
+                        blocks.append(cur)
             else:
                 blocks.extend(_split_long_block(blk, max_chars))
 
@@ -416,7 +471,7 @@ def parse_and_chunk_markdown(
                         "text": f"# {title} — {section}\n{buf}",
                     }
                 )
-                tail = buf[-safe_overlap:].lstrip() if safe_overlap > 0 else ""
+                tail = "" if is_inventory_section else (buf[-safe_overlap:].lstrip() if safe_overlap > 0 else "")
                 if tail and len(tail) + 2 + len(blk) <= max_chars:
                     buf = f"{tail}\n\n{blk}"
                 else:
@@ -826,13 +881,19 @@ class HybridIndex:
     ) -> int:
         async with self._building_guard():
             target_model = self._active_embed_model(embed_model)
-            chunks = self._collect_export_chunks()
+            chunks = await asyncio.to_thread(self._collect_export_chunks)
 
             self.index_dir.mkdir(parents=True, exist_ok=True)
 
             if not chunks:
                 # Publish empty generation atomically so a restart cannot resurrect previous chunks
-                self._publish_generation(chunks=[], embeddings=None, embed_model=target_model, embedding_dim=0)
+                await asyncio.to_thread(
+                    self._publish_generation,
+                    chunks=[],
+                    embeddings=None,
+                    embed_model=target_model,
+                    embedding_dim=0,
+                )
                 self._state = IndexState(
                     chunks=[],
                     embeddings=None,
@@ -932,15 +993,19 @@ class HybridIndex:
             ordered_rows = [cached_by_hash[h] for h in chunk_hashes]
             embeddings = normalize_embeddings(ordered_rows)
             final_dim = _embedding_dim(embeddings)
-            tokenized = [tokenize_for_bm25(c["text"]) for c in chunks]
-            bm25 = BM25Okapi(tokenized) if BM25Okapi is not None else None
 
-            self._publish_generation(
-                chunks=chunks,
-                embeddings=embeddings,
-                embed_model=target_model,
-                embedding_dim=final_dim,
-            )
+            def _build_bm25_and_publish() -> Any:
+                tokenized = [tokenize_for_bm25(c["text"]) for c in chunks]
+                built_bm25 = BM25Okapi(tokenized) if BM25Okapi is not None else None
+                self._publish_generation(
+                    chunks=chunks,
+                    embeddings=embeddings,
+                    embed_model=target_model,
+                    embedding_dim=final_dim,
+                )
+                return built_bm25
+
+            bm25 = await asyncio.to_thread(_build_bm25_and_publish)
 
             # Single atomic swap so concurrent search() calls never see mismatched arrays
             self._state = IndexState(
@@ -966,8 +1031,8 @@ class HybridIndex:
             )
             return len(chunks)
 
-    def resolve_inventory(self, query, history=()):
-        state = self._state
+    def resolve_inventory(self, query, history=(), *, snapshot: IndexState | None = None):
+        state = self._state if snapshot is None else snapshot
         return resolve_inventory_context(
             query,
             history,
@@ -975,8 +1040,8 @@ class HybridIndex:
             indexed_entities=state.inventory_entities,
         )
 
-    def resolve_protocol(self, query, history=(), *, inventory_scope=None):
-        state = self._state
+    def resolve_protocol(self, query, history=(), *, inventory_scope=None, snapshot: IndexState | None = None):
+        state = self._state if snapshot is None else snapshot
         return resolve_protocol_context(
             query,
             history,
@@ -985,8 +1050,9 @@ class HybridIndex:
             inventory_scope=inventory_scope,
         )
 
-    def inventory_boxes(self, query, *, scope=None):
-        return boxes_for_query(query, self._state.chunks, scope=scope)
+    def inventory_boxes(self, query, *, scope=None, snapshot: IndexState | None = None):
+        state = self._state if snapshot is None else snapshot
+        return boxes_for_query(query, state.chunks, scope=scope)
 
     async def search(
         self,
@@ -1007,6 +1073,7 @@ class HybridIndex:
         n = len(state.chunks)
         result_limit = n if exhaustive else top_k
         pool = n if exhaustive else min(n, max(top_k * 4, 24))
+        dense_scores = None
         dense_order: list[int] = []
         sparse_order: list[int] = []
         bm25_scores = None
@@ -1020,8 +1087,8 @@ class HybridIndex:
                     raise RuntimeError(
                         f"Embedding dimension mismatch (index={emb_matrix.shape[1]}, query={q_vec.shape[0]}); run POST /api/reindex."
                     )
-                scores = emb_matrix @ q_vec
-                dense_order = [int(i) for i in np.argsort(scores)[::-1][:pool]]
+                dense_scores = emb_matrix @ q_vec
+                dense_order = [int(i) for i in np.argsort(dense_scores)[::-1][:pool]]
             else:
                 q_vec = q_embs[0]
                 index_dim = _embedding_dim(state.embeddings)
@@ -1029,17 +1096,31 @@ class HybridIndex:
                     raise RuntimeError(
                         f"Embedding dimension mismatch (index={index_dim}, query={len(q_vec)}); run POST /api/reindex."
                     )
-                scored = [
-                    (idx, sum(a * b for a, b in zip(row, q_vec)))
-                    for idx, row in enumerate(state.embeddings)
-                ]
-                dense_order = [idx for idx, _ in sorted(scored, key=lambda kv: kv[1], reverse=True)[:pool]]
+                dense_scores = [sum(a * b for a, b in zip(row, q_vec)) for row in state.embeddings]
+                dense_order = sorted(range(n), key=lambda idx: dense_scores[idx], reverse=True)[:pool]
 
         if state.bm25 is not None:
             q_tokens = tokenize_for_bm25(query)
             bm25_scores = state.bm25.get_scores(q_tokens)
             ranked = sorted(range(n), key=lambda idx: bm25_scores[idx], reverse=True)
             sparse_order = [idx for idx in ranked[:pool] if bm25_scores[idx] > 0]
+
+        def _scoped_rankings(allowed_indices: list[int]) -> tuple[list[int], list[int]]:
+            scoped_dense = (
+                sorted(allowed_indices, key=lambda idx: float(dense_scores[idx]), reverse=True)[:pool]
+                if dense_scores is not None
+                else []
+            )
+            scoped_sparse = (
+                [
+                    idx
+                    for idx in sorted(allowed_indices, key=lambda idx: bm25_scores[idx], reverse=True)[:pool]
+                    if bm25_scores[idx] > 0
+                ]
+                if bm25_scores is not None
+                else []
+            )
+            return scoped_dense, scoped_sparse
 
         resolved_scope = inventory_scope(query, state.chunks) if scope is None else scope
         explicit_workbook_request = has_explicit_workbook_request(query)
@@ -1055,15 +1136,14 @@ class HybridIndex:
                 i for i in inventory_hits(query, state.chunks, bm25_scores, result_limit, scope=wb_scope)
                 if wb_belongs(i)
             ]
-            dense_wb = [i for i in dense_order if wb_belongs(i)]
-            sparse_wb = [i for i in sparse_order if wb_belongs(i)]
             fallback_wb = [i for i in range(n) if wb_belongs(i)]
+            dense_wb, sparse_wb = _scoped_rankings(fallback_wb)
             general_wb = (
                 fuse_rrf_rankings(dense_wb, sparse_wb, top_k=result_limit)
                 if dense_wb or sparse_wb
                 else fallback_wb[:result_limit]
             )
-            candidates = [*inventory, *general_wb, *(fallback_wb if exhaustive else ())]
+            candidates = [*inventory, *general_wb, *fallback_wb]
             top_indices = list(dict.fromkeys(candidates))[:result_limit]
             return [state.chunks[i] for i in top_indices]
 
@@ -1098,6 +1178,9 @@ class HybridIndex:
 
         if proto_ctx.scope:
             proto_limit = top_k
+        elif proto_ctx.include_safety:
+            # Let COSHH / Health & Safety documents rank #1 via general RRF on explicit safety queries.
+            proto_limit = 0
         elif proto_ctx.mode == "solution_prep":
             proto_limit = min(top_k, max(2, (top_k * 2) // 3))
         else:
@@ -1111,16 +1194,13 @@ class HybridIndex:
             protocol_index=proto_index,
             context=proto_ctx,
         )
+        allowed_indices: list[int] | None = None
         if resolved_scope is not None:
             def belongs(index):
                 chunk = state.chunks[index]
                 return not chunk.get("inventory_scopes") or in_inventory_scope(chunk, resolved_scope)
 
-            dense_order = [i for i in dense_order if belongs(i)]
-            sparse_order = [i for i in sparse_order if belongs(i)]
-            fallback = (i for i in range(n) if belongs(i))
-        else:
-            fallback = iter(range(n))
+            allowed_indices = [i for i in range(n) if belongs(i)]
         if proto_ctx.scope:
             def proto_belongs(index):
                 return index in proto_index.protocol_chunks and _in_protocol_scope(
@@ -1130,9 +1210,14 @@ class HybridIndex:
                 )
 
             inventory = [i for i in inventory if proto_belongs(i)]
-            dense_order = [i for i in dense_order if proto_belongs(i)]
-            sparse_order = [i for i in sparse_order if proto_belongs(i)]
-            fallback = (i for i in fallback if proto_belongs(i))
+            base_indices = range(n) if allowed_indices is None else allowed_indices
+            allowed_indices = [i for i in base_indices if proto_belongs(i)]
+
+        if allowed_indices is not None:
+            dense_order, sparse_order = _scoped_rankings(allowed_indices)
+            fallback = iter(allowed_indices)
+        else:
+            fallback = iter(range(n))
         general = (fuse_rrf_rankings(dense_order, sparse_order, top_k=result_limit)
                    if dense_order or sparse_order else list(islice(fallback, result_limit)))
         if proto_ctx.mode == "solution_prep" and not proto_ctx.include_safety and proto_index.safety_chunks:
@@ -1141,9 +1226,16 @@ class HybridIndex:
             ]
         # Retain the normal reservations while making additional matches available
         # to callers that must filter ranked candidates by live access.
+        inv_slots = inventory_limit
+        proto_slots = proto_limit
+        if not resolved_scope and not proto_ctx.scope and inventory and protocols:
+            combined_cap = max(1, top_k - 2)
+            if inv_slots + proto_slots > combined_cap:
+                inv_slots = max(1, combined_cap // 2)
+                proto_slots = max(0, combined_cap - inv_slots)
         candidates = [
-            *inventory[:inventory_limit], *protocols[:proto_limit], *general,
-            *inventory[inventory_limit:], *protocols[proto_limit:],
+            *inventory[:inv_slots], *protocols[:proto_slots], *general,
+            *inventory[inv_slots:], *protocols[proto_slots:],
         ]
         top_indices = list(dict.fromkeys(candidates))[:result_limit]
         return [state.chunks[i] for i in top_indices]
@@ -1172,16 +1264,27 @@ async def iter_with_keepalive(
     Uses a background producer task + asyncio.Queue so heartbeat timeouts never cancel the upstream
     HTTP stream; closing/cancelling the consumer cleanly cancels the producer and releases resources.
     """
-    queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+    queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue(maxsize=256)
+    closed = False
 
     async def _produce() -> None:
         try:
             async for token in stream:
+                if closed:
+                    return
                 await queue.put(("token", token))
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
-            await queue.put(("error", exc))
+            if not closed:
+                await queue.put(("error", exc))
+        else:
+            if not closed:
+                await queue.put(("done", None))
         finally:
-            await queue.put(("done", None))
+            aclose = getattr(stream, "aclose", None)
+            if callable(aclose):
+                await aclose()
 
     producer = asyncio.create_task(_produce())
     try:
@@ -1198,6 +1301,7 @@ async def iter_with_keepalive(
             else:
                 break
     finally:
+        closed = True
         if not producer.done():
             producer.cancel()
             await asyncio.gather(producer, return_exceptions=True)
@@ -1210,8 +1314,10 @@ def build_ollama_chat_payload(
     num_ctx: int | None = None,
     think: bool | None = None,
     include_think: bool = True,
+    temperature: float | None = None,
+    seed: int | None = None,
 ) -> dict[str, Any]:
-    """Build an Ollama /api/chat streaming payload with explicit context length and thinking control."""
+    """Build an Ollama /api/chat streaming payload with explicit context length, sampling, and thinking control."""
     payload: dict[str, Any] = {
         "model": model,
         "messages": messages,
@@ -1219,9 +1325,26 @@ def build_ollama_chat_payload(
     }
     if include_think:
         payload["think"] = OLLAMA_THINK if think is None else bool(think)
+    options: dict[str, Any] = {}
     effective_ctx = OLLAMA_NUM_CTX if num_ctx is None else max(0, int(num_ctx))
     if effective_ctx > 0:
-        payload["options"] = {"num_ctx": effective_ctx}
+        options["num_ctx"] = effective_ctx
+    effective_temp = (
+        temperature
+        if temperature is not None
+        else (OLLAMA_TEMPERATURE if OLLAMA_TEMPERATURE is not None else _parse_optional_float_env("OLLAMA_TEMPERATURE"))
+    )
+    if effective_temp is not None:
+        options["temperature"] = float(effective_temp)
+    effective_seed = (
+        seed
+        if seed is not None
+        else (OLLAMA_SEED if OLLAMA_SEED is not None else _parse_optional_int_env("OLLAMA_SEED"))
+    )
+    if effective_seed is not None:
+        options["seed"] = int(effective_seed)
+    if options:
+        payload["options"] = options
     return payload
 
 
@@ -1253,7 +1376,8 @@ async def _stream_ollama_raw(messages: list[dict[str, str]], model: str) -> Asyn
                             body.strip(),
                         )
                         continue
-                    raise RuntimeError(f"Ollama returned HTTP {res.status_code}: {body}")
+                    logger.warning("Ollama /api/chat failed with HTTP %d for model %s", res.status_code, model)
+                    raise RuntimeError(f"Local model request failed with HTTP {res.status_code}.")
                 async for line in res.aiter_lines():
                     if not line.strip():
                         continue
@@ -1295,8 +1419,9 @@ async def stream_elm(
             json={"model": model, "messages": messages, "stream": True},
         ) as res:
             if res.status_code >= 400:
-                body = (await res.aread()).decode("utf-8", errors="replace")[:300]
-                raise RuntimeError(f"ELM API returned HTTP {res.status_code}: {body}")
+                await res.aread()
+                logger.warning("ELM /chat/completions failed with HTTP %d for model %s", res.status_code, model)
+                raise RuntimeError(f"ELM API returned HTTP {res.status_code}.")
             async for raw_line in res.aiter_lines():
                 line = raw_line.strip()
                 if not line.startswith("data:"):
@@ -1321,6 +1446,29 @@ async def stream_elm(
 # FastAPI application
 # ---------------------------------------------------------------------------
 
+ON_CAMPUS_ELM_ORGS = frozenset(
+    org.strip().lower()
+    for org in os.getenv(
+        "ON_CAMPUS_ELM_ORG_PREFIXES",
+        "qwen,meta-llama,mistralai,utter-project,deepseek-ai,google,microsoft",
+    ).split(",")
+    if org.strip()
+)
+
+
+def is_cloud_local_model_tag(model: str) -> bool:
+    low = (model or "").strip().lower()
+    return low.endswith((":cloud", "-cloud"))
+
+
+def is_university_hosted_elm_model(model: str) -> bool:
+    raw = (model or "").strip()
+    if "/" not in raw:
+        return False
+    org, _, name = raw.partition("/")
+    return bool(name.strip()) and org.strip().lower() in ON_CAMPUS_ELM_ORGS
+
+
 class ChatMessage(BaseModel):
     role: Literal["user", "assistant"]
     content: str = Field(..., max_length=20000)
@@ -1328,11 +1476,12 @@ class ChatMessage(BaseModel):
 
 class ChatRequest(BaseModel):
     query: str = Field(..., min_length=1, max_length=8000)
-    history: list[ChatMessage] = Field(default_factory=list)
+    history: list[ChatMessage] = Field(default_factory=list, max_length=40)
     provider: Literal["local", "elm"] = "local"
-    model: str | None = None
-    elm_api_key: str | None = None
+    model: str | None = Field(default=None, max_length=256)
+    elm_api_key: str | None = Field(default=None, max_length=2048)
     top_k: int = Field(default=8, ge=1, le=20)
+    on_campus_only: bool = False
 
 
 rag_index = HybridIndex()
@@ -1344,7 +1493,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     yield
 
 
-app = FastAPI(title="Lab Wiki RAG Server", lifespan=lifespan)
+app = FastAPI(title="Lab Wiki RAG Server", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
@@ -1403,7 +1552,7 @@ async def fetch_local_models(
     if httpx is None:
         return fallback
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        async with httpx.AsyncClient(timeout=timeout, trust_env=ollama_trust_env()) as client:
             res = await client.get(f"{OLLAMA_BASE_URL}/api/tags")
             res.raise_for_status()
             payload = res.json()
@@ -1429,7 +1578,9 @@ async def resolve_local_model(requested: str | None, query: str, hits: Sequence[
 
 
 @app.get("/api/health")
-async def health(_auth: None = Depends(verify_token)) -> dict[str, Any]:
+async def health(response: Response = None, _auth: None = Depends(verify_token)) -> dict[str, Any]:
+    if response is not None:
+        response.headers["Cache-Control"] = "no-store"
     auto_model = AUTO_COMPLEX_MODEL if AUTO_COMPLEX_MODEL not in (AUTO_MODEL, DEFAULT_LOCAL_MODEL) else ""
     return {
         "status": "ok",
@@ -1447,7 +1598,9 @@ async def health(_auth: None = Depends(verify_token)) -> dict[str, Any]:
 
 
 @app.get("/api/models")
-async def models(_auth: None = Depends(verify_token)) -> dict[str, Any]:
+async def models(response: Response = None, _auth: None = Depends(verify_token)) -> dict[str, Any]:
+    if response is not None:
+        response.headers["Cache-Control"] = "no-store"
     local_models = await fetch_local_models(default_model=DEFAULT_LOCAL_MODEL, embed_model=EMBED_MODEL)
     return {
         "default_local_model": DEFAULT_LOCAL_MODEL,
@@ -1469,6 +1622,25 @@ async def reindex(_auth: None = Depends(verify_token)) -> dict[str, Any]:
 
 @app.post("/api/chat")
 async def chat(req: ChatRequest, _auth: None = Depends(verify_token)) -> StreamingResponse:
+    requested_model = (req.model or "").strip()
+    if req.on_campus_only:
+        if req.provider == "local":
+            effective_local = requested_model or DEFAULT_LOCAL_MODEL
+            if is_cloud_local_model_tag(effective_local) or (
+                effective_local == AUTO_MODEL
+                and (is_cloud_local_model_tag(DEFAULT_LOCAL_MODEL) or is_cloud_local_model_tag(AUTO_COMPLEX_MODEL))
+            ):
+                raise HTTPException(
+                    status_code=400,
+                    detail="On-campus only mode blocks cloud-proxied Ollama models.",
+                )
+        else:
+            effective_elm = requested_model or DEFAULT_ELM_MODEL
+            if not is_university_hosted_elm_model(effective_elm):
+                raise HTTPException(
+                    status_code=400,
+                    detail="On-campus only mode requires a University-hosted ELM model.",
+                )
     if req.provider == "elm":
         elm_key = (req.elm_api_key or "").strip()
         if not elm_key:
@@ -1488,16 +1660,21 @@ def chat_response(req: ChatRequest, authorized=None) -> StreamingResponse:
             if authorized is not None:
                 hits, boxes = authorized
             else:
-                retrieval_query, resolved_scope = rag_index.resolve_inventory(req.query, req.history)
+                state = rag_index._state
+                retrieval_query, resolved_scope = rag_index.resolve_inventory(
+                    req.query,
+                    req.history,
+                    snapshot=state,
+                )
                 # If the user explicitly switches from an earlier inventory turn to a fresh solution-prep question
-                # (e.g. "How do I prepare a 10 mM stock of Reagent-X?") without naming/linking an inventory database,
-                # do not let the inherited inventory scope override solution preparation.
+                # (e.g. "How do I prepare a 10 mM stock of Reagent-X?" or "How do I resuspend Reagent-X?")
+                # without naming/linking an inventory database, do not let the inherited inventory scope override it.
                 if (
                     resolved_scope
-                    and SOLUTION_PREP_QUERY.search(req.query)
+                    and is_solution_prep_query(req.query, state.protocol_index)
                     and not ITEM_ID.search(req.query)
                     and not STORAGE_QUERY.search(req.query)
-                    and inventory_scope(req.query, rag_index._state.chunks) is None
+                    and inventory_scope(req.query, state.chunks) is None
                 ):
                     resolved_scope = None
                     retrieval_query = req.query
@@ -1505,15 +1682,17 @@ def chat_response(req: ChatRequest, authorized=None) -> StreamingResponse:
                     req.query,
                     req.history,
                     inventory_scope=resolved_scope,
+                    snapshot=state,
                 )
                 if protocol_ctx.mode is not None:
                     retrieval_query = protocol_ctx.retrieval_query
-                boxes = rag_index.inventory_boxes(req.query, scope=resolved_scope)
-                search_kwargs: dict[str, Any] = {}
+                boxes = rag_index.inventory_boxes(req.query, scope=resolved_scope, snapshot=state)
+                search_kwargs: dict[str, Any] = {
+                    "snapshot": state,
+                    "protocol_context": protocol_ctx,
+                }
                 if resolved_scope is not None:
                     search_kwargs["scope"] = resolved_scope
-                if protocol_ctx.mode is not None:
-                    search_kwargs["protocol_context"] = protocol_ctx
                 hits = await rag_index.search(retrieval_query, top_k=req.top_k, **search_kwargs)
             sources = [
                 {
@@ -1552,11 +1731,15 @@ def chat_response(req: ChatRequest, authorized=None) -> StreamingResponse:
                     yield _sse({"type": "token", "content": token})
         except Exception as exc:
             if authorized is None:
-                logger.exception("Chat streaming error")
+                logger.error("Chat streaming error (%s): %s", type(exc).__name__, exc)
             else:
                 logger.error("Owner chat streaming error (%s)", type(exc).__name__)
-            yield _sse({"type": "error", "message": "Internal RAG server error." if authorized is not None
-                        else str(exc) or "Internal RAG server error."})
+            safe_msg = (
+                "Internal RAG server error."
+                if authorized is not None or req.provider == "elm"
+                else (str(exc) if isinstance(exc, RuntimeError) else "Internal RAG server error.")
+            )
+            yield _sse({"type": "error", "message": safe_msg})
         finally:
             yield _sse({"type": "done"})
 
@@ -1564,10 +1747,13 @@ def chat_response(req: ChatRequest, authorized=None) -> StreamingResponse:
         event_generator(),
         media_type="text/event-stream",
         headers={
-            "Cache-Control": "no-store" if authorized is not None else "no-cache",
+            "Cache-Control": "no-store",
             "X-Accel-Buffering": "no",
         },
     )
+
+
+owner_chat_semaphore = asyncio.Semaphore(max(1, int(os.getenv("MAX_CONCURRENT_OWNER_CHATS", "2"))))
 
 
 def owner_inference():
@@ -1593,10 +1779,11 @@ async def owner_discovery(response: Response):
 async def owner_health(response: Response, authorization: str | None = Header(default=None)):
     async with open_owner_wiki(authorization, WIKI_PAT_OWNER_USER_KEY):
         models = owner_inference()
+    auto_model = AUTO_COMPLEX_MODEL if AUTO_COMPLEX_MODEL not in (AUTO_MODEL, DEFAULT_LOCAL_MODEL) else ""
     response.headers["Cache-Control"] = "no-store"
     return {"status": "ok", "reindexing": rag_index.is_building,
             "wiki_sync_login_required": CRAWLER_LOGIN_MARKER.is_file(), "default_local_model": DEFAULT_LOCAL_MODEL,
-            "local_auto": len(models) > 1, "local_auto_complex_model": AUTO_COMPLEX_MODEL or None}
+            "local_auto": len(models) > 1 and bool(auto_model), "local_auto_complex_model": auto_model or None}
 
 
 @app.get("/api/owner/models")
@@ -1608,7 +1795,7 @@ async def owner_models(response: Response, authorization: str | None = Header(de
 
 
 async def owner_evidence(req, access):
-    from sync_wiki import render_page_markdown
+    from sync_wiki import normalize_frontmatter_title, render_page_markdown
 
     state = rag_index._state
     scope = inventory_scope(req.query, state.chunks)
@@ -1631,7 +1818,10 @@ async def owner_evidence(req, access):
                     or str((attachment.get("version") or {}).get("number")) != version):
                 return False
             parent = await access.content(parent_id, kind="page")
-            return bool(parent and chunk.get("title") == f"{parent.get('title')} — {attachment.get('title')}")
+            if not parent:
+                return False
+            expected_title = normalize_frontmatter_title(f"{parent.get('title')} — {attachment.get('title')}")
+            return chunk.get("title") == expected_title
         if chunk.get("section") == "Wiki attachments":
             return False
         live_page = await access.content(source_id, kind="page")
@@ -1673,11 +1863,12 @@ async def owner_evidence(req, access):
 
 @app.post("/api/owner/chat")
 async def owner_chat(req: ChatRequest, authorization: str | None = Header(default=None)):
-    async with open_owner_wiki(authorization, WIKI_PAT_OWNER_USER_KEY) as access:
-        models = owner_inference()
-        if req.provider != "local" or (req.model and req.model not in [*models, AUTO_MODEL]):
-            raise HTTPException(400, "Owner search uses configured local models only.")
-        authorized = await owner_evidence(req, access)
+    async with owner_chat_semaphore:
+        async with open_owner_wiki(authorization, WIKI_PAT_OWNER_USER_KEY) as access:
+            models = owner_inference()
+            if req.provider != "local" or (req.model and req.model not in [*models, AUTO_MODEL]):
+                raise HTTPException(400, "Owner search uses configured local models only.")
+            authorized = await owner_evidence(req, access)
     # Prior assistant turns could contain information whose permission has since changed.
     return chat_response(req.model_copy(update={"history": []}), authorized=authorized)
 
