@@ -399,12 +399,13 @@ class DatabaseExcelRetrievalTests(unittest.TestCase):
                 self.assertEqual(asyncio.run(index.search(mixed_invalid_q)), [])
                 self.assertEqual(asyncio.run(run_chat_default(mixed_invalid_q))["sources"], [])
 
-        # 8. Quoted exact filenames & multi-word names: never match a shorter suffix inside a quoted filename
+        # 8. Quoted & unquoted exact multi-word filenames: never silently drop a missing leading word
         for exact_longer_q in (
             'Summarize "Spare Parts.xlsx".',
             "Summarize 'Spare Parts.xlsx'.",
             "Summarize `Spare Parts.xlsx`.",
             "Summarize Spare Parts.xlsx.",
+            "Can you summarize Spare Parts.xlsx?",
         ):
             with self.subTest(exact_longer_q=exact_longer_q):
                 self.assertEqual(workbook_scope(exact_longer_q, chunks), {"attachment-530"})
@@ -417,6 +418,9 @@ class DatabaseExcelRetrievalTests(unittest.TestCase):
             'Summarize "Lost Parts.xlsx".',
             "Summarize 'Lost Parts.xlsx'.",
             "Summarize `Lost Parts.xlsx`.",
+            "Summarize Lost Parts.xlsx.",
+            "Can you summarize Lost Parts.xlsx?",
+            "Compare Spare Parts.xlsx and Lost Parts.xlsx.",
             'Compare "Spare Parts.xlsx" and "Lost Parts.xlsx".',
         ):
             with self.subTest(missing_longer_q=missing_longer_q):
@@ -424,19 +428,20 @@ class DatabaseExcelRetrievalTests(unittest.TestCase):
                 self.assertEqual(asyncio.run(index.search(missing_longer_q)), [])
                 self.assertEqual(asyncio.run(run_chat_default(missing_longer_q))["sources"], [])
 
-        # Short-name quoted control returns only Parts.xlsx (not Spare Parts.xlsx)
-        short_quoted_q = 'Summarize "Parts.xlsx".'
-        self.assertEqual(workbook_scope(short_quoted_q, chunks), {"attachment-510", "attachment-520"})
-        short_hits = asyncio.run(index.search(short_quoted_q))
-        self.assertEqual(
-            {h["title"] for h in short_hits},
-            {"Printer Records — Parts.xlsx", "Scanner Records — Parts.xlsx"},
-        )
-        short_chat = asyncio.run(run_chat_default(short_quoted_q))
-        self.assertEqual(
-            {s["title"] for s in short_chat["sources"]},
-            {"Printer Records — Parts.xlsx", "Scanner Records — Parts.xlsx"},
-        )
+        # Short-name controls (quoted and unquoted) return only Parts.xlsx (not Spare Parts.xlsx)
+        for short_control_q in ('Summarize "Parts.xlsx".', "Summarize Parts.xlsx."):
+            with self.subTest(short_control_q=short_control_q):
+                self.assertEqual(workbook_scope(short_control_q, chunks), {"attachment-510", "attachment-520"})
+                short_hits = asyncio.run(index.search(short_control_q))
+                self.assertEqual(
+                    {h["title"] for h in short_hits},
+                    {"Printer Records — Parts.xlsx", "Scanner Records — Parts.xlsx"},
+                )
+                short_chat = asyncio.run(run_chat_default(short_control_q))
+                self.assertEqual(
+                    {s["title"] for s in short_chat["sources"]},
+                    {"Printer Records — Parts.xlsx", "Scanner Records — Parts.xlsx"},
+                )
 
         # Mixed download URL + quoted longer name returns both exact targets
         mixed_quoted_q = (

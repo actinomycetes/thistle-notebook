@@ -31,6 +31,33 @@ _QUOTED_WORKBOOK_RE = re.compile(
     r"""(?<!\w)\u2018(?P<csq>[^\u2019\r\n]+?\.(?:xlsx|xlsm|xls|csv|tsv))[.?!]?\u2019)""",
     re.I,
 )
+_PRECEDING_TOKEN_RE = re.compile(r"([^\s:;,()\[\]{}?!&+/—–-]+)$")
+_WORKBOOK_PRECEDING_WORDS = frozenset({
+    # Determiners, pronouns, and discourse fillers
+    "a", "an", "the", "this", "that", "these", "those", "my", "our", "your", "their", "his", "her", "its",
+    "both", "either", "each", "every", "me", "us", "you", "it", "them", "please", "pls", "kindly",
+    "just", "only", "also", "too",
+    # Prepositions and conjunctions
+    "in", "into", "inside", "within", "on", "onto", "at", "of", "from", "for", "to", "by", "via", "per",
+    "with", "without", "about", "regarding", "concerning", "around", "over", "under", "through", "across",
+    "between", "among", "using", "versus", "vs", "and", "or", "nor", "plus", "than", "as", "like",
+    # Auxiliaries and question words
+    "is", "are", "was", "were", "be", "been", "being", "do", "does", "did", "have", "has", "had",
+    "can", "could", "will", "would", "shall", "should", "may", "might", "must",
+    "what", "which", "where", "when", "who", "how", "why", "whether", "if",
+    # Request / file-action verbs
+    "summarize", "summarise", "summary", "describe", "explain", "review", "analyze", "analyse", "inspect",
+    "examine", "check", "verify", "audit", "validate", "read", "open", "view", "show", "display", "list",
+    "print", "dump", "export", "extract", "parse", "scan", "search", "query", "find", "locate", "lookup",
+    "fetch", "get", "give", "tell", "compare", "diff", "contrast", "match", "crosscheck", "use", "see",
+    "consult", "reference", "load", "import", "upload", "download", "attach", "include", "exclude", "skip",
+    "ignore", "update", "edit", "filter", "sort", "count", "translate", "convert", "quote", "cite",
+    # File-type nouns and reference qualifiers
+    "file", "files", "filename", "workbook", "workbooks", "spreadsheet", "spreadsheets", "sheet", "sheets",
+    "worksheet", "worksheets", "excel", "csv", "tsv", "attachment", "attachments", "document", "documents",
+    "doc", "docs", "table", "tables", "database", "databases", "catalog", "catalogue", "register",
+    "inventory", "attached", "linked", "indexed", "named", "called", "titled", "following", "above", "below",
+})
 _PROTOCOL_OR_RECIPE_CUE = re.compile(
     r"\b(?:protocols?|proto[\s-]?cols?|proto\s+ol|sops?|procedures?|workflows?|recipes?|methods?|"
     r"working\s+solutions?|stock\s+solutions?|reconstitut\w*|dissolv\w*|dilut\w*|aliquot\w*|"
@@ -631,6 +658,28 @@ def _mask_spans(text, spans):
     return "".join(chars)
 
 
+def _has_valid_bare_filename_boundary(masked_query, start):
+    """Ensure an unquoted filename match starts at a clean phrase/delimiter boundary.
+
+    Prevents a shorter indexed filename (e.g. "Parts.xlsx") from silently matching the tail of a
+    missing multi-word filename (e.g. "Summarize Lost Parts.xlsx.").
+    """
+    prefix = masked_query[:start].rstrip()
+    if not prefix:
+        return True
+    if not prefix[-1].isalnum():
+        return True
+    prev_match = _PRECEDING_TOKEN_RE.search(prefix)
+    if not prev_match:
+        return True
+    prev_token = prev_match.group(1)
+    if prev_token.endswith(("'s", "\u2019s")):
+        return True
+    if _SPREADSHEET_FILE.search(prev_token):
+        return True
+    return prev_token in _WORKBOOK_PRECEDING_WORDS
+
+
 def _match_workbook_requests(query, chunks, *, inventory_only=False):
     """Resolve explicit workbook download URLs and/or workbook filenames to matching workbook IDs.
 
@@ -710,6 +759,8 @@ def _match_workbook_requests(query, chunks, *, inventory_only=False):
                 # compound extensions (e.g. "Parts.xlsx.bak") or prefixed stems ("MyParts.xlsx").
                 pattern = rf"(?<![\w.-]){re.escape(fname)}(?![\w-])(?!\.\w)"
                 for m in re.finditer(pattern, masked_query):
+                    if not _has_valid_bare_filename_boundary(masked_query, m.start()):
+                        continue
                     for ext_idx, ext_m in enumerate(workbook_ext_matches):
                         if m.start() <= ext_m.start() and ext_m.end() <= m.end():
                             ext_candidates[ext_idx].append((len(fname), wb_id))
