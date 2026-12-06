@@ -3,20 +3,25 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import ExitStack
 import json
 from pathlib import Path
 import sys
 import unittest
 from unittest.mock import patch
 
+import httpx
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import rag_server as rag
 import sync_wiki as sync
+import wiki_owner
 from wiki_inventory import (
     inventory_hits,
     inventory_scope,
     is_catalog_lookup,
     resolve_inventory_context,
+    workbook_scope,
 )
 
 
@@ -359,9 +364,149 @@ class DatabaseExcelRetrievalTests(unittest.TestCase):
                 ev_b = asyncio.run(run_chat_default(budget_q))
                 self.assertEqual([s["title"] for s in ev_b["sources"]], ["Office Home — Budget.xlsx"])
 
-        # 7. Ordinary unscoped searches still find Office Home normally
+        # 7. Mixed download URL + bare workbook filename resolves BOTH workbooks (and fails closed if either is invalid)
+        mixed_valid_q = (
+            f"Compare {WIKI_BASE}/download/attachments/510/Parts.xlsx?api=v2 and Budget.xlsx"
+        )
+        self.assertEqual(workbook_scope(mixed_valid_q, chunks), {"attachment-510", "attachment-102"})
+        mixed_hits = asyncio.run(index.search(mixed_valid_q))
+        self.assertEqual(
+            {h["title"] for h in mixed_hits},
+            {"Printer Records — Parts.xlsx", "Office Home — Budget.xlsx"},
+        )
+        mixed_chat = asyncio.run(run_chat_default(mixed_valid_q))
+        self.assertEqual(
+            {s["title"] for s in mixed_chat["sources"]},
+            {"Printer Records — Parts.xlsx", "Office Home — Budget.xlsx"},
+        )
+
+        for mixed_invalid_q in (
+            f"Compare {WIKI_BASE}/download/attachments/510/Parts.xlsx?api=v2 and Missing.xlsx",
+            f"Compare {WIKI_BASE}/download/attachments/500/Parts.xlsx?api=v2 and Budget.xlsx",
+            f"Compare {WIKI_BASE}/download/attachments/510/Parts.xlsx/extra and Budget.xlsx",
+        ):
+            with self.subTest(mixed_invalid_q=mixed_invalid_q):
+                self.assertEqual(workbook_scope(mixed_invalid_q, chunks), set())
+                self.assertEqual(asyncio.run(index.search(mixed_invalid_q)), [])
+                self.assertEqual(asyncio.run(run_chat_default(mixed_invalid_q))["sources"], [])
+
+        # 8. Ordinary unscoped searches still find Office Home normally
         hits_home = asyncio.run(index.search("shared calendar"))
         self.assertTrue(any(h["title"] == "Office Home" for h in hits_home), hits_home)
+
+    def test_owner_chat_exhaustive_explicit_workbook_search(self):
+        origin = wiki_owner.WIKI_ORIGIN
+        chunks = [
+            *rag.parse_and_chunk_markdown(sync.render_markdown(
+                "Office Home — Budget.xlsx",
+                "attachment-202",
+                f"{origin}/attachment/202",
+                "## Worksheet FY26\n\nRow 2 | A (Item): RestrictedOfficeCost | B (Amount): 9999",
+                parent_id="100",
+                attachment_version=2,
+            )),
+            *rag.parse_and_chunk_markdown(sync.render_markdown(
+                "Finance — Budget.xlsx",
+                "attachment-203",
+                f"{origin}/attachment/203",
+                "## Worksheet FY26\n\nRow 2 | A (Item): PublicTravelGrant | B (Amount): 420",
+                parent_id="103",
+                attachment_version=1,
+            )),
+        ]
+        state = rag.IndexState(chunks, None, rag.BM25Okapi([rag.tokenize_for_bm25(c["text"]) for c in chunks]))
+        index = rag.HybridIndex()
+        index._state = state
+
+        # Exhaustive explicit-workbook search preserves the full scoped ranking regardless of top_k
+        ranked_exhaustive = asyncio.run(index.search("Summarize Budget.xlsx", top_k=1, exhaustive=True))
+        self.assertEqual(
+            [c["title"] for c in ranked_exhaustive],
+            ["Office Home — Budget.xlsx", "Finance — Budget.xlsx"],
+        )
+        ranked_limited = asyncio.run(index.search("Summarize Budget.xlsx", top_k=1, exhaustive=False))
+        self.assertEqual([c["title"] for c in ranked_limited], ["Office Home — Budget.xlsx"])
+
+        # End-to-end /api/owner/chat: denied Office Home attachment (202) ranks first,
+        # readable Finance attachment (203) must still be returned at both top_k=1 and top_k=2.
+        model_messages: list[list[dict[str, str]]] = []
+
+        async def fake_stream(messages, model):
+            model_messages.append(messages)
+            yield "Verified budget summary."
+
+        def fake_wiki(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/user/current"):
+                return httpx.Response(200, json={"type": "known", "userKey": "fixture-owner-key"})
+            content_id = request.url.path.rsplit("/", 1)[-1]
+            if content_id in {"100", "202"}:
+                return httpx.Response(403)
+            if content_id == "203":
+                self.assertEqual(request.url.params.get("expand"), "container,version")
+                return httpx.Response(200, json={
+                    "id": "203",
+                    "type": "attachment",
+                    "status": "current",
+                    "title": "Budget.xlsx",
+                    "container": {"id": "103"},
+                    "version": {"number": 1},
+                })
+            if content_id == "103":
+                self.assertEqual(request.url.params.get("expand"), "body.view")
+                return httpx.Response(200, json={
+                    "id": "103",
+                    "type": "page",
+                    "status": "current",
+                    "title": "Finance",
+                    "body": {"view": {"value": "<p>Finance space.</p>"}},
+                })
+            return httpx.Response(404)
+
+        def fake_wiki_client(pat: str) -> httpx.AsyncClient:
+            return httpx.AsyncClient(
+                base_url=origin,
+                transport=httpx.MockTransport(fake_wiki),
+                headers={"Authorization": f"Bearer {pat}"},
+            )
+
+        async def run_owner_query(top_k: int):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=rag.app),
+                base_url="http://test",
+            ) as client:
+                return await client.post(
+                    "/api/owner/chat",
+                    headers={"Authorization": "Bearer owner"},
+                    json={"query": "Summarize Budget.xlsx", "top_k": top_k},
+                )
+
+        with ExitStack() as stack:
+            for name, value in {
+                "WIKI_PAT_OWNER_USER_KEY": "fixture-owner-key",
+                "OLLAMA_BASE_URL": "http://127.0.0.1:11434",
+                "DEFAULT_LOCAL_MODEL": "fixture-local",
+                "AUTO_COMPLEX_MODEL": "",
+                "EMBED_MODEL": "fixture-embed",
+                "stream_ollama": fake_stream,
+            }.items():
+                stack.enter_context(patch.object(rag, name, value))
+            stack.enter_context(patch.object(rag.rag_index, "_state", state))
+            stack.enter_context(patch.object(wiki_owner, "wiki_client", fake_wiki_client))
+
+            for top_k in (1, 2):
+                with self.subTest(top_k=top_k):
+                    model_messages.clear()
+                    resp = asyncio.run(run_owner_query(top_k))
+                    self.assertEqual(resp.status_code, 200)
+                    events = [
+                        json.loads(line.removeprefix("data: "))
+                        for line in resp.text.splitlines()
+                        if line.startswith("data: ")
+                    ]
+                    self.assertEqual([s["title"] for s in events[0]["sources"]], ["Finance — Budget.xlsx"])
+                    self.assertNotIn("Office Home", resp.text)
+                    self.assertNotIn("RestrictedOfficeCost", str(model_messages))
+                    self.assertIn("PublicTravelGrant", str(model_messages))
 
     def test_followups_protocol_guardrails_and_topic_switches(self):
         chunks = _build_database_corpus()

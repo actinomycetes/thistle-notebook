@@ -614,18 +614,39 @@ def _chunk_workbook_id(chunk):
 
 
 def _match_workbook_requests(query, chunks, *, inventory_only=False):
-    """Resolve explicit workbook download URLs or bare workbook filenames to matching workbook IDs.
+    """Resolve explicit workbook download URLs and/or bare workbook filenames to matching workbook IDs.
 
     Returns a set of matched workbook IDs (empty set if any requested workbook is unresolved), or None
     when `query` makes no explicit workbook request.
     """
     raw = str(query or "")
-    downloads = {
-        key for match in ATTACHMENT_DOWNLOAD_LINK.finditer(raw)
-        if (key := _download_key(_link_target(raw, match)))
-    }
-    normalized_query = unicodedata.normalize("NFKC", raw).casefold()
-    workbook_ext_matches = [] if downloads else list(_SPREADSHEET_FILE.finditer(normalized_query))
+    downloads = set()
+    dl_spans = []
+    invalid_download = False
+    for match in ATTACHMENT_DOWNLOAD_LINK.finditer(raw):
+        target = _link_target(raw, match)
+        dl_spans.append((match.start(), match.start() + len(target)))
+        key = _download_key(target)
+        if key:
+            downloads.add(key)
+        else:
+            invalid_download = True
+    if invalid_download:
+        return set()
+
+    # Mask download URL spans before scanning for bare workbook names so URL-embedded filenames
+    # are validated strictly by URL (host + exact parent_id + name) while bare names outside URLs
+    # (e.g. "Compare <download URL for Parts.xlsx> and Budget.xlsx") are resolved as well.
+    if dl_spans:
+        masked_chars = list(raw)
+        for start, end in dl_spans:
+            for pos in range(start, min(end, len(masked_chars))):
+                masked_chars[pos] = " "
+        masked_raw = "".join(masked_chars)
+    else:
+        masked_raw = raw
+    masked_query = unicodedata.normalize("NFKC", masked_raw).casefold()
+    workbook_ext_matches = list(_SPREADSHEET_FILE.finditer(masked_query))
     if not downloads and not workbook_ext_matches:
         return None
 
@@ -633,7 +654,7 @@ def _match_workbook_requests(query, chunks, *, inventory_only=False):
     download_scopes = set()
     spreadsheet_scopes = set()
     covered_ext_indices = set()
-    seen = set()
+    seen_bare = set()
 
     for chunk in chunks:
         if inventory_only and not chunk.get("inventory_scopes"):
@@ -654,24 +675,24 @@ def _match_workbook_requests(query, chunks, *, inventory_only=False):
                         continue
                     found_downloads.add(dl_key)
                     download_scopes.add(wb_id)
-        elif wb_id not in seen and _is_spreadsheet_chunk(chunk):
-            seen.add(wb_id)
+        if workbook_ext_matches and wb_id not in seen_bare and _is_spreadsheet_chunk(chunk):
+            seen_bare.add(wb_id)
             fname = _chunk_attachment_filename(chunk)
             if fname:
                 # Allow trailing sentence punctuation (e.g. "Parts.xlsx.") while still rejecting
                 # compound extensions (e.g. "Parts.xlsx.bak") or prefixed stems ("MyParts.xlsx").
                 pattern = rf"(?<![\w.-]){re.escape(fname)}(?![\w-])(?!\.\w)"
-                for m in re.finditer(pattern, normalized_query):
+                for m in re.finditer(pattern, masked_query):
                     spreadsheet_scopes.add(wb_id)
                     for ext_idx, ext_m in enumerate(workbook_ext_matches):
                         if m.start() <= ext_m.start() and ext_m.end() <= m.end():
                             covered_ext_indices.add(ext_idx)
 
-    if downloads:
-        return download_scopes if found_downloads == downloads else set()
-    if spreadsheet_scopes and len(covered_ext_indices) == len(workbook_ext_matches):
-        return spreadsheet_scopes
-    return set()
+    if downloads and found_downloads != downloads:
+        return set()
+    if workbook_ext_matches and (not spreadsheet_scopes or len(covered_ext_indices) != len(workbook_ext_matches)):
+        return set()
+    return download_scopes | spreadsheet_scopes
 
 
 def workbook_scope(query, chunks):
@@ -683,23 +704,17 @@ def inventory_scope(query, chunks):
     """Return matched pages/attachments, an empty set for unresolved links, or None for unscoped searches."""
     linked = set(PAGE_LINK_ID.findall(query))
     displays = {key for match in DISPLAY_LINK.finditer(query) if (key := _display_key(_link_target(query, match)))}
-    downloads = {
-        key for match in ATTACHMENT_DOWNLOAD_LINK.finditer(query)
-        if (key := _download_key(_link_target(query, match)))
-    }
-    normalized_query = unicodedata.normalize("NFKC", query).casefold()
-    workbook_ext_matches = [] if downloads else list(_SPREADSHEET_FILE.finditer(normalized_query))
-    has_spreadsheet_name = bool(workbook_ext_matches)
+    workbook_scopes = _match_workbook_requests(query, chunks, inventory_only=True)
+    has_workbook_req = workbook_scopes is not None
     if (
         not linked
         and not displays
-        and not downloads
-        and not has_spreadsheet_name
+        and not has_workbook_req
         and not (LOOKUP.search(query) or ITEM_ID.search(query) or is_catalog_lookup(query))
     ):
         return None
 
-    workbook_scopes = _match_workbook_requests(query, chunks, inventory_only=True) if (downloads or has_spreadsheet_name) else None
+    normalized_query = unicodedata.normalize("NFKC", query).casefold()
     words = " " + " ".join(re.findall(r"\w+", normalized_query)) + " "
     linked_scopes = set()
     found_displays = set()
@@ -727,16 +742,14 @@ def inventory_scope(query, chunks):
                 if title and f" {title} " in words:
                     named_scopes.add(source_id)
                     named_ancestors.update(c_ids - {source_id})
-    if linked or displays or downloads:
+    if linked or displays or has_workbook_req:
         if (
             linked_scopes == linked
             and found_displays == displays
-            and (not downloads or bool(workbook_scopes))
+            and (not has_workbook_req or bool(workbook_scopes))
         ):
             return linked_scopes | display_scopes | (workbook_scopes or set())
         return set()
-    if has_spreadsheet_name:
-        return workbook_scopes if workbook_scopes else set()
     return named_scopes - named_ancestors or None
 
 

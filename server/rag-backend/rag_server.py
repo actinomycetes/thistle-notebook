@@ -1052,18 +1052,19 @@ class HybridIndex:
                 return _chunk_workbook_id(state.chunks[index]) in wb_scope
 
             inventory = [
-                i for i in inventory_hits(query, state.chunks, bm25_scores, top_k, scope=wb_scope)
+                i for i in inventory_hits(query, state.chunks, bm25_scores, result_limit, scope=wb_scope)
                 if wb_belongs(i)
             ]
             dense_wb = [i for i in dense_order if wb_belongs(i)]
             sparse_wb = [i for i in sparse_order if wb_belongs(i)]
-            fallback_wb = (i for i in range(n) if wb_belongs(i))
+            fallback_wb = [i for i in range(n) if wb_belongs(i)]
             general_wb = (
-                fuse_rrf_rankings(dense_wb, sparse_wb, top_k=top_k)
+                fuse_rrf_rankings(dense_wb, sparse_wb, top_k=result_limit)
                 if dense_wb or sparse_wb
-                else list(islice(fallback_wb, top_k))
+                else fallback_wb[:result_limit]
             )
-            top_indices = list(dict.fromkeys([*inventory, *general_wb]))[:top_k]
+            candidates = [*inventory, *general_wb, *(fallback_wb if exhaustive else ())]
+            top_indices = list(dict.fromkeys(candidates))[:result_limit]
             return [state.chunks[i] for i in top_indices]
 
         proto_index = state.protocol_index or build_protocol_index(state.chunks)
