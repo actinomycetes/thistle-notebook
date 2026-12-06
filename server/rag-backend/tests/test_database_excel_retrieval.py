@@ -280,6 +280,15 @@ class DatabaseExcelRetrievalTests(unittest.TestCase):
                 scopes=("500",),
                 ancestor_ids=("100", "500", "520"),
             )),
+            *rag.parse_and_chunk_markdown(sync.render_markdown(
+                "Warehouse — Spare Parts.xlsx",
+                "attachment-530",
+                f"{WIKI_BASE}/pages/viewpage.action?pageId=530&preview=%2F530%2F530%2FSpare+Parts.xlsx",
+                "## Worksheet Spares\n\nRow 2 | A (ID): W303 | B (Name): DriveBelt",
+                parent_id="530",
+                scopes=("500",),
+                ancestor_ids=("100", "500", "530"),
+            )),
         ]
         state = rag.IndexState(chunks, None, rag.BM25Okapi([rag.tokenize_for_bm25(c["text"]) for c in chunks]))
         index = rag.HybridIndex()
@@ -390,7 +399,62 @@ class DatabaseExcelRetrievalTests(unittest.TestCase):
                 self.assertEqual(asyncio.run(index.search(mixed_invalid_q)), [])
                 self.assertEqual(asyncio.run(run_chat_default(mixed_invalid_q))["sources"], [])
 
-        # 8. Ordinary unscoped searches still find Office Home normally
+        # 8. Quoted exact filenames & multi-word names: never match a shorter suffix inside a quoted filename
+        for exact_longer_q in (
+            'Summarize "Spare Parts.xlsx".',
+            "Summarize 'Spare Parts.xlsx'.",
+            "Summarize `Spare Parts.xlsx`.",
+            "Summarize Spare Parts.xlsx.",
+        ):
+            with self.subTest(exact_longer_q=exact_longer_q):
+                self.assertEqual(workbook_scope(exact_longer_q, chunks), {"attachment-530"})
+                long_hits = asyncio.run(index.search(exact_longer_q))
+                self.assertEqual([h["title"] for h in long_hits], ["Warehouse — Spare Parts.xlsx"])
+                long_chat = asyncio.run(run_chat_default(exact_longer_q))
+                self.assertEqual([s["title"] for s in long_chat["sources"]], ["Warehouse — Spare Parts.xlsx"])
+
+        for missing_longer_q in (
+            'Summarize "Lost Parts.xlsx".',
+            "Summarize 'Lost Parts.xlsx'.",
+            "Summarize `Lost Parts.xlsx`.",
+            'Compare "Spare Parts.xlsx" and "Lost Parts.xlsx".',
+        ):
+            with self.subTest(missing_longer_q=missing_longer_q):
+                self.assertEqual(workbook_scope(missing_longer_q, chunks), set())
+                self.assertEqual(asyncio.run(index.search(missing_longer_q)), [])
+                self.assertEqual(asyncio.run(run_chat_default(missing_longer_q))["sources"], [])
+
+        # Short-name quoted control returns only Parts.xlsx (not Spare Parts.xlsx)
+        short_quoted_q = 'Summarize "Parts.xlsx".'
+        self.assertEqual(workbook_scope(short_quoted_q, chunks), {"attachment-510", "attachment-520"})
+        short_hits = asyncio.run(index.search(short_quoted_q))
+        self.assertEqual(
+            {h["title"] for h in short_hits},
+            {"Printer Records — Parts.xlsx", "Scanner Records — Parts.xlsx"},
+        )
+        short_chat = asyncio.run(run_chat_default(short_quoted_q))
+        self.assertEqual(
+            {s["title"] for s in short_chat["sources"]},
+            {"Printer Records — Parts.xlsx", "Scanner Records — Parts.xlsx"},
+        )
+
+        # Mixed download URL + quoted longer name returns both exact targets
+        mixed_quoted_q = (
+            f'Compare {WIKI_BASE}/download/attachments/510/Parts.xlsx?api=v2 and "Spare Parts.xlsx".'
+        )
+        self.assertEqual(workbook_scope(mixed_quoted_q, chunks), {"attachment-510", "attachment-530"})
+        mq_hits = asyncio.run(index.search(mixed_quoted_q))
+        self.assertEqual(
+            {h["title"] for h in mq_hits},
+            {"Printer Records — Parts.xlsx", "Warehouse — Spare Parts.xlsx"},
+        )
+        mq_chat = asyncio.run(run_chat_default(mixed_quoted_q))
+        self.assertEqual(
+            {s["title"] for s in mq_chat["sources"]},
+            {"Printer Records — Parts.xlsx", "Warehouse — Spare Parts.xlsx"},
+        )
+
+        # 9. Ordinary unscoped searches still find Office Home normally
         hits_home = asyncio.run(index.search("shared calendar"))
         self.assertTrue(any(h["title"] == "Office Home" for h in hits_home), hits_home)
 

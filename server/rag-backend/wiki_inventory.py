@@ -23,6 +23,14 @@ ATTACHMENT_DOWNLOAD_LINK = re.compile(
 ATTACHMENT_DOWNLOAD_PATH = re.compile(r"(?:^|/)download/attachments/(\d+)/([^/]+)/?$", re.I)
 PREVIEW_ATTACHMENT_RE = re.compile(r"[?&]preview=(?:%2F|/)(\d+)(?:%2F|/)([A-Za-z0-9_-]+)(?:%2F|/)([^&#\s]+)", re.I)
 _SPREADSHEET_FILE = re.compile(r"(?<=[\w)])\.(?:xlsx|xlsm|xls|csv|tsv)(?![\w-])(?!\.\w)", re.I)
+_QUOTED_WORKBOOK_RE = re.compile(
+    r"""(?:"(?P<dq>[^"\r\n]+?\.(?:xlsx|xlsm|xls|csv|tsv))[.?!]?"|"""
+    r"""(?<!\w)'(?P<sq>[^'\r\n]+?\.(?:xlsx|xlsm|xls|csv|tsv))[.?!]?'|"""
+    r"""`(?P<bq>[^`\r\n]+?\.(?:xlsx|xlsm|xls|csv|tsv))[.?!]?`|"""
+    r"""\u201c(?P<cdq>[^\u201d\r\n]+?\.(?:xlsx|xlsm|xls|csv|tsv))[.?!]?\u201d|"""
+    r"""(?<!\w)\u2018(?P<csq>[^\u2019\r\n]+?\.(?:xlsx|xlsm|xls|csv|tsv))[.?!]?\u2019)""",
+    re.I,
+)
 _PROTOCOL_OR_RECIPE_CUE = re.compile(
     r"\b(?:protocols?|proto[\s-]?cols?|proto\s+ol|sops?|procedures?|workflows?|recipes?|methods?|"
     r"working\s+solutions?|stock\s+solutions?|reconstitut\w*|dissolv\w*|dilut\w*|aliquot\w*|"
@@ -613,8 +621,18 @@ def _chunk_workbook_id(chunk):
     return f"workbook:{url}|{title}" if (title or url) else ""
 
 
+def _mask_spans(text, spans):
+    if not spans:
+        return text
+    chars = list(text)
+    for start, end in spans:
+        for pos in range(start, min(end, len(chars))):
+            chars[pos] = " "
+    return "".join(chars)
+
+
 def _match_workbook_requests(query, chunks, *, inventory_only=False):
-    """Resolve explicit workbook download URLs and/or bare workbook filenames to matching workbook IDs.
+    """Resolve explicit workbook download URLs and/or workbook filenames to matching workbook IDs.
 
     Returns a set of matched workbook IDs (empty set if any requested workbook is unresolved), or None
     when `query` makes no explicit workbook request.
@@ -634,26 +652,30 @@ def _match_workbook_requests(query, chunks, *, inventory_only=False):
     if invalid_download:
         return set()
 
-    # Mask download URL spans before scanning for bare workbook names so URL-embedded filenames
-    # are validated strictly by URL (host + exact parent_id + name) while bare names outside URLs
-    # (e.g. "Compare <download URL for Parts.xlsx> and Budget.xlsx") are resolved as well.
-    if dl_spans:
-        masked_chars = list(raw)
-        for start, end in dl_spans:
-            for pos in range(start, min(end, len(masked_chars))):
-                masked_chars[pos] = " "
-        masked_raw = "".join(masked_chars)
-    else:
-        masked_raw = raw
+    # Mask download URL spans first so URL-embedded filenames are validated strictly by URL
+    # (host + exact parent_id + name), then extract and mask quoted filenames so quoted names
+    # (e.g. "Spare Parts.xlsx" or "Lost Parts.xlsx") require an exact full-filename match.
+    after_dl = _mask_spans(raw, dl_spans)
+    quoted_names = set()
+    quote_spans = []
+    for qmatch in _QUOTED_WORKBOOK_RE.finditer(after_dl):
+        raw_qname = next(val for val in qmatch.groupdict().values() if val is not None)
+        qname = unicodedata.normalize("NFKC", raw_qname).strip().casefold()
+        if qname:
+            quoted_names.add(qname)
+            quote_spans.append(qmatch.span())
+
+    masked_raw = _mask_spans(after_dl, quote_spans)
     masked_query = unicodedata.normalize("NFKC", masked_raw).casefold()
     workbook_ext_matches = list(_SPREADSHEET_FILE.finditer(masked_query))
-    if not downloads and not workbook_ext_matches:
+    if not downloads and not quoted_names and not workbook_ext_matches:
         return None
 
     found_downloads = set()
     download_scopes = set()
-    spreadsheet_scopes = set()
-    covered_ext_indices = set()
+    found_quoted = set()
+    quoted_scopes = set()
+    ext_candidates = {idx: [] for idx in range(len(workbook_ext_matches))}
     seen_bare = set()
 
     for chunk in chunks:
@@ -675,6 +697,11 @@ def _match_workbook_requests(query, chunks, *, inventory_only=False):
                         continue
                     found_downloads.add(dl_key)
                     download_scopes.add(wb_id)
+        if quoted_names and _is_spreadsheet_chunk(chunk):
+            fname = _chunk_attachment_filename(chunk)
+            if fname and fname in quoted_names:
+                found_quoted.add(fname)
+                quoted_scopes.add(wb_id)
         if workbook_ext_matches and wb_id not in seen_bare and _is_spreadsheet_chunk(chunk):
             seen_bare.add(wb_id)
             fname = _chunk_attachment_filename(chunk)
@@ -683,16 +710,22 @@ def _match_workbook_requests(query, chunks, *, inventory_only=False):
                 # compound extensions (e.g. "Parts.xlsx.bak") or prefixed stems ("MyParts.xlsx").
                 pattern = rf"(?<![\w.-]){re.escape(fname)}(?![\w-])(?!\.\w)"
                 for m in re.finditer(pattern, masked_query):
-                    spreadsheet_scopes.add(wb_id)
                     for ext_idx, ext_m in enumerate(workbook_ext_matches):
                         if m.start() <= ext_m.start() and ext_m.end() <= m.end():
-                            covered_ext_indices.add(ext_idx)
+                            ext_candidates[ext_idx].append((len(fname), wb_id))
 
     if downloads and found_downloads != downloads:
         return set()
-    if workbook_ext_matches and (not spreadsheet_scopes or len(covered_ext_indices) != len(workbook_ext_matches)):
+    if quoted_names and found_quoted != quoted_names:
         return set()
-    return download_scopes | spreadsheet_scopes
+    spreadsheet_scopes = set()
+    for ext_idx in range(len(workbook_ext_matches)):
+        candidates = ext_candidates[ext_idx]
+        if not candidates:
+            return set()
+        best_len = max(length for length, _ in candidates)
+        spreadsheet_scopes.update(wb_id for length, wb_id in candidates if length == best_len)
+    return download_scopes | quoted_scopes | spreadsheet_scopes
 
 
 def workbook_scope(query, chunks):
