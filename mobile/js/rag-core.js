@@ -146,6 +146,22 @@ export function formatElmModelLabel(modelId, defaultElmModel = '', classifyModel
   return isDefault ? `${id} (${residency} · Server default)` : `${id} (${residency})`;
 }
 
+export function formatModelPillLabel({
+  provider = 'local',
+  model = '',
+  onCampusElmOrgs = null,
+  classifyModel = classifyElmModel,
+} = {}) {
+  const effective = String(model || '').trim();
+  if (!effective) return 'Model';
+  if (effective === AUTO_MODEL_VALUE) return '✦ Auto';
+  if (provider === 'elm') {
+    const local = isCampusElmByPolicy(effective, { classifyModel, onCampusElmOrgs });
+    return `${local ? '🏛 ' : '☁ '}${localModelDisplayName(effective)}`;
+  }
+  return `${isLocalCloudModel(effective) ? '☁ ' : ''}${localModelDisplayName(effective)}`;
+}
+
 export function buildModelOptions({
   provider = 'local',
   localModels = [],
@@ -630,7 +646,7 @@ export function saveConfig(cfg, local = globalThis.localStorage, session = globa
   } catch { /* ignore */ }
 }
 
-export async function testElmKey(elmKey, fetchFn = globalThis.fetch) {
+export async function testElmKey(elmKey, fetchFn = globalThis.fetch, onCampusElmOrgs = null) {
   const check = validateHeaderSecret(elmKey, 'ELM API key');
   if (!check.ok) return { ok: false, models: [], error: check.error };
   if (typeof fetchFn !== 'function') return { ok: false, models: [], error: 'Fetch unavailable.' };
@@ -650,7 +666,7 @@ export async function testElmKey(elmKey, fetchFn = globalThis.fetch) {
     }
     const data = await res.json();
     const models = (data?.data || [])
-      .map(m => classifyElmModel(m?.id))
+      .map(m => classifyElmModel(m?.id, onCampusElmOrgs))
       .filter(m => m.id && m.kind === 'chat')
       .sort((a, b) => (Number(b.local) - Number(a.local)) || (qwenPriority(b.id) - qwenPriority(a.id)) || a.id.localeCompare(b.id))
       .map(m => m.id);
@@ -664,7 +680,7 @@ export async function testElmKey(elmKey, fetchFn = globalThis.fetch) {
   }
 }
 
-export async function fetchElmChatModels(elmKey, fetchFn = globalThis.fetch) {
-  const res = await testElmKey(elmKey, fetchFn);
+export async function fetchElmChatModels(elmKey, fetchFn = globalThis.fetch, onCampusElmOrgs = null) {
+  const res = await testElmKey(elmKey, fetchFn, onCampusElmOrgs);
   return res.ok ? res.models : [];
 }

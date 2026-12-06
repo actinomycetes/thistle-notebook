@@ -18,6 +18,7 @@ import {
   deleteMessageFromSession,
   fetchElmChatModels,
   flushSseBuffer,
+  formatModelPillLabel,
   loadConfig,
   loadSessions,
   localModelDisplayName,
@@ -330,9 +331,12 @@ function autoRoutingDescription() {
 function renderModelPillAndHint() {
   const prov = cfg.provider === 'elm' ? 'elm' : 'local';
   const effective = currentEffectiveModel(prov, cfg.model);
-  const display = effective === AUTO_MODEL_VALUE
-    ? '✦ Auto'
-    : (prov === 'elm' ? `${classifyElmModel(effective).local ? '🏛 ' : '☁ '}${localModelDisplayName(effective)}` : localModelDisplayName(effective));
+  const display = formatModelPillLabel({
+    provider: prov,
+    model: effective,
+    onCampusElmOrgs: serverModels.onCampusElmOrgs,
+    classifyModel: classifyElmModel,
+  });
   modelPillLabel.textContent = display || 'Model';
   btnModelPicker.title = effective === AUTO_MODEL_VALUE && serverModels.localAuto
     ? `Auto — ${autoRoutingDescription()}`
@@ -377,7 +381,7 @@ async function refreshServerModels(url, headers, reqId) {
 
 async function refreshElmModelsIfNeeded() {
   if (cfg.provider === 'elm' && cfg.elmKey) {
-    const live = await fetchElmChatModels(cfg.elmKey);
+    const live = await fetchElmChatModels(cfg.elmKey, globalThis.fetch, serverModels.onCampusElmOrgs);
     if (live.length) {
       elmModels = live;
       renderModelPillAndHint();
@@ -450,6 +454,8 @@ async function checkHealth(quiet = false, poll = false) {
     setConnectionStatus(shortStatus, detail, reindexing ? 'warn' : 'ok');
 
     renderModelPillAndHint();
+    if (!settingsSheetOverlay.hidden) renderSettingsModelSelect();
+    if (!modelSheetOverlay.hidden) renderModelSheet();
     if (!document.hidden) {
       healthTimer = setTimeout(() => checkHealth(true, true), reindexing ? 15000 : WIKI_STATUS_POLL_MS);
     }

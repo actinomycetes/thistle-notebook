@@ -16,6 +16,7 @@ import {
   dedupeSources,
   deleteMessageFromSession,
   flushSseBuffer,
+  formatModelPillLabel,
   loadConfig,
   loadSessions,
   localModelDisplayName,
@@ -532,4 +533,42 @@ test('desktop and mobile residency policies agree with backend default and adopt
       true,
     );
   }
+});
+
+test('mobile chat header pill and picker row agree under advertised server residency policy', () => {
+  const models = ['Qwen/Qwen3.5-397B-A17B-FP8', 'mistralai/available'];
+
+  // Server advertises only mistralai -> Qwen must show cloud in BOTH header pill and picker row
+  const restrictedOpts = buildModelOptions({
+    provider: 'elm',
+    elmModels: models,
+    onCampusOnly: false,
+    onCampusElmOrgs: ['mistralai'],
+  });
+  const qwenRestricted = restrictedOpts.find(o => o.value === 'Qwen/Qwen3.5-397B-A17B-FP8');
+  const qwenPillRestricted = formatModelPillLabel({
+    provider: 'elm',
+    model: 'Qwen/Qwen3.5-397B-A17B-FP8',
+    onCampusElmOrgs: ['mistralai'],
+  });
+  assert.equal(qwenRestricted.residency, 'cloud');
+  assert.ok(qwenRestricted.subtitle.startsWith('☁ External cloud'));
+  assert.ok(qwenPillRestricted.startsWith('☁ '), qwenPillRestricted);
+
+  // Server includes qwen -> Qwen must show university-hosted in BOTH header pill and picker row
+  const allowedOpts = buildModelOptions({
+    provider: 'elm',
+    elmModels: models,
+    onCampusOnly: false,
+    onCampusElmOrgs: ['mistralai', 'qwen'],
+  });
+  const qwenAllowed = allowedOpts.find(o => o.value === 'Qwen/Qwen3.5-397B-A17B-FP8');
+  const qwenPillAllowed = formatModelPillLabel({
+    provider: 'elm',
+    model: 'Qwen/Qwen3.5-397B-A17B-FP8',
+    onCampusElmOrgs: ['mistralai', 'qwen'],
+  });
+  assert.equal(qwenAllowed.residency, 'campus');
+  assert.ok(qwenAllowed.subtitle.startsWith('🏛 University-hosted'));
+  assert.ok(qwenPillAllowed.startsWith('🏛 '), qwenPillAllowed);
 });

@@ -29,6 +29,7 @@ const ok = (cond, msg) => {
 };
 
 function startLoopbackServer() {
+  let onCampusElmOrgs = ['mistralai'];
   return new Promise(resolve => {
     const server = http.createServer((req, res) => {
       const pathname = decodeURIComponent(new URL(req.url, 'http://127.0.0.1').pathname);
@@ -45,14 +46,16 @@ function startLoopbackServer() {
           default_local_model: 'qwen2.5:7b',
           local_auto: true,
           local_auto_complex_model: 'qwen2.5:14b',
-          default_elm_model: 'gpt-4o',
+          default_elm_model: 'Qwen/Qwen3.5-397B-A17B-FP8',
+          on_campus_elm_orgs: onCampusElmOrgs,
         }));
       }
       if (pathname === '/api/models') {
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
         return res.end(JSON.stringify({
           default_local_model: 'qwen2.5:7b',
-          default_elm_model: 'gpt-4o',
+          default_elm_model: 'Qwen/Qwen3.5-397B-A17B-FP8',
+          on_campus_elm_orgs: onCampusElmOrgs,
           local_models: ['qwen2.5:7b', 'qwen2.5:14b'],
         }));
       }
@@ -74,13 +77,17 @@ function startLoopbackServer() {
     });
     server.listen(0, '127.0.0.1', () => {
       const { port } = server.address();
-      resolve({ server, origin: `http://127.0.0.1:${port}` });
+      resolve({
+        server,
+        origin: `http://127.0.0.1:${port}`,
+        setOnCampusElmOrgs(orgs) { onCampusElmOrgs = orgs; },
+      });
     });
   });
 }
 
 (async () => {
-  const { server, origin } = await startLoopbackServer();
+  const { server, origin, setOnCampusElmOrgs } = await startLoopbackServer();
   const browser = await chromium.launch();
   try {
     const ctx = await browser.newContext({ viewport: { width: 390, height: 844 } });
@@ -239,6 +246,40 @@ function startLoopbackServer() {
     await page.click('#modelOptionList .model-opt');
     const transientToast = await page.evaluate(() => document.getElementById('toast')?.textContent?.trim() || '');
     ok(transientToast.includes('Auto:'), 'selecting Auto displays a transient toast explanation');
+
+    // 2c. Verify header pill and selected picker row agree on advertised server residency policy
+    await page.evaluate(baseOrigin => {
+      localStorage.setItem('tn.wikiRag', JSON.stringify({
+        serverUrl: baseOrigin,
+        provider: 'elm',
+        model: 'Qwen/Qwen3.5-397B-A17B-FP8',
+        rememberToken: true,
+      }));
+    }, origin);
+    setOnCampusElmOrgs(['mistralai']);
+    await page.reload();
+    await page.waitForFunction(() => document.getElementById('modelPillLabel')?.textContent?.startsWith('☁ '));
+    await page.click('#btnModelPicker');
+    await page.waitForSelector('#modelOptionList .model-opt.selected');
+    const restrictedUi = await page.evaluate(() => ({
+      pill: document.getElementById('modelPillLabel')?.textContent?.trim() || '',
+      sub: document.querySelector('#modelOptionList .model-opt.selected .model-opt-sub')?.textContent?.trim() || '',
+    }));
+    ok(restrictedUi.pill.startsWith('☁ ') && restrictedUi.sub.includes('External cloud'),
+      'header pill and selected picker row both show External cloud when server policy excludes qwen');
+
+    setOnCampusElmOrgs(['mistralai', 'qwen']);
+    await page.reload();
+    await page.waitForFunction(() => document.getElementById('modelPillLabel')?.textContent?.startsWith('🏛 '));
+    await page.click('#btnModelPicker');
+    await page.waitForSelector('#modelOptionList .model-opt.selected');
+    const allowedUi = await page.evaluate(() => ({
+      pill: document.getElementById('modelPillLabel')?.textContent?.trim() || '',
+      sub: document.querySelector('#modelOptionList .model-opt.selected .model-opt-sub')?.textContent?.trim() || '',
+    }));
+    ok(allowedUi.pill.startsWith('🏛 ') && allowedUi.sub.includes('University-hosted'),
+      'header pill and selected picker row both show University-hosted when server policy includes qwen');
+    await page.click('#modelOptionList .model-opt.selected');
 
     // 3. Perform same-origin non-shell GET requests from the controlled page and verify they are never cached
     const nonShellCheck = await page.evaluate(async prefix => {
