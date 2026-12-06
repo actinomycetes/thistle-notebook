@@ -22,7 +22,7 @@ ATTACHMENT_DOWNLOAD_LINK = re.compile(
 )
 ATTACHMENT_DOWNLOAD_PATH = re.compile(r"(?:^|/)download/attachments/(\d+)/([^/]+)/?$", re.I)
 PREVIEW_ATTACHMENT_RE = re.compile(r"[?&]preview=(?:%2F|/)(\d+)(?:%2F|/)([A-Za-z0-9_-]+)(?:%2F|/)([^&#\s]+)", re.I)
-_SPREADSHEET_FILE = re.compile(r"\.(?:xlsx|xlsm|xls|csv|tsv)\b", re.I)
+_SPREADSHEET_FILE = re.compile(r"(?<=[\w)])\.(?:xlsx|xlsm|xls|csv|tsv)(?![\w-])", re.I)
 _PROTOCOL_OR_RECIPE_CUE = re.compile(
     r"\b(?:protocols?|proto[\s-]?cols?|proto\s+ol|sops?|procedures?|workflows?|recipes?|methods?|"
     r"working\s+solutions?|stock\s+solutions?|reconstitut\w*|dissolv\w*|dilut\w*|aliquot\w*|"
@@ -132,6 +132,12 @@ def is_catalog_lookup(query):
     if not raw or _PROTOCOL_OR_RECIPE_CUE.search(raw):
         return False
     return bool(CATALOG_LOOKUP.search(raw))
+
+
+def has_explicit_workbook_request(query):
+    """Return True when `query` explicitly links an attachment download URL or names a workbook file."""
+    raw = str(query or "")
+    return bool(ATTACHMENT_DOWNLOAD_LINK.search(raw) or _SPREADSHEET_FILE.search(raw))
 
 
 def _is_spreadsheet_chunk(chunk):
@@ -606,7 +612,9 @@ def inventory_scope(query, chunks):
         key for match in ATTACHMENT_DOWNLOAD_LINK.finditer(query)
         if (key := _download_key(_link_target(query, match)))
     }
-    has_spreadsheet_name = bool(_SPREADSHEET_FILE.search(query))
+    normalized_query = unicodedata.normalize("NFKC", query).casefold()
+    workbook_ext_matches = [] if downloads else list(_SPREADSHEET_FILE.finditer(normalized_query))
+    has_spreadsheet_name = bool(workbook_ext_matches)
     if (
         not linked
         and not displays
@@ -615,13 +623,14 @@ def inventory_scope(query, chunks):
         and not (LOOKUP.search(query) or ITEM_ID.search(query) or is_catalog_lookup(query))
     ):
         return None
-    normalized_query = unicodedata.normalize("NFKC", query).casefold()
     words = " " + " ".join(re.findall(r"\w+", normalized_query)) + " "
     linked_scopes = set()
     found_displays = set()
     display_scopes = set()
     found_downloads = set()
     download_scopes = set()
+    spreadsheet_scopes = set()
+    covered_ext_indices = set()
     named_scopes = set()
     named_ancestors = set()
     seen = set()
@@ -660,12 +669,20 @@ def inventory_scope(query, chunks):
                     named_ancestors.update(c_ids - {source_id})
             elif has_spreadsheet_name and _is_spreadsheet_chunk(chunk):
                 fname = _chunk_attachment_filename(chunk)
-                if fname and re.search(rf"(?<![\w.-]){re.escape(fname)}(?![\w.-])", normalized_query):
-                    named_scopes.add(source_id)
-                    named_ancestors.update(c_ids - {source_id})
+                if fname:
+                    for m in re.finditer(rf"(?<![\w.-]){re.escape(fname)}(?![\w.-])", normalized_query):
+                        spreadsheet_scopes.add(source_id)
+                        named_ancestors.update(c_ids - {source_id})
+                        for ext_idx, ext_m in enumerate(workbook_ext_matches):
+                            if m.start() <= ext_m.start() and ext_m.end() <= m.end():
+                                covered_ext_indices.add(ext_idx)
     if linked or displays or downloads:
         if linked_scopes == linked and found_displays == displays and found_downloads == downloads:
             return linked_scopes | display_scopes | download_scopes
+        return set()
+    if has_spreadsheet_name:
+        if spreadsheet_scopes and len(covered_ext_indices) == len(workbook_ext_matches):
+            return spreadsheet_scopes
         return set()
     return named_scopes - named_ancestors or None
 

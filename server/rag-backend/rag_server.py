@@ -29,12 +29,12 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from wiki_inventory import (
-    ATTACHMENT_DOWNLOAD_LINK,
     INVENTORY_SECTION,
     ITEM_ID,
     STORAGE_QUERY,
     boxes_for_query,
     build_retrieval_query,
+    has_explicit_workbook_request,
     in_inventory_scope,
     indexed_inventory_entities,
     inventory_hits,
@@ -1027,8 +1027,8 @@ class HybridIndex:
             sparse_order = [idx for idx in ranked[:pool] if bm25_scores[idx] > 0]
 
         resolved_scope = inventory_scope(query, state.chunks) if scope is None else scope
-        explicit_attachment_link = bool(ATTACHMENT_DOWNLOAD_LINK.search(query))
-        if explicit_attachment_link and resolved_scope is not None and not resolved_scope:
+        explicit_workbook_request = has_explicit_workbook_request(query)
+        if explicit_workbook_request and resolved_scope is not None and not resolved_scope:
             return []
         proto_index = state.protocol_index or build_protocol_index(state.chunks)
         proto_ctx = (
@@ -1066,7 +1066,7 @@ class HybridIndex:
             proto_limit = max(1, top_k // 2)
         protocols = (
             []
-            if explicit_attachment_link
+            if explicit_workbook_request
             else protocol_hits(
                 query,
                 state.chunks,
@@ -1080,7 +1080,7 @@ class HybridIndex:
         if resolved_scope is not None:
             def belongs(index):
                 chunk = state.chunks[index]
-                if explicit_attachment_link:
+                if explicit_workbook_request:
                     return in_inventory_scope(chunk, resolved_scope)
                 return not chunk.get("inventory_scopes") or in_inventory_scope(chunk, resolved_scope)
 

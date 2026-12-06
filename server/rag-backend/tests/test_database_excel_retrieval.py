@@ -310,7 +310,26 @@ class DatabaseExcelRetrievalTests(unittest.TestCase):
                 ev = asyncio.run(run_chat_default(q))
                 self.assertEqual([s["title"] for s in ev["sources"]], [expected_title])
 
-        # 4. Ordinary unscoped searches still find Office Home normally
+        # 4. Bare missing workbook name (alone or paired with a valid workbook) stays unresolved end-to-end
+        for missing_bare in ("Summarize Missing.xlsx", "Summarize Parts.xlsx and Missing.xlsx"):
+            with self.subTest(missing_bare=missing_bare):
+                self.assertEqual(inventory_scope(missing_bare, chunks), set())
+                self.assertEqual(asyncio.run(index.search(missing_bare)), [])
+                self.assertEqual(asyncio.run(run_chat_default(missing_bare))["sources"], [])
+
+        # 5. Bare valid workbook name selects only matching workbook(s) without unrelated Office Home padding
+        bare_hits = asyncio.run(index.search("Summarize Parts.xlsx"))
+        self.assertEqual(
+            {h["title"] for h in bare_hits},
+            {"Printer Records — Parts.xlsx", "Scanner Records — Parts.xlsx"},
+        )
+        bare_chat = asyncio.run(run_chat_default("Summarize Parts.xlsx"))
+        self.assertEqual(
+            {s["title"] for s in bare_chat["sources"]},
+            {"Printer Records — Parts.xlsx", "Scanner Records — Parts.xlsx"},
+        )
+
+        # 6. Ordinary unscoped searches still find Office Home normally
         hits_home = asyncio.run(index.search("shared calendar"))
         self.assertTrue(any(h["title"] == "Office Home" for h in hits_home), hits_home)
 
