@@ -512,8 +512,14 @@ export function createWikiRag(ctx) {
   }
 
   let cfg = WIKI_PAT_REQUESTED ? { serverUrl: wikiPatServer, token: '', provider: 'local', model: '' } : loadConfig();
+  let patUi = null;
   if (WIKI_PAT_REQUESTED) {
-    preparePatFields(cfgToken, cfgRemember, cfgProvider, cfgSaveBtn);
+    patUi = preparePatFields(cfgToken, cfgRemember, cfgProvider, cfgSaveBtn, {
+      onClear: () => {
+        expirePatSession();
+        toast('Wiki PAT cleared from memory');
+      },
+    });
     cfgUrl.readOnly = true;
   }
   let serverModels = {
@@ -726,6 +732,7 @@ export function createWikiRag(ctx) {
     cfgToken.value = WIKI_PAT_REQUESTED ? '' : cfg.token;
     cfgRemember.checked = !!cfg.rememberToken;
     cfgProvider.value = cfg.provider === 'elm' ? 'elm' : 'local';
+    patUi?.update(!!cfg.token);
     updateElmNote();
     syncAllModelSelects();
   }
@@ -857,9 +864,15 @@ export function createWikiRag(ctx) {
     }
   }
 
+  let patEpoch = 0;
+
   function expirePatSession(message = '') {
+    patEpoch += 1;
+    healthRequest += 1;
     clearTimeout(healthTimer);
     cfg.token = '';
+    patUi?.update(false);
+    if (WIKI_PAT_AVAILABLE) cfgSaveBtn.disabled = false;
     patAlert.hidden = !message;
     patAlert.textContent = message;
     settingsPanel.hidden = false;
@@ -1456,6 +1469,7 @@ export function createWikiRag(ctx) {
   settingsToggleBtn.addEventListener('click', () => {
     settingsPanel.hidden = !settingsPanel.hidden;
     if (!settingsPanel.hidden) {
+      patUi?.update(!!cfg.token);
       updateElmNote();
       renderSettingsModelSelect();
     }
@@ -1513,23 +1527,45 @@ export function createWikiRag(ctx) {
         toast('Lab Wiki RAG settings updated');
         return;
       }
+      const prevToken = cfg.token;
+      const hadActiveToken = !!prevToken;
+      if (!hadActiveToken) expirePatSession();
+      const opEpoch = ++patEpoch;
       cfgSaveBtn.disabled = true;
-      expirePatSession();
       setStatus('Verifying wiki PAT…');
       try {
-        cfg.token = await exchangeWikiPat(pat);
+        const verifiedToken = await exchangeWikiPat(pat);
+        if (opEpoch !== patEpoch) return;
+        cfg.token = verifiedToken;
         cfg = { ...cfg, model: chosenModel };
-        if (await checkHealth(false)) {
+        patAlert.hidden = true;
+        patAlert.textContent = '';
+        patUi?.update(true);
+        const healthy = await checkHealth(false);
+        if (opEpoch !== patEpoch) return;
+        if (healthy) {
           settingsPanel.hidden = true;
-          toast('Wiki PAT verified');
+          toast(hadActiveToken ? 'Wiki PAT replaced and verified' : 'Wiki PAT verified');
+        } else if (hadActiveToken && cfg.token === verifiedToken) {
+          cfg.token = prevToken;
+          patUi?.update(true);
+          checkHealth(true);
         } else if (cfg.token) {
           expirePatSession();
         }
       } catch (err) {
-        expirePatSession(err.message);
-        toast(err.message, true);
+        if (opEpoch !== patEpoch) return;
+        if (hadActiveToken) {
+          cfg.token = prevToken;
+          patUi?.update(true);
+          checkHealth(true);
+          toast(`Replacement PAT failed: ${err.message} (previous PAT kept)`, true, 5000);
+        } else {
+          expirePatSession(err.message);
+          toast(err.message, true);
+        }
       } finally {
-        cfgSaveBtn.disabled = false;
+        if (opEpoch === patEpoch) cfgSaveBtn.disabled = false;
         syncStreamingUi();
       }
       return;
