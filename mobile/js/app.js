@@ -68,7 +68,9 @@ const STARTER_PROMPTS = [
 document.title = `${APP_NAME} v${APP_VERSION} (Beta)`;
 
 // ---- App State ----
-let cfg = WIKI_PAT_REQUESTED ? { ...loadConfig(null, null), serverUrl: wikiPatServer } : loadConfig();
+let cfg = WIKI_PAT_REQUESTED
+  ? { ...loadConfig(null, null), serverUrl: wikiPatServer, topK: 5 }
+  : loadConfig();
 let store = WIKI_PAT_REQUESTED ? loadSessions(null) : loadSessions();
 const saveConfig = value => { if (!WIKI_PAT_REQUESTED) storeConfig(value); };
 const saveSessions = value => { if (!WIKI_PAT_REQUESTED) storeSessions(value); };
@@ -78,6 +80,7 @@ let serverModels = {
   defaultElm: 'gpt-4o',
   localModels: ['qwen2.5:7b', 'qwen2.5:14b'],
   localAuto: false,
+  healthChecked: false,
   autoComplex: '',
 };
 let inFlight = null; // { abortCtrl, sessId, ui, rawAnswer, sources, model, autoModel }
@@ -165,6 +168,7 @@ function syncViewportHeight() {
   const vv = window.visualViewport;
   const height = vv ? Math.round(vv.height) : window.innerHeight;
   document.documentElement.style.setProperty('--app-height', `${height}px`);
+  syncSidebarInert();
   if (userNearBottom) {
     requestAnimationFrame(() => scrollToBottom(false));
   }
@@ -173,6 +177,7 @@ function syncViewportHeight() {
 function initViewportSync() {
   syncViewportHeight();
   window.visualViewport?.addEventListener('resize', syncViewportHeight);
+  window.visualViewport?.addEventListener('scroll', syncViewportHeight);
   window.addEventListener('resize', syncViewportHeight);
   window.addEventListener('orientationchange', () => setTimeout(syncViewportHeight, 120));
 }
@@ -180,6 +185,11 @@ function initViewportSync() {
 // ---- Helpers ----
 function isDesktopSplit() {
   return window.matchMedia('(min-width: 820px)').matches;
+}
+
+function syncSidebarInert() {
+  if (!sidebar) return;
+  sidebar.inert = !isDesktopSplit() && !sidebar.classList.contains('open');
 }
 
 function activeSession() {
@@ -193,27 +203,36 @@ function activeSession() {
 }
 
 function availableModelSelection(model, provider) {
-  if (model === AUTO_MODEL_VALUE && (provider !== 'local' || !serverModels.localAuto)) return '';
+  if (model === AUTO_MODEL_VALUE) {
+    if (provider !== 'local') return '';
+    if (serverModels.healthChecked && !serverModels.localAuto) return '';
+  }
   return model;
 }
 
-function currentEffectiveModel(provider = cfg.provider, model = cfg.model) {
+function currentEffectiveModel(provider = cfg.provider, model = cfg.model, onCampus = !!cfg.onCampusOnly) {
   const prov = provider === 'elm' ? 'elm' : 'local';
   const desired = availableModelSelection(String(model || '').trim(), prov);
-  if (desired) return desired;
-  if (prov === 'elm') {
-    const opts = buildModelOptions({
-      provider: 'elm',
-      elmModels,
-      defaultElmModel: serverModels.defaultElm,
-      onCampusOnly: !!cfg.onCampusOnly,
-    }).filter(o => o.value !== CUSTOM_MODEL_VALUE);
-    const pick = opts.find(o => o.value === serverModels.defaultElm && !o.disabled)
-      || opts.find(o => !o.disabled)
-      || opts[0];
-    return pick?.value || serverModels.defaultElm;
+  const opts = buildModelOptions({
+    provider: prov,
+    localModels: serverModels.localModels,
+    elmModels,
+    defaultLocalModel: serverModels.defaultLocal,
+    defaultElmModel: serverModels.defaultElm,
+    onCampusOnly: onCampus,
+    localAuto: serverModels.localAuto || (!serverModels.healthChecked && desired === AUTO_MODEL_VALUE),
+    classifyModel: classifyElmModel,
+  }).filter(o => o.value !== CUSTOM_MODEL_VALUE);
+  if (desired) {
+    const matched = opts.find(o => o.value === desired);
+    if (!matched) return desired; // explicit custom model ID validated in validateRagRequest
+    if (!matched.disabled) return matched.value;
   }
-  return serverModels.defaultLocal;
+  const def = prov === 'elm' ? serverModels.defaultElm : serverModels.defaultLocal;
+  const pick = opts.find(o => o.value === def && !o.disabled)
+    || opts.find(o => !o.disabled)
+    || opts[0];
+  return pick?.value || def;
 }
 
 function scrollToBottom(smooth = true) {
@@ -256,11 +275,13 @@ function openMobileSidebar() {
   if (isDesktopSplit()) {
     appShell.classList.remove('sidebar-collapsed');
     btnMenu.setAttribute('aria-expanded', 'true');
+    syncSidebarInert();
     return;
   }
   sidebar.classList.add('open');
   sidebarScrim.hidden = false;
   btnMenu.setAttribute('aria-expanded', 'true');
+  syncSidebarInert();
 }
 
 function closeMobileSidebar() {
@@ -268,12 +289,14 @@ function closeMobileSidebar() {
   sidebar.classList.remove('open');
   sidebarScrim.hidden = true;
   btnMenu.setAttribute('aria-expanded', 'false');
+  syncSidebarInert();
 }
 
 function toggleSidebar() {
   if (isDesktopSplit()) {
     const collapsed = appShell.classList.toggle('sidebar-collapsed');
     btnMenu.setAttribute('aria-expanded', String(!collapsed));
+    syncSidebarInert();
   } else if (sidebar.classList.contains('open')) {
     closeMobileSidebar();
   } else {
@@ -378,7 +401,7 @@ async function checkHealth(quiet = false, poll = false) {
   try {
     const headers = { Authorization: `Bearer ${cfg.token}` };
     const res = await fetch(wikiApiUrl(norm.url, 'health'), { method: 'GET', headers, ...(WIKI_PAT_REQUESTED && { redirect: 'error', cache: 'no-store' }) });
-    if (reqId !== healthRequest) return { ok: false, message: 'Superseded' };
+    if (reqId !== healthRequest) return { ok: false, superseded: true, message: 'Superseded' };
     if (!res.ok) {
       if (WIKI_PAT_REQUESTED && (res.status === 401 || res.status === 403)) {
         const message = patRejectionMessage(res.status);
@@ -394,10 +417,11 @@ async function checkHealth(quiet = false, poll = false) {
       return { ok: false, message: msg };
     }
     const data = await res.json();
-    if (reqId !== healthRequest) return { ok: false, message: 'Superseded' };
+    if (reqId !== healthRequest) return { ok: false, superseded: true, message: 'Superseded' };
     syncAlert.hidden = data?.wiki_sync_login_required !== true;
 
     const latencyMs = Math.round(performance.now() - t0);
+    serverModels.healthChecked = true;
     serverModels.localAuto = data?.local_auto === true;
     serverModels.autoComplex = typeof data?.local_auto_complex_model === 'string' ? data.local_auto_complex_model : '';
     if (typeof data?.default_local_model === 'string' && data.default_local_model.trim()) {
@@ -427,7 +451,7 @@ async function checkHealth(quiet = false, poll = false) {
     if (WIKI_PAT_REQUESTED && !cfg.token) return { ok: false, message: patAlert.textContent };
     return { ok: true, message: `Connected (${chunkText}${reindexing ? ', reindexing in progress' : ''}, ${latencyMs} ms).` };
   } catch {
-    if (reqId !== healthRequest) return { ok: false, message: 'Superseded' };
+    if (reqId !== healthRequest) return { ok: false, superseded: true, message: 'Superseded' };
     setConnectionStatus('Offline', 'Could not reach server — check network', 'err');
     const msg = 'Could not reach the Lab Wiki RAG server. Check the URL, VPN/network, and CORS.';
     if (!quiet) toast(msg, true);
@@ -658,8 +682,9 @@ function createAssistantMessage(existingMsg = null) {
     boxesEl.replaceChildren();
     for (const box of boxes) {
       const slotSet = new Set(box.slots);
+      const titleParts = [box.item, box.location, box.level ? `Level ${box.level}` : ''].filter(Boolean);
       const caption = h('figcaption', { class: 'inv-box-caption' },
-        h('span', { class: 'inv-box-title' }, `${box.item} · ${box.location} · Level ${box.level}`),
+        h('span', { class: 'inv-box-title' }, titleParts.join(' · ')),
         h('span', { class: 'inv-box-meta' },
           box.batch ? `Batch ${box.batch}` : '',
           box.restricted ? h('span', { class: 'inv-box-warn' }, '⚠ Do not use') : null,
@@ -874,11 +899,12 @@ async function sendQuery(rawQuery) {
   const query = String(rawQuery || '').trim();
   if (!query || inFlight) return;
 
-  const check = WIKI_PAT_REQUESTED ? wikiPatRequest(cfg.token, cfg.model, cfg.topK) : validateRagRequest({
+  const effectiveModel = currentEffectiveModel(cfg.provider, cfg.model);
+  const check = WIKI_PAT_REQUESTED ? wikiPatRequest(cfg.token, effectiveModel, cfg.topK) : validateRagRequest({
     serverUrl: cfg.serverUrl,
     token: cfg.token,
     provider: cfg.provider,
-    model: availableModelSelection(cfg.model, cfg.provider),
+    model: effectiveModel,
     elmKey: cfg.elmKey,
     topK: cfg.topK,
     onCampusOnly: !!cfg.onCampusOnly,
@@ -933,6 +959,7 @@ async function sendQuery(rawQuery) {
     provider: check.provider,
     model: check.model,
     top_k: check.topK,
+    on_campus_only: !!cfg.onCampusOnly,
   };
   if (check.provider === 'elm') payload.elm_api_key = cfg.elmKey.trim();
 
@@ -1177,7 +1204,7 @@ function renderSettingsModelSelect(providerOverride = null, modelOverride = null
     defaultLocalModel: serverModels.defaultLocal,
     defaultElmModel: serverModels.defaultElm,
     onCampusOnly: !!cfgOnCampusOnly.checked,
-    localAuto: serverModels.localAuto,
+    localAuto: serverModels.localAuto || (!serverModels.healthChecked && desired === AUTO_MODEL_VALUE),
     classifyModel: classifyElmModel,
   });
 
@@ -1186,20 +1213,28 @@ function renderSettingsModelSelect(providerOverride = null, modelOverride = null
   );
 
   const concrete = opts.filter(o => o.value !== CUSTOM_MODEL_VALUE);
-  if (!desired) {
+  const pickFallback = () => {
     const def = prov === 'elm' ? serverModels.defaultElm : serverModels.defaultLocal;
-    const pick = concrete.find(o => o.value === def && !o.disabled)
+    return concrete.find(o => o.value === def && !o.disabled)
       || concrete.find(o => !o.disabled)
       || concrete[0];
+  };
+  if (!desired) {
+    const pick = pickFallback();
     if (pick) cfgModelSelect.value = pick.value;
     cfgCustomModel.hidden = true;
     cfgCustomModel.value = '';
     updateSettingsModelHint();
     return;
   }
-  const match = concrete.find(o => o.value === desired);
-  if (match) {
-    cfgModelSelect.value = match.value;
+  const exact = concrete.find(o => o.value === desired);
+  if (exact && !exact.disabled) {
+    cfgModelSelect.value = exact.value;
+    cfgCustomModel.hidden = true;
+    cfgCustomModel.value = '';
+  } else if (exact && exact.disabled) {
+    const pick = pickFallback();
+    if (pick) cfgModelSelect.value = pick.value;
     cfgCustomModel.hidden = true;
     cfgCustomModel.value = '';
   } else {
@@ -1234,8 +1269,17 @@ function syncSettingsProviderUi() {
   if (isElm) updateElmKeyHint();
 }
 
+function resetSecretInputs() {
+  for (const btn of $$('.reveal-btn')) {
+    const target = document.getElementById(btn.dataset.target);
+    if (target) target.type = 'password';
+    btn.textContent = 'Show';
+  }
+}
+
 function openSettingsSheet() {
   closeMobileSidebar();
+  resetSecretInputs();
   cfgUrl.value = cfg.serverUrl;
   cfgToken.value = WIKI_PAT_REQUESTED ? '' : cfg.token;
   cfgRememberToken.checked = !!cfg.rememberToken;
@@ -1251,6 +1295,7 @@ function openSettingsSheet() {
 }
 
 function closeSettingsSheet() {
+  resetSecretInputs();
   settingsSheetOverlay.hidden = true;
 }
 
@@ -1266,16 +1311,31 @@ function expirePatSession(message = '') {
 
 async function handlePatSettings() {
   if (!WIKI_PAT_AVAILABLE) return;
-  const pat = cfgToken.value;
+  const chosenModel = cfgModelSelect.value !== CUSTOM_MODEL_VALUE
+    ? cfgModelSelect.value
+    : cfgCustomModel.value.trim();
+  const chosenTopK = normalizeTopK(cfgTopK?.value, cfg.topK || 5);
+  const pat = cfgToken.value.trim();
   cfgToken.value = '';
+  // If a verified PAT is already active and the token field was left blank, update model/topK
+  // preferences without wiping the active session.
+  if (!pat && cfg.token) {
+    cfg = { ...cfg, model: chosenModel, topK: chosenTopK };
+    renderModelPillAndHint();
+    closeSettingsSheet();
+    toast('Settings updated');
+    return;
+  }
   btnSaveSettings.disabled = true;
   expirePatSession();
   showSettingsDiag('Verifying wiki PAT…');
   try {
     cfg.token = await exchangeWikiPat(pat);
+    cfg = { ...cfg, model: chosenModel, topK: chosenTopK };
     const result = await checkHealth(true);
-    if (!result.ok) throw new Error(result.message);
+    if (!result.ok && !result.superseded) throw new Error(result.message);
     syncSendButton();
+    renderModelPillAndHint();
     if (!activeSession().messages.length) renderEmptyState();
     closeSettingsSheet();
     toast('Wiki PAT verified');
@@ -1318,6 +1378,7 @@ async function handleSaveSettings() {
 
   if (cfg.serverUrl !== norm.url || cfg.token !== tokCheck.value) {
     serverModels.localAuto = false;
+    serverModels.healthChecked = false;
   }
 
   cfg = {
@@ -1353,6 +1414,7 @@ async function handleSaveSettings() {
   btnSaveSettings.disabled = false;
   btnSaveSettings.textContent = 'Save & test connection';
 
+  if (ragRes.superseded) return;
   if (ragRes.ok && elmRes.ok) {
     const extra = prov === 'elm' ? ` · ELM key verified (${elmRes.models.length} chat models).` : '';
     showSettingsDiag(`✅ ${ragRes.message}${extra}`, 'ok');
@@ -1480,7 +1542,9 @@ function wireEvents() {
   });
 
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden && cfg.token) {
+    if (document.hidden) {
+      clearTimeout(healthTimer);
+    } else if (cfg.token) {
       checkHealth(true, true);
     }
   });
@@ -1504,6 +1568,7 @@ function init() {
     cfgUrl.parentElement.querySelector('.preset-row').hidden = true;
   }
   wireEvents();
+  syncSidebarInert();
   renderPrivacyBanner();
   renderModelPillAndHint();
   renderChatList();

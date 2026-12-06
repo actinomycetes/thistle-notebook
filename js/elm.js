@@ -11,9 +11,24 @@ const KNOWN_CONTEXT = {
   'meta-llama/Llama-3.3-70B-Instruct': 128000,
 };
 
+export const CAMPUS_ELM_ORGS = new Set([
+  'qwen',
+  'meta-llama',
+  'mistralai',
+  'utter-project',
+  'deepseek-ai',
+  'google',
+  'microsoft',
+]);
+
 export function classify(id) {
-  const low = id.toLowerCase();
-  const local = id.includes('/'); // ELM's University-hosted vLLM models use "org/name" ids
+  const s = String(id || '').trim();
+  const low = s.toLowerCase();
+  const slash = s.indexOf('/');
+  const org = slash > 0 ? low.slice(0, slash) : '';
+  const name = slash > 0 ? low.slice(slash + 1) : low;
+  // ELM's University-hosted vLLM models come from allowlisted open-weight orgs without cloud suffixes.
+  const local = slash > 0 && !!name && CAMPUS_ELM_ORGS.has(org) && !/(?::|-)cloud\b/i.test(name);
   let kind = 'chat';
   if (low.includes('embed')) kind = 'embedding';
   else if (/whisper|transcribe/.test(low)) kind = 'transcription';
