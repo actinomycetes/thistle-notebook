@@ -17,6 +17,7 @@ export const MAX_SESSIONS = 50;
 
 export const CUSTOM_MODEL_VALUE = '__custom__';
 export const AUTO_MODEL_VALUE = 'auto';
+export const DEFAULT_ELM_MODEL = 'Qwen/Qwen3.5-397B-A17B-FP8';
 
 export const CURATED_ELM_MODELS = [
   'Qwen/Qwen3.5-397B-A17B-FP8',
@@ -46,7 +47,15 @@ export const CAMPUS_ELM_ORGS = new Set([
   'deepseek-ai',
   'google',
   'microsoft',
+  'snowflake',
 ]);
+
+export function qwenPriority(id) {
+  const s = String(id || '').trim();
+  if (s === DEFAULT_ELM_MODEL) return 2;
+  if (/^qwen\//i.test(s)) return 1;
+  return 0;
+}
 
 export function isLocalCloudModel(id) {
   return /(?::|-)cloud\b/i.test(String(id || '').trim());
@@ -117,7 +126,7 @@ export function buildModelOptions({
   localModels = [],
   elmModels = [],
   defaultLocalModel = 'qwen2.5:7b',
-  defaultElmModel = 'gpt-4o',
+  defaultElmModel = DEFAULT_ELM_MODEL,
   onCampusOnly = false,
   localAuto = false,
   classifyModel = classifyElmModel,
@@ -132,7 +141,7 @@ export function buildModelOptions({
     const sorted = raw
       .map(id => String(id || '').trim())
       .filter(id => id && !seen.has(id) && seen.add(id))
-      .sort((a, b) => Number(isLocalFn(b)) - Number(isLocalFn(a)));
+      .sort((a, b) => (Number(isLocalFn(b)) - Number(isLocalFn(a))) || (qwenPriority(b) - qwenPriority(a)));
     for (const id of sorted) {
       const local = isLocalFn(id);
       const isDefault = !!defaultElmModel && id === defaultElmModel;
@@ -160,9 +169,11 @@ export function buildModelOptions({
     }
     const raw = [...(Array.isArray(localModels) ? localModels : [])];
     if (defaultLocalModel && !raw.includes(defaultLocalModel)) raw.unshift(defaultLocalModel);
-    for (const id of raw.map(x => String(x || '').trim())) {
-      if (!id || id === AUTO_MODEL_VALUE || seen.has(id)) continue;
-      seen.add(id);
+    const sorted = raw
+      .map(x => String(x || '').trim())
+      .filter(id => id && id !== AUTO_MODEL_VALUE && !seen.has(id) && seen.add(id))
+      .sort((a, b) => Number(isLocalCloudModel(a)) - Number(isLocalCloudModel(b)));
+    for (const id of sorted) {
       const cloud = isLocalCloudModel(id);
       const isDefault = !!defaultLocalModel && id === defaultLocalModel;
       const desc = cloud ? '☁ External cloud' : localModelDescription(id);
@@ -609,7 +620,7 @@ export async function testElmKey(elmKey, fetchFn = globalThis.fetch) {
     const models = (data?.data || [])
       .map(m => classifyElmModel(m?.id))
       .filter(m => m.id && m.kind === 'chat')
-      .sort((a, b) => Number(b.local) - Number(a.local) || a.id.localeCompare(b.id))
+      .sort((a, b) => (Number(b.local) - Number(a.local)) || (qwenPriority(b.id) - qwenPriority(a.id)) || a.id.localeCompare(b.id))
       .map(m => m.id);
     return { ok: true, models, error: '' };
   } catch {

@@ -2,6 +2,7 @@
 // ELM is the ONLY network destination for user data; the page's Content-Security-Policy enforces this.
 
 export const DEFAULT_BASE = 'https://elm.edina.ac.uk/api/v1';
+export const DEFAULT_ELM_MODEL = 'Qwen/Qwen3.5-397B-A17B-FP8';
 
 // Context windows from the ELM help page (Nov 2026); others are estimated in classify().
 const KNOWN_CONTEXT = {
@@ -19,6 +20,7 @@ export const CAMPUS_ELM_ORGS = new Set([
   'deepseek-ai',
   'google',
   'microsoft',
+  'snowflake',
 ]);
 
 export function classify(id) {
@@ -105,7 +107,10 @@ export class ELM {
   async models(refresh = false) {
     if (this._models && !refresh) return this._models;
     const j = await this.req('/models', { method: 'GET' });
-    this._models = (j.data || []).map(m => classify(m.id)).sort((a, b) => (b.local - a.local) || a.id.localeCompare(b.id));
+    const qwenRank = id => (id === DEFAULT_ELM_MODEL ? 2 : (/^qwen\//i.test(id) ? 1 : 0));
+    this._models = (j.data || [])
+      .map(m => classify(m.id))
+      .sort((a, b) => (b.local - a.local) || (qwenRank(b.id) - qwenRank(a.id)) || a.id.localeCompare(b.id));
     return this._models;
   }
   info(id) { return (this._models || []).find(m => m.id === id) || classify(id); }

@@ -9,6 +9,7 @@ import { WIKI_PAT_INSTRUCTION, WIKI_PAT_AVAILABLE, WIKI_PAT_REQUESTED, WIKI_STAT
 import {
   AUTO_MODEL_VALUE,
   CUSTOM_MODEL_VALUE,
+  DEFAULT_ELM_MODEL,
   buildCitationMarkdown,
   buildModelOptions,
   classifyElmModel,
@@ -27,6 +28,7 @@ import {
   normalizeTaggedGemmaModel,
   normalizeTopK,
   parseSseLines,
+  qwenPriority,
   saveConfig as storeConfig,
   saveSessions as storeSessions,
   sessionToHistory,
@@ -77,7 +79,7 @@ const saveSessions = value => { if (!WIKI_PAT_REQUESTED) storeSessions(value); }
 let elmModels = [];
 let serverModels = {
   defaultLocal: 'qwen2.5:7b',
-  defaultElm: 'gpt-4o',
+  defaultElm: DEFAULT_ELM_MODEL,
   localModels: ['qwen2.5:7b', 'qwen2.5:14b'],
   localAuto: false,
   healthChecked: false,
@@ -210,9 +212,28 @@ function availableModelSelection(model, provider) {
   return model;
 }
 
+function pickDefaultOption(concrete, provider) {
+  if (provider === 'elm') {
+    const isLocal = id => !!classifyElmModel(id)?.local;
+    return concrete.find(o => o.value === DEFAULT_ELM_MODEL && !o.disabled)
+      || concrete.find(o => !o.disabled && isLocal(o.value) && qwenPriority(o.value) > 0)
+      || concrete.find(o => o.value === serverModels.defaultElm && !o.disabled && isLocal(o.value))
+      || concrete.find(o => !o.disabled && isLocal(o.value))
+      || concrete.find(o => o.value === serverModels.defaultElm && !o.disabled)
+      || concrete.find(o => !o.disabled)
+      || concrete[0];
+  }
+  return concrete.find(o => o.value === serverModels.defaultLocal && !o.disabled)
+    || concrete.find(o => !o.disabled)
+    || concrete[0];
+}
+
 function currentEffectiveModel(provider = cfg.provider, model = cfg.model, onCampus = !!cfg.onCampusOnly) {
   const prov = provider === 'elm' ? 'elm' : 'local';
   const desired = availableModelSelection(String(model || '').trim(), prov);
+  // Always preserve explicit model selections so validateRagRequest() blocks disallowed models
+  // instead of silently substituting another model.
+  if (desired) return desired;
   const opts = buildModelOptions({
     provider: prov,
     localModels: serverModels.localModels,
@@ -223,16 +244,8 @@ function currentEffectiveModel(provider = cfg.provider, model = cfg.model, onCam
     localAuto: serverModels.localAuto || (!serverModels.healthChecked && desired === AUTO_MODEL_VALUE),
     classifyModel: classifyElmModel,
   }).filter(o => o.value !== CUSTOM_MODEL_VALUE);
-  if (desired) {
-    const matched = opts.find(o => o.value === desired);
-    if (!matched) return desired; // explicit custom model ID validated in validateRagRequest
-    if (!matched.disabled) return matched.value;
-  }
-  const def = prov === 'elm' ? serverModels.defaultElm : serverModels.defaultLocal;
-  const pick = opts.find(o => o.value === def && !o.disabled)
-    || opts.find(o => !o.disabled)
-    || opts[0];
-  return pick?.value || def;
+  const pick = pickDefaultOption(opts, prov);
+  return pick?.value || (prov === 'elm' ? DEFAULT_ELM_MODEL : serverModels.defaultLocal);
 }
 
 function scrollToBottom(smooth = true) {
@@ -1213,14 +1226,8 @@ function renderSettingsModelSelect(providerOverride = null, modelOverride = null
   );
 
   const concrete = opts.filter(o => o.value !== CUSTOM_MODEL_VALUE);
-  const pickFallback = () => {
-    const def = prov === 'elm' ? serverModels.defaultElm : serverModels.defaultLocal;
-    return concrete.find(o => o.value === def && !o.disabled)
-      || concrete.find(o => !o.disabled)
-      || concrete[0];
-  };
   if (!desired) {
-    const pick = pickFallback();
+    const pick = pickDefaultOption(concrete, prov);
     if (pick) cfgModelSelect.value = pick.value;
     cfgCustomModel.hidden = true;
     cfgCustomModel.value = '';
@@ -1232,12 +1239,8 @@ function renderSettingsModelSelect(providerOverride = null, modelOverride = null
     cfgModelSelect.value = exact.value;
     cfgCustomModel.hidden = true;
     cfgCustomModel.value = '';
-  } else if (exact && exact.disabled) {
-    const pick = pickFallback();
-    if (pick) cfgModelSelect.value = pick.value;
-    cfgCustomModel.hidden = true;
-    cfgCustomModel.value = '';
   } else {
+    // Keep explicitly chosen disallowed/custom models visible so validation blocks them cleanly.
     cfgModelSelect.value = CUSTOM_MODEL_VALUE;
     cfgCustomModel.hidden = false;
     cfgCustomModel.value = desired;

@@ -5,6 +5,7 @@ import {
   AUTO_MODEL_VALUE,
   CFG_KEY,
   CUSTOM_MODEL_VALUE,
+  DEFAULT_ELM_MODEL,
   DEFAULT_TOP_K,
   ELM_KEY_STORAGE,
   TOKEN_KEY,
@@ -377,5 +378,30 @@ test('normalizeTaggedGemmaModel handles both gemma4:12b and gemma4:26b case-inse
   assert.equal(
     normalizeTaggedGemmaModel('gemma4:26b', ['qwen2.5:7b'], false),
     '',
+  );
+});
+
+test('ELM defaults to Qwen, classifies Snowflake as campus, and lists local/campus models before paid/cloud', () => {
+  assert.equal(DEFAULT_ELM_MODEL, 'Qwen/Qwen3.5-397B-A17B-FP8');
+  assert.equal(classifyElmModel('Snowflake/snowflake-arctic-embed-l-v2.0').local, true);
+
+  const elmOpts = buildModelOptions({
+    provider: 'elm',
+    elmModels: ['gpt-4o', 'meta-llama/Llama-3.3-70B-Instruct', 'gpt-4o-mini', 'Qwen/Qwen3.5-397B-A17B-FP8'],
+  }).filter(o => o.value !== CUSTOM_MODEL_VALUE);
+  assert.deepEqual(
+    elmOpts.map(o => o.value),
+    ['Qwen/Qwen3.5-397B-A17B-FP8', 'meta-llama/Llama-3.3-70B-Instruct', 'gpt-4o', 'gpt-4o-mini'],
+  );
+  assert.equal(elmOpts[0].isDefault, true);
+
+  const localOpts = buildModelOptions({
+    provider: 'local',
+    localModels: ['deepseek:cloud', 'qwen2.5:7b', 'qwen3:32b-cloud', 'gemma4:12b'],
+    defaultLocalModel: 'qwen2.5:7b',
+  }).filter(o => o.value !== CUSTOM_MODEL_VALUE);
+  assert.deepEqual(
+    localOpts.map(o => o.value),
+    ['qwen2.5:7b', 'gemma4:12b', 'deepseek:cloud', 'qwen3:32b-cloud'],
   );
 });

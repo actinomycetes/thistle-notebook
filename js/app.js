@@ -1,7 +1,7 @@
 // Thistle Notebook controller: notebooks, sources, chat, Studio, notes, and the Thistle Plot / Flow bridge.
 import { APP_VERSION, FILE_EXT } from './version.js';
 import { $, $$, h, esc, uid, toast, saveBlob, saveText, safeName, dateStamp, estTokens, sleep, IS_IOS, fmtBytes } from './util.js';
-import { ELM, DEFAULT_BASE, classify } from './elm.js';
+import { ELM, DEFAULT_BASE, DEFAULT_ELM_MODEL, classify } from './elm.js';
 import * as db from './store.js';
 import { parseFile, ROLES, guessRole, ACCEPT, splitLines, profileTable } from './ingest.js';
 import { chunkSegments, buildContext } from './retrieval.js';
@@ -128,7 +128,8 @@ function renderModelSelect() {
     h('option', { value: m.id, disabled: !allowed(m) }, `${m.local ? '🏛' : '☁'} ${m.id}${m.vision ? ' 👁' : ''}`))));
   grp('On-campus (University-hosted: data stays on campus)', ms.filter(m => m.local));
   grp('OpenAI via ELM (zero data retention)', ms.filter(m => !m.local));
-  const want = [prev, 'Qwen/Qwen3.5-397B-A17B-FP8'].find(id => id && ms.some(m => m.id === id && allowed(m)));
+  const want = [prev, DEFAULT_ELM_MODEL, ms.find(m => m.local && /^qwen\//i.test(m.id) && allowed(m))?.id]
+    .find(id => id && ms.some(m => m.id === id && allowed(m)));
   sel.value = want || ms.find(allowed)?.id || '';
   updateReasonSelect();
   S.rag?.refreshPrivacy?.();

@@ -339,6 +339,8 @@ const LOCAL_MODEL_DESCRIPTIONS = {
   'phi4:14b': 'STEM reasoning · 16K context',
 };
 
+export const DEFAULT_ELM_MODEL = 'Qwen/Qwen3.5-397B-A17B-FP8';
+
 export const CURATED_ELM_MODELS = [
   'Qwen/Qwen3.5-397B-A17B-FP8',
   'mistralai/Mistral-Small-4-119B-2603',
@@ -348,7 +350,7 @@ export const CURATED_ELM_MODELS = [
 ];
 
 const _FALLBACK_CAMPUS_ORGS = new Set([
-  'qwen', 'meta-llama', 'mistralai', 'utter-project', 'deepseek-ai', 'google', 'microsoft',
+  'qwen', 'meta-llama', 'mistralai', 'utter-project', 'deepseek-ai', 'google', 'microsoft', 'snowflake',
 ]);
 
 function _fallbackIsCampusElm(id) {
@@ -356,6 +358,13 @@ function _fallbackIsCampusElm(id) {
   const slash = s.indexOf('/');
   if (slash <= 0 || slash === s.length - 1) return false;
   return _FALLBACK_CAMPUS_ORGS.has(s.slice(0, slash)) && !isLocalCloudModel(s.slice(slash + 1));
+}
+
+function _qwenPriority(id) {
+  const s = String(id || '').trim();
+  if (s === DEFAULT_ELM_MODEL) return 2;
+  if (/^qwen\//i.test(s)) return 1;
+  return 0;
 }
 
 export function formatLocalModelLabel(modelId, defaultLocalModel = '') {
@@ -385,7 +394,7 @@ export function buildModelOptions({
   localModels = [],
   elmModels = [],
   defaultLocalModel = 'qwen2.5:7b',
-  defaultElmModel = 'gpt-4o',
+  defaultElmModel = DEFAULT_ELM_MODEL,
   onCampusOnly = false,
   localAuto = false,
   classifyModel = null,
@@ -400,7 +409,7 @@ export function buildModelOptions({
     const sorted = raw
       .map(id => String(id || '').trim())
       .filter(id => id && !seen.has(id) && seen.add(id))
-      .sort((a, b) => Number(isLocalFn(b)) - Number(isLocalFn(a)));
+      .sort((a, b) => (Number(isLocalFn(b)) - Number(isLocalFn(a))) || (_qwenPriority(b) - _qwenPriority(a)));
     for (const id of sorted) {
       const local = isLocalFn(id);
       options.push({
@@ -413,9 +422,11 @@ export function buildModelOptions({
     if (localAuto) options.push({ value: AUTO_MODEL_VALUE, label: 'Auto · Match model to the question', disabled: false });
     const raw = [...(Array.isArray(localModels) ? localModels : [])];
     if (defaultLocalModel && !raw.includes(defaultLocalModel)) raw.unshift(defaultLocalModel);
-    for (const id of raw.map(x => String(x || '').trim())) {
-      if (!id || id === AUTO_MODEL_VALUE || seen.has(id)) continue;
-      seen.add(id);
+    const sorted = raw
+      .map(x => String(x || '').trim())
+      .filter(id => id && id !== AUTO_MODEL_VALUE && !seen.has(id) && seen.add(id))
+      .sort((a, b) => Number(isLocalCloudModel(a)) - Number(isLocalCloudModel(b)));
+    for (const id of sorted) {
       options.push({
         value: id,
         label: formatLocalModelLabel(id, defaultLocalModel),
@@ -472,7 +483,7 @@ export function createWikiRag(ctx) {
   }
   let serverModels = {
     defaultLocal: 'qwen2.5:7b',
-    defaultElm: 'gpt-4o',
+    defaultElm: DEFAULT_ELM_MODEL,
     localModels: ['qwen2.5:7b', 'qwen2.5:14b'],
     localAuto: false,
     healthChecked: false,
@@ -540,6 +551,25 @@ export function createWikiRag(ctx) {
     return Array.isArray(live) ? live : [];
   }
 
+  function isCampusElmModel(id) {
+    return typeof classifyModel === 'function' ? !!classifyModel(id)?.local : _fallbackIsCampusElm(id);
+  }
+
+  function pickDefaultOption(concrete, provider) {
+    if (provider === 'elm') {
+      return concrete.find(o => o.value === DEFAULT_ELM_MODEL && !o.disabled)
+        || concrete.find(o => !o.disabled && isCampusElmModel(o.value) && _qwenPriority(o.value) > 0)
+        || concrete.find(o => o.value === serverModels.defaultElm && !o.disabled && isCampusElmModel(o.value))
+        || concrete.find(o => !o.disabled && isCampusElmModel(o.value))
+        || concrete.find(o => o.value === serverModels.defaultElm && !o.disabled)
+        || concrete.find(o => !o.disabled)
+        || concrete[0];
+    }
+    return concrete.find(o => o.value === serverModels.defaultLocal && !o.disabled)
+      || concrete.find(o => !o.disabled)
+      || concrete[0];
+  }
+
   function populateSelectEl(selectEl, options, desiredModel, provider) {
     if (!selectEl) return { isCustom: false, selected: '' };
     selectEl.replaceChildren(
@@ -547,14 +577,8 @@ export function createWikiRag(ctx) {
     );
     const trimmed = String(desiredModel || '').trim();
     const concrete = options.filter(o => o.value !== CUSTOM_MODEL_VALUE);
-    const fallbackPick = () => {
-      const def = provider === 'elm' ? serverModels.defaultElm : serverModels.defaultLocal;
-      return concrete.find(o => o.value === def && !o.disabled)
-        || concrete.find(o => !o.disabled)
-        || concrete[0];
-    };
     if (!trimmed) {
-      const pick = fallbackPick();
+      const pick = pickDefaultOption(concrete, provider);
       if (pick) selectEl.value = pick.value;
       return { isCustom: false, selected: selectEl.value };
     }
@@ -563,11 +587,7 @@ export function createWikiRag(ctx) {
       selectEl.value = exact.value;
       return { isCustom: false, selected: exact.value };
     }
-    if (exact && exact.disabled) {
-      const pick = fallbackPick();
-      if (pick) selectEl.value = pick.value;
-      return { isCustom: false, selected: selectEl.value };
-    }
+    // Keep explicitly chosen disallowed/custom models visible so validation blocks them cleanly.
     selectEl.value = CUSTOM_MODEL_VALUE;
     return { isCustom: true, selected: trimmed };
   }
@@ -630,6 +650,9 @@ export function createWikiRag(ctx) {
   function currentEffectiveModel(provider = cfg.provider, model = cfg.model) {
     const prov = provider === 'elm' ? 'elm' : 'local';
     const desired = availableModelSelection(String(model || '').trim(), prov);
+    // Always preserve an explicit model selection so validateRagRequest() blocks disallowed models
+    // instead of silently substituting another model behind the user's back.
+    if (desired) return desired;
     const opts = buildModelOptions({
       provider: prov,
       localModels: serverModels.localModels,
@@ -640,16 +663,8 @@ export function createWikiRag(ctx) {
       localAuto: serverModels.localAuto || (!serverModels.healthChecked && desired === AUTO_MODEL_VALUE),
       classifyModel,
     }).filter(o => o.value !== CUSTOM_MODEL_VALUE);
-    if (desired) {
-      const exact = opts.find(o => o.value === desired);
-      if (!exact) return desired;
-      if (!exact.disabled) return exact.value;
-    }
-    const def = prov === 'elm' ? serverModels.defaultElm : serverModels.defaultLocal;
-    const pick = opts.find(o => o.value === def && !o.disabled)
-      || opts.find(o => !o.disabled)
-      || opts[0];
-    return pick?.value || def;
+    const pick = pickDefaultOption(opts, prov);
+    return pick?.value || (prov === 'elm' ? DEFAULT_ELM_MODEL : serverModels.defaultLocal);
   }
 
   function syncAllModelSelects() {
