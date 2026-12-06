@@ -393,11 +393,34 @@ def parse_and_chunk_markdown(
         if not section_text:
             continue
         raw_blocks = [b.strip() for b in re.split(r"\n{2,}", section_text) if b.strip()]
+        is_inventory_section = section.startswith(INVENTORY_SECTION)
         blocks: list[str] = []
         for blk in raw_blocks:
-            if section.startswith(INVENTORY_SECTION):
+            if is_inventory_section:
                 if len(blk) <= max_chars:
                     blocks.append(blk)
+                else:
+                    # Keep complete Item lines intact rather than silently dropping oversized inventory blocks.
+                    cur = ""
+                    for row in blk.splitlines():
+                        row = row.strip()
+                        if not row:
+                            continue
+                        if len(row) > max_chars:
+                            if cur:
+                                blocks.append(cur)
+                                cur = ""
+                            blocks.extend(_split_long_block(row, max_chars))
+                            continue
+                        cand = f"{cur}\n{row}" if cur else row
+                        if len(cand) <= max_chars:
+                            cur = cand
+                        else:
+                            if cur:
+                                blocks.append(cur)
+                            cur = row
+                    if cur:
+                        blocks.append(cur)
             else:
                 blocks.extend(_split_long_block(blk, max_chars))
 
@@ -416,7 +439,7 @@ def parse_and_chunk_markdown(
                         "text": f"# {title} — {section}\n{buf}",
                     }
                 )
-                tail = buf[-safe_overlap:].lstrip() if safe_overlap > 0 else ""
+                tail = "" if is_inventory_section else (buf[-safe_overlap:].lstrip() if safe_overlap > 0 else "")
                 if tail and len(tail) + 2 + len(blk) <= max_chars:
                     buf = f"{tail}\n\n{blk}"
                 else:
@@ -1007,6 +1030,7 @@ class HybridIndex:
         n = len(state.chunks)
         result_limit = n if exhaustive else top_k
         pool = n if exhaustive else min(n, max(top_k * 4, 24))
+        dense_scores = None
         dense_order: list[int] = []
         sparse_order: list[int] = []
         bm25_scores = None
@@ -1020,8 +1044,8 @@ class HybridIndex:
                     raise RuntimeError(
                         f"Embedding dimension mismatch (index={emb_matrix.shape[1]}, query={q_vec.shape[0]}); run POST /api/reindex."
                     )
-                scores = emb_matrix @ q_vec
-                dense_order = [int(i) for i in np.argsort(scores)[::-1][:pool]]
+                dense_scores = emb_matrix @ q_vec
+                dense_order = [int(i) for i in np.argsort(dense_scores)[::-1][:pool]]
             else:
                 q_vec = q_embs[0]
                 index_dim = _embedding_dim(state.embeddings)
@@ -1029,17 +1053,31 @@ class HybridIndex:
                     raise RuntimeError(
                         f"Embedding dimension mismatch (index={index_dim}, query={len(q_vec)}); run POST /api/reindex."
                     )
-                scored = [
-                    (idx, sum(a * b for a, b in zip(row, q_vec)))
-                    for idx, row in enumerate(state.embeddings)
-                ]
-                dense_order = [idx for idx, _ in sorted(scored, key=lambda kv: kv[1], reverse=True)[:pool]]
+                dense_scores = [sum(a * b for a, b in zip(row, q_vec)) for row in state.embeddings]
+                dense_order = sorted(range(n), key=lambda idx: dense_scores[idx], reverse=True)[:pool]
 
         if state.bm25 is not None:
             q_tokens = tokenize_for_bm25(query)
             bm25_scores = state.bm25.get_scores(q_tokens)
             ranked = sorted(range(n), key=lambda idx: bm25_scores[idx], reverse=True)
             sparse_order = [idx for idx in ranked[:pool] if bm25_scores[idx] > 0]
+
+        def _scoped_rankings(allowed_indices: list[int]) -> tuple[list[int], list[int]]:
+            scoped_dense = (
+                sorted(allowed_indices, key=lambda idx: float(dense_scores[idx]), reverse=True)[:pool]
+                if dense_scores is not None
+                else []
+            )
+            scoped_sparse = (
+                [
+                    idx
+                    for idx in sorted(allowed_indices, key=lambda idx: bm25_scores[idx], reverse=True)[:pool]
+                    if bm25_scores[idx] > 0
+                ]
+                if bm25_scores is not None
+                else []
+            )
+            return scoped_dense, scoped_sparse
 
         resolved_scope = inventory_scope(query, state.chunks) if scope is None else scope
         explicit_workbook_request = has_explicit_workbook_request(query)
@@ -1055,15 +1093,14 @@ class HybridIndex:
                 i for i in inventory_hits(query, state.chunks, bm25_scores, result_limit, scope=wb_scope)
                 if wb_belongs(i)
             ]
-            dense_wb = [i for i in dense_order if wb_belongs(i)]
-            sparse_wb = [i for i in sparse_order if wb_belongs(i)]
             fallback_wb = [i for i in range(n) if wb_belongs(i)]
+            dense_wb, sparse_wb = _scoped_rankings(fallback_wb)
             general_wb = (
                 fuse_rrf_rankings(dense_wb, sparse_wb, top_k=result_limit)
                 if dense_wb or sparse_wb
                 else fallback_wb[:result_limit]
             )
-            candidates = [*inventory, *general_wb, *(fallback_wb if exhaustive else ())]
+            candidates = [*inventory, *general_wb, *fallback_wb]
             top_indices = list(dict.fromkeys(candidates))[:result_limit]
             return [state.chunks[i] for i in top_indices]
 
@@ -1111,16 +1148,13 @@ class HybridIndex:
             protocol_index=proto_index,
             context=proto_ctx,
         )
+        allowed_indices: list[int] | None = None
         if resolved_scope is not None:
             def belongs(index):
                 chunk = state.chunks[index]
                 return not chunk.get("inventory_scopes") or in_inventory_scope(chunk, resolved_scope)
 
-            dense_order = [i for i in dense_order if belongs(i)]
-            sparse_order = [i for i in sparse_order if belongs(i)]
-            fallback = (i for i in range(n) if belongs(i))
-        else:
-            fallback = iter(range(n))
+            allowed_indices = [i for i in range(n) if belongs(i)]
         if proto_ctx.scope:
             def proto_belongs(index):
                 return index in proto_index.protocol_chunks and _in_protocol_scope(
@@ -1130,9 +1164,14 @@ class HybridIndex:
                 )
 
             inventory = [i for i in inventory if proto_belongs(i)]
-            dense_order = [i for i in dense_order if proto_belongs(i)]
-            sparse_order = [i for i in sparse_order if proto_belongs(i)]
-            fallback = (i for i in fallback if proto_belongs(i))
+            base_indices = range(n) if allowed_indices is None else allowed_indices
+            allowed_indices = [i for i in base_indices if proto_belongs(i)]
+
+        if allowed_indices is not None:
+            dense_order, sparse_order = _scoped_rankings(allowed_indices)
+            fallback = iter(allowed_indices)
+        else:
+            fallback = iter(range(n))
         general = (fuse_rrf_rankings(dense_order, sparse_order, top_k=result_limit)
                    if dense_order or sparse_order else list(islice(fallback, result_limit)))
         if proto_ctx.mode == "solution_prep" and not proto_ctx.include_safety and proto_index.safety_chunks:
