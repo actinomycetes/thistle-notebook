@@ -219,6 +219,11 @@ async function checkProductionFrontend(browser, origin, mobile, owner = true) {
       }
     });
     const page = await context.newPage();
+    const waitForModelRefresh = pat => page.waitForResponse(response =>
+      new URL(response.url()).pathname === `${apiPrefix}/models`
+      && response.request().headers().authorization === `Bearer ${pat}`
+      && response.ok()
+    ).then(response => response.finished());
     const controls = mobile
       ? { settings: '#btnTopSettings', openSettings: '#btnTopSettings', token: '#cfgToken', verify: '#btnSaveSettings', input: '#chatInput', send: '#btnSend' }
       : { settings: '#btnWikiRag', openSettings: '#wikiRagSettingsToggle', token: '#ragCfgToken', verify: '#ragCfgSave', input: '#wikiRagInput', send: '#wikiRagSubmit' };
@@ -229,8 +234,10 @@ async function checkProductionFrontend(browser, origin, mobile, owner = true) {
     const clearBtn = page.locator('.pat-clear-btn');
     assert.equal(await statusRow.getAttribute('data-pat-status'), 'inactive');
     assert.equal(await clearBtn.isVisible(), false);
+    const initialRefresh = waitForModelRefresh(expectedPat);
     await page.fill(controls.token, 'synthetic-owner-pat');
     await page.click(controls.verify);
+    await initialRefresh;
     await page.waitForFunction(selector => !document.querySelector(selector).disabled, controls.input);
     const syncAlert = page.getByText(/Wiki updates are paused/);
     await syncAlert.waitFor({ state: 'visible' });
@@ -244,30 +251,38 @@ async function checkProductionFrontend(browser, origin, mobile, owner = true) {
     await page.click(controls.openSettings);
     assert.equal(await statusRow.getAttribute('data-pat-status'), 'active');
     assert.equal(await clearBtn.isVisible(), true);
+    const rejectedRefresh = waitForModelRefresh(expectedPat);
     await page.fill(controls.token, 'synthetic-wrong-replacement');
     await page.click(controls.verify);
+    await rejectedRefresh;
     await page.waitForFunction(selector => !document.querySelector(selector).disabled, controls.verify);
     assert.equal(await statusRow.getAttribute('data-pat-status'), 'active');
     assert.equal(await page.locator(controls.input).isDisabled(), false);
 
     assert.equal(await page.getByText('Owner fixture answer', { exact: true }).count(), 1);
     const healthFailed = page.waitForResponse(res => res.url().endsWith(`${apiPrefix}/health`) && res.status() === 503);
+    const rollbackRefresh = waitForModelRefresh(expectedPat);
     await page.fill(controls.token, 'synthetic-health-failure-pat');
     await page.click(controls.verify);
     await healthFailed;
+    await rollbackRefresh;
     await page.waitForFunction(selector => !document.querySelector(selector).disabled, controls.verify);
     assert.equal(await page.getByText('Owner fixture answer', { exact: true }).count(), 1);
     assert.equal(await statusRow.getAttribute('data-pat-status'), 'active');
 
     expectedPat = 'synthetic-rotated-pat';
+    const rotatedRefresh = waitForModelRefresh(expectedPat);
     await page.fill(controls.token, expectedPat);
     await page.click(controls.verify);
+    await rotatedRefresh;
     await page.locator(controls.verify).waitFor({ state: 'hidden' });
     assert.equal(await page.getByText('Owner fixture answer', { exact: true }).count(), 1);
     await page.click(controls.openSettings);
     expectedPat = 'synthetic-other-account-pat';
+    const switchedRefresh = waitForModelRefresh(expectedPat);
     await page.fill(controls.token, expectedPat);
     await page.click(controls.verify);
+    await switchedRefresh;
     await page.locator(controls.verify).waitFor({ state: 'hidden' });
     assert.equal(await page.getByText('Owner fixture answer', { exact: true }).count(), 0);
     await page.click(controls.openSettings);
@@ -292,8 +307,10 @@ async function checkProductionFrontend(browser, origin, mobile, owner = true) {
 
     // Re-verify active PAT, then Clear PAT during an in-flight replacement that later SUCCEEDS
     expectedPat = 'synthetic-owner-pat';
+    const reverifiedRefresh = waitForModelRefresh(expectedPat);
     await page.fill(controls.token, 'synthetic-owner-pat');
     await page.click(controls.verify);
+    await reverifiedRefresh;
     await page.waitForFunction(selector => !document.querySelector(selector).disabled, controls.input);
     await page.click(controls.openSettings);
     expectedPat = 'synthetic-slow-ok-pat';
@@ -315,8 +332,10 @@ async function checkProductionFrontend(browser, origin, mobile, owner = true) {
 
     // Verify again, then exercise server-side 401 revocation and renewal
     expectedPat = 'synthetic-owner-pat';
+    const preRevocationRefresh = waitForModelRefresh(expectedPat);
     await page.fill(controls.token, 'synthetic-owner-pat');
     await page.click(controls.verify);
+    await preRevocationRefresh;
     await page.waitForFunction(selector => !document.querySelector(selector).disabled, controls.input);
     revoke = true;
     await page.fill(controls.input, 'Check the fixture again');
@@ -331,8 +350,10 @@ async function checkProductionFrontend(browser, origin, mobile, owner = true) {
     revoke = false;
     crawlerLoginRequired = false;
     expectedPat = 'synthetic-renewed-pat';
+    const renewedRefresh = waitForModelRefresh(expectedPat);
     await page.fill(controls.token, expectedPat);
     await page.click(controls.verify);
+    await renewedRefresh;
     await page.waitForFunction(selector => !document.querySelector(selector).disabled, controls.input);
     await renewal.waitFor({ state: 'hidden' });
     await syncAlert.waitFor({ state: 'hidden' });
