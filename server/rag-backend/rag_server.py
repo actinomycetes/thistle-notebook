@@ -31,6 +31,8 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from wiki_inventory import (
     INVENTORY_SECTION,
+    ITEM_ID,
+    STORAGE_QUERY,
     boxes_for_query,
     build_retrieval_query,
     in_inventory_scope,
@@ -41,6 +43,15 @@ from wiki_inventory import (
     resolve_inventory_context,
 )
 from wiki_owner import WIKI_ORIGIN, open_owner_wiki, require_owner_enabled
+from wiki_protocols import (
+    ProtocolContext,
+    ProtocolIndex,
+    SOLUTION_PREP_QUERY,
+    _in_protocol_scope,
+    build_protocol_index,
+    protocol_hits,
+    resolve_protocol_context,
+)
 from wiki_sync_status import crawler_login_marker
 
 try:
@@ -167,7 +178,8 @@ Answer the researcher's question strictly using the Lab Wiki excerpts provided b
 - For storage and orders, use inventory rows as evidence and cite the worksheet or page containing them. A storage entry alone does not establish experimental use or performance.
 - When citing a cell line, plasmid, or strain database entry, include all relevant recorded fields from that row (such as ID, name, description/modifications, selection/medium, date/passage, storage locations, and notes/restrictions), not only the location codes.
 - Keep batches and their recorded dates separate and preserve explicit restrictions on use.
-- Use the conversation history to resolve follow-up questions (such as continuing a stock database lookup). If a follow-up request is still ambiguous, ask a brief clarifying question rather than guessing from an unrelated document.
+- When asked to prepare stock or working solutions for multiple chemicals or for reagents from a previously discussed protocol, provide the preparation details (solvent, stock concentration, dilution/working concentration, and storage) for every referenced chemical found in the excerpts, and explicitly state if any chemical is not covered in the provided excerpts.
+- Use the conversation history to resolve follow-up questions (such as continuing a stock database lookup or protocol/solution preparation). If a follow-up request is still ambiguous, ask a brief clarifying question rather than guessing from an unrelated document.
 - If the provided excerpts do not contain the answer, state clearly that it was not found in the indexed Lab Wiki rather than guessing.
 
 Lab Wiki excerpts:
@@ -417,8 +429,11 @@ def parse_and_chunk_markdown(
                     "text": f"# {title} — {section}\n{buf}",
                 }
             )
-    relationship = {key: meta[key] for key in ("parent_id", "inventory_scopes", "ancestor_ids", "attachment_version")
-                    if meta.get(key)}
+    relationship = {
+        key: meta[key]
+        for key in ("parent_id", "inventory_scopes", "protocol_scopes", "ancestor_ids", "attachment_version")
+        if meta.get(key)
+    }
     if source_id:
         for chunk in chunks:
             chunk.update(relationship, source_id=source_id)
@@ -523,10 +538,13 @@ class IndexState:
     embedding_dim: int = 0
     from_disk: bool = False
     inventory_entities: frozenset[str] | None = None
+    protocol_index: ProtocolIndex | None = None
 
     def __post_init__(self) -> None:
         if self.inventory_entities is None:
             object.__setattr__(self, "inventory_entities", indexed_inventory_entities(self.chunks))
+        if self.protocol_index is None:
+            object.__setattr__(self, "protocol_index", build_protocol_index(self.chunks))
 
 
 def _chunk_text_hash(text: str) -> str:
@@ -954,6 +972,16 @@ class HybridIndex:
             indexed_entities=state.inventory_entities,
         )
 
+    def resolve_protocol(self, query, history=(), *, inventory_scope=None):
+        state = self._state
+        return resolve_protocol_context(
+            query,
+            history,
+            state.chunks,
+            protocol_index=state.protocol_index,
+            inventory_scope=inventory_scope,
+        )
+
     def inventory_boxes(self, query, *, scope=None):
         return boxes_for_query(query, self._state.chunks, scope=scope)
 
@@ -965,6 +993,8 @@ class HybridIndex:
         *,
         scope: set[str] | None = None,
         snapshot: IndexState | None = None,
+        protocol_context: ProtocolContext | None = None,
+        exhaustive: bool = False,
     ) -> list[dict[str, str]]:
         # Snapshot immutable state BEFORE any await so concurrent reindexing cannot desync indices
         state = self._state if snapshot is None else snapshot
@@ -972,7 +1002,8 @@ class HybridIndex:
             return []
 
         n = len(state.chunks)
-        pool = min(n, max(top_k * 4, 24))
+        result_limit = n if exhaustive else top_k
+        pool = n if exhaustive else min(n, max(top_k * 4, 24))
         dense_order: list[int] = []
         sparse_order: list[int] = []
         bm25_scores = None
@@ -1008,7 +1039,51 @@ class HybridIndex:
             sparse_order = [idx for idx in ranked[:pool] if bm25_scores[idx] > 0]
 
         resolved_scope = inventory_scope(query, state.chunks) if scope is None else scope
-        inventory = inventory_hits(query, state.chunks, bm25_scores, max(1, top_k // 2), scope=resolved_scope)
+        proto_index = state.protocol_index or build_protocol_index(state.chunks)
+        proto_ctx = (
+            protocol_context
+            if protocol_context is not None
+            else resolve_protocol_context(
+                query,
+                (),
+                state.chunks,
+                protocol_index=proto_index,
+                inventory_scope=resolved_scope,
+            )
+        )
+
+        # Suppress accidental inventory reservation (e.g. "prepare a 10 mM stock of Reagent-X")
+        # when the query is a solution-preparation request without explicit storage/database/ID cues.
+        skip_inventory = (
+            proto_ctx.mode == "solution_prep"
+            and not resolved_scope
+            and not ITEM_ID.search(query)
+            and not STORAGE_QUERY.search(query)
+            and not re.search(r"\b(?:databases?|inventory|purchased|order\s+requests?|freezer|box(?:es)?|rack|slots?|vials?)\b", query, re.I)
+        )
+        inventory_limit = max(1, top_k // 2)
+        inventory = (
+            []
+            if skip_inventory
+            else inventory_hits(query, state.chunks, bm25_scores, n if exhaustive else inventory_limit, scope=resolved_scope)
+        )
+
+        if proto_ctx.scope:
+            proto_limit = top_k
+        elif proto_ctx.mode == "solution_prep":
+            proto_limit = min(top_k, max(2, (top_k * 2) // 3))
+        else:
+            proto_limit = max(1, top_k // 2)
+        protocols = protocol_hits(
+            query,
+            state.chunks,
+            bm25_scores,
+            dense_order,
+            n if exhaustive else proto_limit,
+            protocol_index=proto_index,
+            context=proto_ctx,
+        )
+
         if resolved_scope is not None:
             def belongs(index):
                 chunk = state.chunks[index]
@@ -1019,9 +1094,31 @@ class HybridIndex:
             fallback = (i for i in range(n) if belongs(i))
         else:
             fallback = iter(range(n))
-        general = (fuse_rrf_rankings(dense_order, sparse_order, top_k=top_k)
-                   if dense_order or sparse_order else list(islice(fallback, top_k)))
-        top_indices = list(dict.fromkeys([*inventory, *general]))[:top_k]
+        if proto_ctx.scope:
+            def proto_belongs(index):
+                return index in proto_index.protocol_chunks and _in_protocol_scope(
+                    state.chunks[index],
+                    proto_ctx.scope,
+                    eligible_ids=proto_index.chunk_eligible_ids.get(index),
+                )
+
+            inventory = [i for i in inventory if proto_belongs(i)]
+            dense_order = [i for i in dense_order if proto_belongs(i)]
+            sparse_order = [i for i in sparse_order if proto_belongs(i)]
+            fallback = (i for i in fallback if proto_belongs(i))
+        general = (fuse_rrf_rankings(dense_order, sparse_order, top_k=result_limit)
+                   if dense_order or sparse_order else list(islice(fallback, result_limit)))
+        if proto_ctx.mode == "solution_prep" and not proto_ctx.include_safety and proto_index.safety_chunks:
+            general = [i for i in general if i not in proto_index.safety_chunks] + [
+                i for i in general if i in proto_index.safety_chunks
+            ]
+        # Retain the normal reservations while making additional matches available
+        # to callers that must filter ranked candidates by live access.
+        candidates = [
+            *inventory[:inventory_limit], *protocols[:proto_limit], *general,
+            *inventory[inventory_limit:], *protocols[proto_limit:],
+        ]
+        top_indices = list(dict.fromkeys(candidates))[:result_limit]
         return [state.chunks[i] for i in top_indices]
 
 
@@ -1365,11 +1462,32 @@ def chat_response(req: ChatRequest, authorized=None) -> StreamingResponse:
                 hits, boxes = authorized
             else:
                 retrieval_query, resolved_scope = rag_index.resolve_inventory(req.query, req.history)
+                # If the user explicitly switches from an earlier inventory turn to a fresh solution-prep question
+                # (e.g. "How do I prepare a 10 mM stock of Reagent-X?") without naming/linking an inventory database,
+                # do not let the inherited inventory scope override solution preparation.
+                if (
+                    resolved_scope
+                    and SOLUTION_PREP_QUERY.search(req.query)
+                    and not ITEM_ID.search(req.query)
+                    and not STORAGE_QUERY.search(req.query)
+                    and inventory_scope(req.query, rag_index._state.chunks) is None
+                ):
+                    resolved_scope = None
+                    retrieval_query = req.query
+                protocol_ctx = rag_index.resolve_protocol(
+                    req.query,
+                    req.history,
+                    inventory_scope=resolved_scope,
+                )
+                if protocol_ctx.mode is not None:
+                    retrieval_query = protocol_ctx.retrieval_query
                 boxes = rag_index.inventory_boxes(req.query, scope=resolved_scope)
+                search_kwargs: dict[str, Any] = {}
                 if resolved_scope is not None:
-                    hits = await rag_index.search(retrieval_query, top_k=req.top_k, scope=resolved_scope)
-                else:
-                    hits = await rag_index.search(retrieval_query, top_k=req.top_k)
+                    search_kwargs["scope"] = resolved_scope
+                if protocol_ctx.mode is not None:
+                    search_kwargs["protocol_context"] = protocol_ctx
+                hits = await rag_index.search(retrieval_query, top_k=req.top_k, **search_kwargs)
             sources = [
                 {
                     "title": c.get("title", "Wiki Page"),
@@ -1467,7 +1585,7 @@ async def owner_evidence(req, access):
 
     state = rag_index._state
     scope = inventory_scope(req.query, state.chunks)
-    ranked = await rag_index.search(req.query, top_k=req.top_k * 4, scope=scope, snapshot=state)
+    ranked = await rag_index.search(req.query, top_k=req.top_k, scope=scope, snapshot=state, exhaustive=True)
     locations = list(matching_location_chunks(req.query, state.chunks, scope=scope))
     verified_page_text = {}
 
@@ -1501,16 +1619,28 @@ async def owner_evidence(req, access):
             verified_page_text[source_id] = {match["text"] for match in parse_and_chunk_markdown(rendered)}
         return chunk["text"] in verified_page_text[source_id]
 
-    candidates = {id(chunk): chunk for chunk in [*ranked, *locations]}
-    decisions = await asyncio.gather(*(readable(chunk) for chunk in candidates.values()), return_exceptions=True)
-    authorized_ids = set()
-    for candidate, allowed in zip(candidates, decisions):
-        if isinstance(allowed, Exception):
-            raise allowed
-        if allowed is True:
-            authorized_ids.add(candidate)
-    hits = [chunk for chunk in ranked if id(chunk) in authorized_ids][:req.top_k]
-    verified_locations = [chunk for chunk in locations if id(chunk) in authorized_ids]
+    verified = {}
+
+    async def verify_batch(batch):
+        pending = {id(chunk): chunk for chunk in batch if id(chunk) not in verified}
+        decisions = await asyncio.gather(*(readable(chunk) for chunk in pending.values()), return_exceptions=True)
+        for candidate, allowed in zip(pending, decisions):
+            if isinstance(allowed, Exception):
+                raise allowed
+            verified[candidate] = allowed is True
+        return [chunk for chunk in batch if verified[id(chunk)]]
+
+    hits = []
+    batch_size = 6
+    for start in range(0, len(ranked), batch_size):
+        hits.extend(await verify_batch(ranked[start:start + batch_size]))
+        if len(hits) >= req.top_k:
+            break
+
+    verified_locations = []
+    for start in range(0, len(locations), batch_size):
+        verified_locations.extend(await verify_batch(locations[start:start + batch_size]))
+    hits = hits[:req.top_k]
     return hits, boxes_for_query(req.query, verified_locations, scope=scope)
 
 

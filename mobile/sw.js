@@ -16,6 +16,9 @@ const SHELL_ASSETS = [
   './js/version.js',
   './manifest.webmanifest',
   './icons/icon.svg',
+  './icons/apple-touch-icon.png',
+  './icons/icon-192.png',
+  './icons/icon-512.png',
 ];
 
 function shellUrls() {

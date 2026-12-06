@@ -2,7 +2,7 @@
 
 from contextlib import ExitStack
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import httpx
 
@@ -135,6 +135,34 @@ class OwnerAccessTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Samples.xlsx", response.text)
         self.assertNotIn("inventory_boxes", response.text)
         self.assertEqual(len(self.model_messages), 1)
+
+    async def test_search_continues_until_enough_ranked_candidates_are_readable(self):
+        chunks = []
+        for i in range(1, 37):
+            source_id = str(300 + i)
+            title = f"Office Guide {i}"
+            body = "<h2>Notes</h2><p>Printer setup instructions.</p>"
+            self.pages[source_id] = {"title": title, "body": {"view": {"value": body}}}
+            chunks.extend(rag.parse_and_chunk_markdown(
+                render_page_markdown(title, source_id, f"{wiki_owner.WIKI_ORIGIN}/pages/{source_id}", body)
+            ))
+        sparse = Mock()
+        sparse.get_scores.return_value = [1.0] * len(chunks)
+        with patch.object(rag.rag_index, "_state", rag.IndexState(chunks, None, sparse)):
+            for readable, top_k in ((5, 1), (29, 1), (29, 2)):
+                with self.subTest(readable=readable, top_k=top_k):
+                    self.denied = {str(300 + i) for i in range(1, 37) if i != readable}
+                    self.wiki_requests.clear()
+                    response = await self.chat(query="Printer setup", top_k=top_k)
+                    self.assertEqual(response.status_code, 200)
+                    self.assertIn(f"Office Guide {readable}", response.text)
+                    self.assertNotIn("Office Guide 1", response.text)
+                    self.assertNotIn("Office Guide 1", self.model_messages[-1][0]["content"])
+                    self.assertIn(f"Office Guide {readable}", self.model_messages[-1][0]["content"])
+                    if top_k == 1:
+                        self.assertNotIn("/rest/api/content/336", self.wiki_requests)
+                    else:
+                        self.assertIn("/rest/api/content/336", self.wiki_requests)
 
     async def test_changed_version_denied_attachment_and_wrong_parent(self):
         for version, parent, denied in [(4, "100", set()), (3, "101", set()), (3, "100", {"200"})]:

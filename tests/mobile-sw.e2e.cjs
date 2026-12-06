@@ -36,6 +36,26 @@ function startLoopbackServer() {
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
         return res.end('<!doctype html><title>Seed</title>');
       }
+      if (pathname === '/api/health') {
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({
+          status: 'ok',
+          indexed_chunks: 42,
+          reindexing: false,
+          default_local_model: 'qwen2.5:7b',
+          local_auto: true,
+          local_auto_complex_model: 'qwen2.5:14b',
+          default_elm_model: 'gpt-4o',
+        }));
+      }
+      if (pathname === '/api/models') {
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({
+          default_local_model: 'qwen2.5:7b',
+          default_elm_model: 'gpt-4o',
+          local_models: ['qwen2.5:7b', 'qwen2.5:14b'],
+        }));
+      }
       if (pathname === '/api/demo' || pathname === `${PREFIX}api/demo`) {
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
         return res.end(JSON.stringify({ ok: true, endpoint: pathname }));
@@ -111,8 +131,112 @@ function startLoopbackServer() {
       'obsolete thistle-wiki-assist-* cache is deleted on activation');
     ok(!!afterActivate.ownedKey && afterActivate.ownedUrls.includes(`${PREFIX}index.html`)
       && afterActivate.ownedUrls.includes(`${PREFIX}css/mobile.css`)
-      && afterActivate.ownedUrls.includes(`${PREFIX}js/app.js`),
-      'current owned cache holds declared app-shell assets');
+      && afterActivate.ownedUrls.includes(`${PREFIX}js/app.js`)
+      && afterActivate.ownedUrls.includes(`${PREFIX}icons/apple-touch-icon.png`),
+      'current owned cache holds declared app-shell assets including PNG touch icon');
+
+    // 2b. Verify iOS PNG icon, Auto explanation in model menu (not permanent chat banner),
+    //     and collapsible sources placed AFTER the answer (2 visible initially).
+    const uiCheck = await page.evaluate(async () => {
+      const touchLink = document.querySelector('link[rel="apple-touch-icon"]');
+      const touchHref = touchLink ? touchLink.getAttribute('href') : '';
+      const touchRes = touchHref ? await fetch(new URL(touchHref, location.href)) : null;
+      const touchBytes = touchRes && touchRes.ok ? new Uint8Array(await touchRes.arrayBuffer()) : new Uint8Array();
+      const isPng = touchBytes.length > 8 && touchBytes[0] === 0x89 && touchBytes[1] === 0x50
+        && touchBytes[2] === 0x4e && touchBytes[3] === 0x47;
+      const hasAutoBanner = !!document.getElementById('autoHintBar');
+      return { touchHref, isPng, hasAutoBanner };
+    });
+    ok(uiCheck.touchHref === 'icons/apple-touch-icon.png' && uiCheck.isPng,
+      'apple-touch-icon points to a valid PNG Thistle Notebook icon');
+    ok(!uiCheck.hasAutoBanner, 'no permanent Auto hint banner occupies chat/composer space');
+
+    // Seed a saved chat with 5 sources and Auto model enabled, reload, and verify UI layout & controls
+    await page.evaluate(serverOrigin => {
+      localStorage.setItem('tn.wikiRag', JSON.stringify({
+        serverUrl: serverOrigin,
+        rememberToken: true,
+        provider: 'local',
+        model: 'auto',
+        topK: 16,
+      }));
+      localStorage.setItem('tn.wikiRagToken', 'test-token');
+      localStorage.setItem('tn.wikiRagSessions:mobile', JSON.stringify({
+        activeId: 's1',
+        sessions: [{
+          id: 's1',
+          title: 'Protocol test',
+          created: Date.now(),
+          updated: Date.now(),
+          messages: [
+            { id: 'u1', role: 'user', content: 'Show the protocol', t: Date.now() },
+            {
+              id: 'a1',
+              role: 'assistant',
+              content: 'Here is the protocol summary.',
+              model: 'qwen2.5:7b',
+              autoModel: true,
+              sources: [1, 2, 3, 4, 5].map(n => ({
+                title: `Wiki Page ${n}`,
+                section: `Sec ${n}`,
+                url: `https://example.invalid/pages/${n}`,
+              })),
+              t: Date.now(),
+            },
+          ],
+        }],
+      }));
+    }, origin);
+    await page.reload();
+    await page.waitForSelector('.msg.assistant .sources-wrap');
+    // Wait for /api/health to finish so serverModels.localAuto === true
+    await page.waitForFunction(() => document.getElementById('modelPillLabel')?.textContent?.includes('Auto'));
+
+    // Check sources appear AFTER the answer body and show only 2 pills initially
+    const sourcesInitial = await page.evaluate(() => {
+      const card = document.querySelector('.msg.assistant .asst-card');
+      const md = card?.querySelector('.md');
+      const sw = card?.querySelector('.sources-wrap');
+      const afterAnswer = !!(md && sw && (md.compareDocumentPosition(sw) & Node.DOCUMENT_POSITION_FOLLOWING));
+      const pills = sw ? sw.querySelectorAll('.source-pill').length : 0;
+      const moreText = sw?.querySelector('.source-more-btn')?.textContent?.trim() || '';
+      return { afterAnswer, pills, moreText };
+    });
+    ok(sourcesInitial.afterAnswer, 'sources render after the answer body rather than before');
+    ok(sourcesInitial.pills === 2 && sourcesInitial.moreText.includes('+3 more'),
+      'at most 2 sources are shown initially with an expand button');
+
+    // Expand sources -> 5 pills + Show less + Collapse, then collapse back to 2
+    await page.click('.msg.assistant .source-more-btn');
+    const sourcesExpanded = await page.evaluate(() => ({
+      pills: document.querySelectorAll('.msg.assistant .source-pill').length,
+      moreText: document.querySelector('.msg.assistant .source-more-btn')?.textContent?.trim() || '',
+      hasCollapseTop: !!document.querySelector('.msg.assistant .sources-collapse-btn'),
+    }));
+    ok(sourcesExpanded.pills === 5 && sourcesExpanded.moreText.includes('Show less') && sourcesExpanded.hasCollapseTop,
+      'expanding sources reveals all pills plus Show less and Collapse controls');
+
+    await page.click('.msg.assistant .sources-collapse-btn');
+    const sourcesCollapsed = await page.evaluate(() => ({
+      pills: document.querySelectorAll('.msg.assistant .source-pill').length,
+      moreText: document.querySelector('.msg.assistant .source-more-btn')?.textContent?.trim() || '',
+    }));
+    ok(sourcesCollapsed.pills === 2 && sourcesCollapsed.moreText.includes('+3 more'),
+      'collapsing sources returns to 2 pills');
+
+    // Open Model Picker menu and confirm Auto explanation is shown inside the menu & transiently on select
+    await page.click('#btnModelPicker');
+    await page.waitForSelector('#modelOptionList .model-opt');
+    const autoOptSub = await page.evaluate(() => {
+      const opts = [...document.querySelectorAll('#modelOptionList .model-opt')];
+      const autoOpt = opts.find(b => b.textContent.includes('Auto'));
+      return autoOpt?.querySelector('.model-opt-sub')?.textContent?.trim() || '';
+    });
+    ok(autoOptSub.includes('Routine lookups use') && autoOptSub.includes('comparisons and calculations'),
+      'Auto model switching explanation is displayed inside the model select menu');
+    await page.click('#modelOptionList .model-opt');
+    const transientToast = await page.evaluate(() => document.getElementById('toast')?.textContent?.trim() || '');
+    ok(transientToast.includes('Auto:'), 'selecting Auto displays a transient toast explanation');
 
     // 3. Perform same-origin non-shell GET requests from the controlled page and verify they are never cached
     const nonShellCheck = await page.evaluate(async prefix => {
