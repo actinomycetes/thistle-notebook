@@ -136,6 +136,31 @@ except ValueError:
     OLLAMA_NUM_CTX = 16384
 OLLAMA_THINK = _parse_bool_env("OLLAMA_THINK", False)
 
+
+def _parse_optional_float_env(name: str) -> float | None:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return None
+    try:
+        value = float(raw.strip())
+    except ValueError:
+        return None
+    return value if (value == value and value not in (float("inf"), float("-inf"))) else None
+
+
+def _parse_optional_int_env(name: str) -> int | None:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return None
+    try:
+        return int(raw.strip())
+    except ValueError:
+        return None
+
+
+OLLAMA_TEMPERATURE: float | None = _parse_optional_float_env("OLLAMA_TEMPERATURE")
+OLLAMA_SEED: int | None = _parse_optional_int_env("OLLAMA_SEED")
+
 try:
     MAX_CONCURRENT_LOCAL_CHATS = max(1, int(os.getenv("MAX_CONCURRENT_LOCAL_CHATS", "2")))
 except ValueError:
@@ -1210,8 +1235,10 @@ def build_ollama_chat_payload(
     num_ctx: int | None = None,
     think: bool | None = None,
     include_think: bool = True,
+    temperature: float | None = None,
+    seed: int | None = None,
 ) -> dict[str, Any]:
-    """Build an Ollama /api/chat streaming payload with explicit context length and thinking control."""
+    """Build an Ollama /api/chat streaming payload with explicit context length, sampling, and thinking control."""
     payload: dict[str, Any] = {
         "model": model,
         "messages": messages,
@@ -1219,9 +1246,26 @@ def build_ollama_chat_payload(
     }
     if include_think:
         payload["think"] = OLLAMA_THINK if think is None else bool(think)
+    options: dict[str, Any] = {}
     effective_ctx = OLLAMA_NUM_CTX if num_ctx is None else max(0, int(num_ctx))
     if effective_ctx > 0:
-        payload["options"] = {"num_ctx": effective_ctx}
+        options["num_ctx"] = effective_ctx
+    effective_temp = (
+        temperature
+        if temperature is not None
+        else (OLLAMA_TEMPERATURE if OLLAMA_TEMPERATURE is not None else _parse_optional_float_env("OLLAMA_TEMPERATURE"))
+    )
+    if effective_temp is not None:
+        options["temperature"] = float(effective_temp)
+    effective_seed = (
+        seed
+        if seed is not None
+        else (OLLAMA_SEED if OLLAMA_SEED is not None else _parse_optional_int_env("OLLAMA_SEED"))
+    )
+    if effective_seed is not None:
+        options["seed"] = int(effective_seed)
+    if options:
+        payload["options"] = options
     return payload
 
 

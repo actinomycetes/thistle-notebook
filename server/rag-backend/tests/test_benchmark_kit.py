@@ -312,6 +312,142 @@ class UnifiedBenchmarkKitTests(unittest.TestCase):
         self.assertEqual(summary["source_checks"], 1)
         self.assertEqual(summary["planned_source_checks"], 3)
 
+    def test_ollama_sampling_options_sent_on_initial_and_retry_paths(self) -> None:
+        import asyncio
+        import os
+        from unittest.mock import patch
+
+        backend_dir = Path(__file__).resolve().parents[1]
+        if str(backend_dir) not in sys.path:
+            sys.path.insert(0, str(backend_dir))
+        try:
+            import rag_server
+        except ImportError as exc:
+            self.skipTest(f"rag_server dependencies unavailable: {exc}")
+
+        msgs = [{"role": "user", "content": "Where is pSYN-412?"}]
+        expected_opts = {
+            "num_ctx": rag_server.OLLAMA_NUM_CTX,
+            "temperature": 0.2,
+            "seed": 17,
+        }
+
+        with (
+            patch.dict(os.environ, {"OLLAMA_TEMPERATURE": "0.2", "OLLAMA_SEED": "17"}),
+            patch.object(rag_server, "OLLAMA_TEMPERATURE", None),
+            patch.object(rag_server, "OLLAMA_SEED", None),
+        ):
+            initial = rag_server.build_ollama_chat_payload(msgs, "legacy:7b", include_think=True)
+            retry = rag_server.build_ollama_chat_payload(msgs, "legacy:7b", include_think=False)
+            self.assertIn("think", initial)
+            self.assertNotIn("think", retry)
+            self.assertEqual(initial["options"], expected_opts)
+            self.assertEqual(retry["options"], expected_opts)
+
+            # End-to-end _stream_ollama_raw: initial request rejected on 'think', retry succeeds with same options
+            captured: list[dict] = []
+
+            class _FakeStreamResp:
+                def __init__(self, status: int, body: bytes = b"", lines: list[str] | None = None) -> None:
+                    self.status_code = status
+                    self._body = body
+                    self._lines = lines or []
+
+                async def __aenter__(self) -> "_FakeStreamResp":
+                    return self
+
+                async def __aexit__(self, *args) -> None:
+                    return None
+
+                async def aread(self) -> bytes:
+                    return self._body
+
+                async def aiter_lines(self):
+                    for line in self._lines:
+                        yield line
+
+            class _FakeAsyncClient:
+                def __init__(self, *args, **kwargs) -> None:
+                    pass
+
+                async def __aenter__(self) -> "_FakeAsyncClient":
+                    return self
+
+                async def __aexit__(self, *args) -> None:
+                    return None
+
+                def stream(self, _method: str, _url: str, json: dict) -> _FakeStreamResp:
+                    captured.append(json)
+                    if len(captured) == 1:
+                        return _FakeStreamResp(400, b'{"error":"model does not support thinking"}')
+                    return _FakeStreamResp(200, lines=['{"message":{"content":"OK"}}'])
+
+            class _FakeHttpx:
+                AsyncClient = _FakeAsyncClient
+                Timeout = staticmethod(lambda *a, **kw: None)
+
+            async def collect() -> list[str]:
+                return [tok async for tok in rag_server._stream_ollama_raw(msgs, "legacy:7b")]
+
+            with patch.object(rag_server, "httpx", _FakeHttpx):
+                tokens = asyncio.run(collect())
+
+            self.assertEqual(tokens, ["OK"])
+            self.assertEqual(len(captured), 2)
+            self.assertIn("think", captured[0])
+            self.assertNotIn("think", captured[1])
+            self.assertEqual(captured[0]["options"], expected_opts)
+            self.assertEqual(captured[1]["options"], expected_opts)
+
+    def test_wait_until_unloaded_fails_on_timeout_and_http_error(self) -> None:
+        from unittest.mock import patch
+
+        class _FakeHttpError(Exception):
+            pass
+
+        class _FakeResp:
+            def __init__(self, payload: dict) -> None:
+                self._payload = payload
+
+            def raise_for_status(self) -> "_FakeResp":
+                return self
+
+            def json(self) -> dict:
+                return self._payload
+
+        class _FakeClient:
+            def __init__(self, results: list) -> None:
+                self._results = list(results)
+
+            def get(self, _path: str, timeout: float = 10.0):
+                item = self._results.pop(0) if len(self._results) > 1 else self._results[0]
+                if isinstance(item, Exception):
+                    raise item
+                return _FakeResp(item)
+
+        class _FakeHttpxMod:
+            HTTPError = _FakeHttpError
+
+        with patch.object(bench_run, "httpx", _FakeHttpxMod):
+            # 1. Evicted cleanly
+            bench_run.wait_until_unloaded(_FakeClient([{"models": []}]), {"qwen2.5:7b"}, timeout=0.0)
+
+            # 2. Still resident past timeout -> raises RuntimeError
+            with self.assertRaisesRegex(RuntimeError, "Timed out"):
+                bench_run.wait_until_unloaded(
+                    _FakeClient([{"models": [{"name": "qwen2.5:7b"}]}]),
+                    {"qwen2.5:7b"},
+                    timeout=0.0,
+                )
+
+            # 3. /api/ps HTTP error past timeout -> raises RuntimeError
+            with self.assertRaisesRegex(RuntimeError, "/api/ps"):
+                bench_run.wait_until_unloaded(
+                    _FakeClient([_FakeHttpError("connection refused")]),
+                    {"qwen2.5:7b"},
+                    timeout=0.0,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

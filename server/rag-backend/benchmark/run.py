@@ -331,17 +331,34 @@ def unload_model(ollama: httpx.Client, model: str) -> None:
 
 
 def wait_until_unloaded(ollama: httpx.Client, models_to_clear: set[str], timeout: float = 15.0) -> None:
-    """Poll /api/ps until requested chat models have actually been evicted from memory."""
+    """Poll /api/ps until requested chat models have actually been evicted from memory.
+
+    Raises RuntimeError if eviction cannot be confirmed (HTTP error or timeout), so a
+    cold benchmark run is never silently labelled as verified.
+    """
     if not models_to_clear:
         return
-    deadline = perf_counter() + timeout
-    while perf_counter() < deadline:
+    deadline = perf_counter() + max(0.0, float(timeout))
+    last_resident: set[str] = set(models_to_clear)
+    http_error = getattr(httpx, "HTTPError", ())
+    while True:
         try:
             resident = {row.get("name", "") for row in model_status(ollama)}
-        except httpx.HTTPError:
+        except http_error as exc:
+            if perf_counter() >= deadline:
+                raise RuntimeError(
+                    f"Could not confirm Ollama unload via /api/ps for {sorted(models_to_clear)}: {exc}"
+                ) from exc
+            sleep(0.25)
+            continue
+        still_resident = resident & models_to_clear
+        if not still_resident:
             return
-        if resident.isdisjoint(models_to_clear):
-            return
+        last_resident = still_resident
+        if perf_counter() >= deadline:
+            raise RuntimeError(
+                f"Timed out after {timeout:.1f}s waiting for Ollama to unload {sorted(last_resident)} from /api/ps"
+            )
         sleep(0.25)
 
 
@@ -750,17 +767,17 @@ def main(argv: list[str] | None = None) -> int:
 
                 reports: list[dict[str, Any]] = []
                 for model_tag in requested_models:
-                    if not args.keep_resident:
-                        # Unload any non-embedding resident models and wait until evicted from /api/ps
-                        to_clear: set[str] = set()
-                        for resident in model_status(ollama):
-                            rname = resident.get("name", "")
-                            if rname and not is_embedding_model_name(rname, embed_model=EMBED_MODEL):
-                                unload_model(ollama, rname)
-                                to_clear.add(rname)
-                        wait_until_unloaded(ollama, to_clear)
-
                     try:
+                        if not args.keep_resident:
+                            # Unload any non-embedding resident models and wait until evicted from /api/ps
+                            to_clear: set[str] = set()
+                            for resident in model_status(ollama):
+                                rname = resident.get("name", "")
+                                if rname and not is_embedding_model_name(rname, embed_model=EMBED_MODEL):
+                                    unload_model(ollama, rname)
+                                    to_clear.add(rname)
+                            wait_until_unloaded(ollama, to_clear)
+
                         rep = benchmark_single_model(
                             model_tag=model_tag,
                             base_url=base_url,
