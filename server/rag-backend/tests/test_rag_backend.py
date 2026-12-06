@@ -1324,6 +1324,35 @@ class SecurityAndHardeningTests(unittest.TestCase):
         finally:
             wiki_attachments.MAX_ZIP_ENTRIES = prev_limit
 
+    def test_iter_with_keepalive_disconnect_with_full_queue_does_not_deadlock(self) -> None:
+        async def run() -> None:
+            stream_closed = False
+            produced = 0
+            filled = asyncio.Event()
+
+            async def flooding_stream():
+                nonlocal produced, stream_closed
+                try:
+                    for i in range(1000):
+                        produced += 1
+                        if produced >= 258:
+                            filled.set()
+                        yield f"tok-{i}"
+                finally:
+                    stream_closed = True
+
+            agen = rag_server.iter_with_keepalive(flooding_stream(), interval=1.0)
+            first = await agen.__anext__()
+            self.assertEqual(first, "tok-0")
+            # Let the producer fill the bounded queue completely and block on queue.put
+            await asyncio.wait_for(filled.wait(), timeout=2.0)
+            await asyncio.sleep(0.02)
+            # Early consumer disconnect must cancel producer promptly without blocking on queue.put("done")
+            await asyncio.wait_for(agen.aclose(), timeout=1.0)
+            self.assertTrue(stream_closed)
+
+        asyncio.run(run())
+
 
 if __name__ == "__main__":
     unittest.main()

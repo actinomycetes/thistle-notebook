@@ -168,6 +168,27 @@ class OwnerAccessTests(unittest.IsolatedAsyncioTestCase):
                     else:
                         self.assertIn("/rest/api/content/336", self.wiki_requests)
 
+    async def test_search_finds_readable_guide_beyond_48_denied_candidates(self):
+        chunks = []
+        for i in range(1, 50):
+            source_id = str(400 + i)
+            title = f"Office Guide {i}"
+            body = "<h2>Notes</h2><p>Printer setup instructions.</p>"
+            self.pages[source_id] = {"title": title, "body": {"view": {"value": body}}}
+            chunks.extend(rag.parse_and_chunk_markdown(
+                render_page_markdown(title, source_id, f"{wiki_owner.WIKI_ORIGIN}/pages/{source_id}", body)
+            ))
+        sparse = Mock()
+        sparse.get_scores.return_value = [1.0] * len(chunks)
+        with patch.object(rag.rag_index, "_state", rag.IndexState(chunks, None, sparse)):
+            self.denied = {str(400 + i) for i in range(1, 49)}
+            self.wiki_requests.clear()
+            response = await self.chat(query="Printer setup", top_k=1)
+            self.assertEqual(response.status_code, 200)
+            self.assertIn("Office Guide 49", response.text)
+            self.assertNotIn("Office Guide 1", response.text)
+            self.assertIn("Office Guide 49", self.model_messages[-1][0]["content"])
+
     async def test_changed_version_denied_attachment_and_wrong_parent(self):
         for version, parent, denied in [(4, "100", set()), (3, "101", set()), (3, "100", {"200"})]:
             with self.subTest(version=version, parent=parent, denied=denied):

@@ -148,7 +148,7 @@ except ValueError:
     SSE_KEEPALIVE_SECONDS = 15.0
 
 ELM_BASE_URL = os.getenv("ELM_BASE_URL", "https://elm.edina.ac.uk/api/v1").rstrip("/")
-DEFAULT_ELM_MODEL = os.getenv("DEFAULT_ELM_MODEL", "gpt-4o")
+DEFAULT_ELM_MODEL = os.getenv("DEFAULT_ELM_MODEL", "Qwen/Qwen3.5-397B-A17B-FP8")
 
 DEFAULT_ALLOWED_ORIGINS = (
     "https://actinomycetes.github.io,"
@@ -1183,15 +1183,26 @@ async def iter_with_keepalive(
     HTTP stream; closing/cancelling the consumer cleanly cancels the producer and releases resources.
     """
     queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue(maxsize=256)
+    closed = False
 
     async def _produce() -> None:
         try:
             async for token in stream:
+                if closed:
+                    return
                 await queue.put(("token", token))
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
-            await queue.put(("error", exc))
+            if not closed:
+                await queue.put(("error", exc))
+        else:
+            if not closed:
+                await queue.put(("done", None))
         finally:
-            await queue.put(("done", None))
+            aclose = getattr(stream, "aclose", None)
+            if callable(aclose):
+                await aclose()
 
     producer = asyncio.create_task(_produce())
     try:
@@ -1208,6 +1219,7 @@ async def iter_with_keepalive(
             else:
                 break
     finally:
+        closed = True
         if not producer.done():
             producer.cancel()
             await asyncio.gather(producer, return_exceptions=True)
@@ -1633,8 +1645,6 @@ def chat_response(req: ChatRequest, authorized=None) -> StreamingResponse:
     )
 
 
-MAX_OWNER_VERIFY_CANDIDATES = max(12, int(os.getenv("MAX_OWNER_VERIFY_CANDIDATES", "48")))
-MAX_OWNER_VERIFY_LOCATIONS = max(12, int(os.getenv("MAX_OWNER_VERIFY_LOCATIONS", "48")))
 owner_chat_semaphore = asyncio.Semaphore(max(1, int(os.getenv("MAX_CONCURRENT_OWNER_CHATS", "2"))))
 
 
@@ -1731,14 +1741,13 @@ async def owner_evidence(req, access):
 
     hits = []
     batch_size = 6
-    candidate_limit = max(req.top_k * 4, MAX_OWNER_VERIFY_CANDIDATES)
-    for start in range(0, min(len(ranked), candidate_limit), batch_size):
+    for start in range(0, len(ranked), batch_size):
         hits.extend(await verify_batch(ranked[start:start + batch_size]))
         if len(hits) >= req.top_k:
             break
 
     verified_locations = []
-    for start in range(0, min(len(locations), MAX_OWNER_VERIFY_LOCATIONS), batch_size):
+    for start in range(0, len(locations), batch_size):
         verified_locations.extend(await verify_batch(locations[start:start + batch_size]))
     hits = hits[:req.top_k]
     return hits, boxes_for_query(req.query, verified_locations, scope=scope)
