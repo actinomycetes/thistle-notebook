@@ -68,6 +68,7 @@ _load_dotenv_file(resolve_env_file())
 # The extractor reads its worksheet and document limits at import time.
 from wiki_attachments import IMAGE_SUFFIXES, MAX_BYTES, SUPPORTED, extract_sections
 from wiki_inventory import inventory_scopes
+from wiki_protocols import protocol_scopes
 
 WIKI_BASE_URL = os.getenv("WIKI_BASE_URL", "https://www.wiki.ed.ac.uk").rstrip("/")
 WIKI_SPACE_KEY = os.getenv("WIKI_SPACE_KEY", "TAG")
@@ -217,17 +218,28 @@ def render_page_markdown(title: str, page_id: str, url: str, body_html: str) -> 
     return render_markdown(title, page_id, url, linearize_html_tables(body_html))
 
 
-def render_markdown(title: str, page_id: str, url: str, body_md: str, *, parent_id="", scopes=(), ancestor_ids=()) -> str:
+def render_markdown(
+    title: str,
+    page_id: str,
+    url: str,
+    body_md: str,
+    *,
+    parent_id="",
+    scopes=(),
+    ancestor_ids=(),
+    protocol_scopes=(),
+) -> str:
     clean_title = (title or "Untitled").replace('"', "'").replace("\n", " ").strip()
     parent = f'parent_id: "{parent_id}"\n' if parent_id else ""
     inventory = f'inventory_scopes: "{",".join(scopes)}"\n' if scopes else ""
+    protocols = f'protocol_scopes: "{",".join(protocol_scopes)}"\n' if protocol_scopes else ""
     lineage = f'ancestor_ids: "{",".join(ancestor_ids)}"\n' if ancestor_ids else ""
     return (
         "---\n"
         f'title: "{clean_title}"\n'
         f'id: "{page_id}"\n'
         f'url: "{url}"\n'
-        f"{parent}{inventory}{lineage}"
+        f"{parent}{inventory}{protocols}{lineage}"
         "---\n\n"
         f"{body_md}\n"
     )
@@ -396,8 +408,16 @@ def reconcile_export_dir(
             body_md = linearize_html_tables(body_html)
             if item.get("attachment_manifest"):
                 body_md += "\n\n## Wiki attachments\n\n" + "\n".join(item["attachment_manifest"])
-        md_content = render_markdown(title, page_id, page_url, body_md, parent_id=item.get("parent_id", ""),
-                                     scopes=item.get("inventory_scopes", ()), ancestor_ids=item.get("ancestor_ids", ()))
+        md_content = render_markdown(
+            title,
+            page_id,
+            page_url,
+            body_md,
+            parent_id=item.get("parent_id", ""),
+            scopes=item.get("inventory_scopes", ()),
+            ancestor_ids=item.get("ancestor_ids", ()),
+            protocol_scopes=item.get("protocol_scopes", ()),
+        )
         key = page_id or fname
         rendered_by_id[key] = (fname, md_content)
 
@@ -590,6 +610,8 @@ def crawl_with_attachments(api, base_url: str, space_key: str, limit: int, repor
         page_id = str(page["id"])
         scopes = inventory_scopes(page, pages_by_id)
         page["inventory_scopes"] = scopes
+        p_scopes = protocol_scopes(page, pages_by_id)
+        page["protocol_scopes"] = p_scopes
         ancestors = page.get("ancestors") or []
         ancestor_ids = [str(node["id"]) for node in ancestors if str(node.get("id", "")).isdigit()]
         page["ancestor_ids"] = ancestor_ids
@@ -654,6 +676,7 @@ def crawl_with_attachments(api, base_url: str, space_key: str, limit: int, repor
                     "attachment_text": text,
                     "parent_id": page_id,
                     "inventory_scopes": scopes,
+                    "protocol_scopes": p_scopes,
                     "ancestor_ids": [*ancestor_ids, page_id],
                 })
             else:

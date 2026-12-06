@@ -8,7 +8,7 @@ from urllib.parse import unquote, unquote_plus, urlsplit
 
 INVENTORY_TITLE = re.compile(r"database|\border\s+requests?\b|\bpurchased\s+items\b", re.I)
 LOOKUP = re.compile(
-    r"\b(?:databases?|inventory|stocks?|freezer|box(?:es)?\d*|rack|slots?|vials?|stored|storage|locations?|purchased|"
+    r"\b(?:databases?|inventory|stocks?(?!\s+solutions?\b)|freezer|box(?:es)?\d*|rack|slots?|vials?|stored|storage|locations?|purchased|"
     r"order request|where (?:can I |to )?find)\b", re.I,
 )
 PAGE_LINK_ID = re.compile(r"(?:/pages/|[?&]pageId=)(\d+)\b", re.I)
