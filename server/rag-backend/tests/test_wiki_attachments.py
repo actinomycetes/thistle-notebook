@@ -415,8 +415,8 @@ class AttachmentTests(unittest.TestCase):
 
         async def run(index):
             await index.build(embed_fn=embed)
-            async def search(query, top_k):
-                return await index.search(query, top_k=top_k, embed_fn=embed)
+            async def search(query, top_k, *, snapshot=None, **kwargs):
+                return await index.search(query, top_k=top_k, embed_fn=embed, snapshot=snapshot, **kwargs)
 
             async def model(messages, **options):
                 self.assertIn("B (Room): Marigold", messages[0]["content"])
@@ -424,13 +424,25 @@ class AttachmentTests(unittest.TestCase):
 
             for provider in ("local", "elm"):
                 req = rag.ChatRequest(query="Marigold", top_k=1, provider=provider, elm_api_key="test-only")
-                with patch.object(rag.rag_index, "search", search), patch.object(rag, "stream_" + ("ollama" if provider == "local" else "elm"), model):
+                with (
+                    patch.object(rag.rag_index, "_state", index._state),
+                    patch.object(rag.rag_index, "search", search),
+                    patch.object(rag, "stream_" + ("ollama" if provider == "local" else "elm"), model),
+                ):
                     response = await rag.chat(req)
-                    events = "".join([part async for part in response.body_iterator])
-                    self.assertIn("Worksheet Week two", events)
-                    self.assertIn("Schedule.xlsx", events)
-                    self.assertIn("preview=", events)
-                    self.assertIn("Room confirmed", events)
+                    raw = "".join([part async for part in response.body_iterator])
+                    parsed = [
+                        json.loads(line.removeprefix("data: "))
+                        for line in raw.splitlines()
+                        if line.startswith("data: ")
+                    ]
+                    self.assertIn("Worksheet Week two", raw)
+                    self.assertIn("Schedule.xlsx", raw)
+                    self.assertIn("preview=", raw)
+                    self.assertIn("Room confirmed", raw)
+                    self.assertFalse(any(ev.get("type") == "error" for ev in parsed))
+                    self.assertTrue(any(ev.get("type") == "sources" and ev.get("sources") for ev in parsed))
+                    self.assertEqual(parsed[-1].get("type"), "done")
 
         with TemporaryDirectory() as tmp:
             export = Path(tmp) / "export"

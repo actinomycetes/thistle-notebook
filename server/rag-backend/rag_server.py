@@ -17,6 +17,7 @@ import os
 import re
 import shutil
 import time
+import unicodedata
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -52,6 +53,7 @@ from wiki_protocols import (
     SOLUTION_PREP_QUERY,
     _in_protocol_scope,
     build_protocol_index,
+    is_solution_prep_query,
     protocol_hits,
     resolve_protocol_context,
 )
@@ -233,14 +235,19 @@ def verify_token(authorization: str | None = Header(default=None)) -> None:
 # Text tokenization, frontmatter parsing, chunking, and prompt assembly
 # ---------------------------------------------------------------------------
 
-_TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9_.-]*")
+_TOKEN_RE = re.compile(r"[^\W_](?:[^\W_]|[_.-])*")
+_BM25_DASH_RE = re.compile(r"[\u2010-\u2015\u2212]")
+_BM25_MICRO_RE = re.compile(r"[\u00b5\u03bc](?=(?:m|l|g|mol)\b)", re.I)
 _HEADING_RE = re.compile(r"^(#{1,4})\s+(.+?)\s*$")
 
 
 def tokenize_for_bm25(text: str) -> list[str]:
-    """Tokenize text while keeping hyphenated/dotted biological IDs (e.g. pLV-123, BCBL-1/BCBL1, HEK293T-KO) intact."""
+    """Tokenize text while keeping hyphenated/dotted biological & chemical IDs (e.g. pLV-123, MgCl₂, IFN-β, 10 µM) intact."""
+    normalized = unicodedata.normalize("NFKC", text or "")
+    normalized = _BM25_DASH_RE.sub("-", normalized)
+    normalized = _BM25_MICRO_RE.sub("u", normalized).casefold()
     tokens: list[str] = []
-    for tok in _TOKEN_RE.findall((text or "").lower()):
+    for tok in _TOKEN_RE.findall(normalized):
         clean = tok.strip("._-")
         if not clean:
             continue
@@ -999,8 +1006,8 @@ class HybridIndex:
             )
             return len(chunks)
 
-    def resolve_inventory(self, query, history=()):
-        state = self._state
+    def resolve_inventory(self, query, history=(), *, snapshot: IndexState | None = None):
+        state = self._state if snapshot is None else snapshot
         return resolve_inventory_context(
             query,
             history,
@@ -1008,8 +1015,8 @@ class HybridIndex:
             indexed_entities=state.inventory_entities,
         )
 
-    def resolve_protocol(self, query, history=(), *, inventory_scope=None):
-        state = self._state
+    def resolve_protocol(self, query, history=(), *, inventory_scope=None, snapshot: IndexState | None = None):
+        state = self._state if snapshot is None else snapshot
         return resolve_protocol_context(
             query,
             history,
@@ -1018,8 +1025,9 @@ class HybridIndex:
             inventory_scope=inventory_scope,
         )
 
-    def inventory_boxes(self, query, *, scope=None):
-        return boxes_for_query(query, self._state.chunks, scope=scope)
+    def inventory_boxes(self, query, *, scope=None, snapshot: IndexState | None = None):
+        state = self._state if snapshot is None else snapshot
+        return boxes_for_query(query, state.chunks, scope=scope)
 
     async def search(
         self,
@@ -1145,6 +1153,9 @@ class HybridIndex:
 
         if proto_ctx.scope:
             proto_limit = top_k
+        elif proto_ctx.include_safety:
+            # Let COSHH / Health & Safety documents rank #1 via general RRF on explicit safety queries.
+            proto_limit = 0
         elif proto_ctx.mode == "solution_prep":
             proto_limit = min(top_k, max(2, (top_k * 2) // 3))
         else:
@@ -1190,9 +1201,16 @@ class HybridIndex:
             ]
         # Retain the normal reservations while making additional matches available
         # to callers that must filter ranked candidates by live access.
+        inv_slots = inventory_limit
+        proto_slots = proto_limit
+        if not resolved_scope and not proto_ctx.scope and inventory and protocols:
+            combined_cap = max(1, top_k - 2)
+            if inv_slots + proto_slots > combined_cap:
+                inv_slots = max(1, combined_cap // 2)
+                proto_slots = max(0, combined_cap - inv_slots)
         candidates = [
-            *inventory[:inventory_limit], *protocols[:proto_limit], *general,
-            *inventory[inventory_limit:], *protocols[proto_limit:],
+            *inventory[:inv_slots], *protocols[:proto_slots], *general,
+            *inventory[inv_slots:], *protocols[proto_slots:],
         ]
         top_indices = list(dict.fromkeys(candidates))[:result_limit]
         return [state.chunks[i] for i in top_indices]
@@ -1598,16 +1616,21 @@ def chat_response(req: ChatRequest, authorized=None) -> StreamingResponse:
             if authorized is not None:
                 hits, boxes = authorized
             else:
-                retrieval_query, resolved_scope = rag_index.resolve_inventory(req.query, req.history)
+                state = rag_index._state
+                retrieval_query, resolved_scope = rag_index.resolve_inventory(
+                    req.query,
+                    req.history,
+                    snapshot=state,
+                )
                 # If the user explicitly switches from an earlier inventory turn to a fresh solution-prep question
-                # (e.g. "How do I prepare a 10 mM stock of Reagent-X?") without naming/linking an inventory database,
-                # do not let the inherited inventory scope override solution preparation.
+                # (e.g. "How do I prepare a 10 mM stock of Reagent-X?" or "How do I resuspend Reagent-X?")
+                # without naming/linking an inventory database, do not let the inherited inventory scope override it.
                 if (
                     resolved_scope
-                    and SOLUTION_PREP_QUERY.search(req.query)
+                    and is_solution_prep_query(req.query, state.protocol_index)
                     and not ITEM_ID.search(req.query)
                     and not STORAGE_QUERY.search(req.query)
-                    and inventory_scope(req.query, rag_index._state.chunks) is None
+                    and inventory_scope(req.query, state.chunks) is None
                 ):
                     resolved_scope = None
                     retrieval_query = req.query
@@ -1615,15 +1638,17 @@ def chat_response(req: ChatRequest, authorized=None) -> StreamingResponse:
                     req.query,
                     req.history,
                     inventory_scope=resolved_scope,
+                    snapshot=state,
                 )
                 if protocol_ctx.mode is not None:
                     retrieval_query = protocol_ctx.retrieval_query
-                boxes = rag_index.inventory_boxes(req.query, scope=resolved_scope)
-                search_kwargs: dict[str, Any] = {}
+                boxes = rag_index.inventory_boxes(req.query, scope=resolved_scope, snapshot=state)
+                search_kwargs: dict[str, Any] = {
+                    "snapshot": state,
+                    "protocol_context": protocol_ctx,
+                }
                 if resolved_scope is not None:
                     search_kwargs["scope"] = resolved_scope
-                if protocol_ctx.mode is not None:
-                    search_kwargs["protocol_context"] = protocol_ctx
                 hits = await rag_index.search(retrieval_query, top_k=req.top_k, **search_kwargs)
             sources = [
                 {

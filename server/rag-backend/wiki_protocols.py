@@ -88,17 +88,35 @@ _REAGENT_HEADER = re.compile(
 _BOLD_LEAD = re.compile(r"^\s*(?:[-*]\s+|\d+\.\s+)?\*\*([^*\n]{2,120}?)\*\*\s*(?:[:—–-]|$)")
 _PAREN_CONTENT = re.compile(r"\(([^()]{1,80})\)")
 _CONCENTRATION_ONLY = re.compile(
-    r"^(?:~|approx\.?\s*)?[-+]?\d+(?:[.,]\d+)?(?:\s*[-–/]\s*\d+(?:[.,]\d+)?)?\s*"
-    r"(?:[munµμp]?m|[munµμ]?g/m?l|m?l|[µμu]l|%|x|u/m?l|iu/m?l|°?c|kda|da|mg|ug|µg|μg|ng|g|rpm|min|hr|h|days?)?"
-    r"(?:\s+(?:in\s+\w+|stock|working|final))?$",
+    r"^(?:ph\s*\d+(?:\.\d+)?|"
+    r"(?:~|approx\.?\s*)?[-+]?\d+(?:[.,]\d+)?(?:\s*[-–/]\s*\d+(?:[.,]\d+)?)?\s*"
+    r"(?:[munµμp]?m|[munµμ]?g/m?l|m?l|[µμu]l|%(?:\s*\(?[wv]/[wv]\)?)?|x|u/m?l|iu/m?l|°?c|kda|da|mg|ug|µg|μg|ng|g|rpm|min|hr|h|days?)?"
+    r"(?:\s+(?:in\s+\w+|stock|working|final))?)$",
     re.I,
 )
 _TRAILING_CONC = re.compile(
     r"(?:,\s*|\s+[-–]\s+|\s+at\s+)(?:~|approx\.?\s*)?\d+(?:[.,]\d+)?\s*"
-    r"(?:[munµμp]?m|[munµμ]?g/m?l|%|x|u/m?l|iu/m?l|mg|ug|µg|μg|ng|°?c)\b.*$",
+    r"(?:(?:[munµμp]?m|[munµμ]?g/m?l|x|u/m?l|iu/m?l|mg|ug|µg|μg|ng|°?c)\b|"
+    r"%(?:\s*\(?[wv]/[wv]\)?)?(?=$|[\s,;/()\[\]])).*$",
+    re.I,
+)
+_LEADING_CONC = re.compile(
+    r"^(?:~|approx\.?\s*)?\d+(?:[.,]\d+)?\s*"
+    r"(?:(?:[munµμp]?m|[munµμ]?g/m?l|x|u/m?l|iu/m?l|mg|ug|µg|μg|ng)\b|"
+    r"%(?:\s*\(?[wv]/[wv]\)?)?)\s+",
     re.I,
 )
 _SINGLE_LETTER_ISOFORM = re.compile(r"^([A-Za-z][A-Za-z0-9]{2,})-([^\W\d_])$")
+_BACKREF_CUES = re.compile(
+    r"\b(?:those|them|these|cocktail|mentioned|above|earlier|previous|listed|from\s+the\s+protocol)\b",
+    re.I,
+)
+_NON_PREP_PURCHASE_CUE = re.compile(
+    r"\b(?:order(?:ed|ing)?|purchas\w*|buy|bought|catalog(?:ue)?\s*(?:no\.?|number|#)|"
+    r"vendor|supplier|price|cost|quote|invoice|who\s+(?:ordered|bought|uses?))\b",
+    re.I,
+)
+_TEMP_TOKEN_RE = re.compile(r"^-?\d+c$", re.I)
 
 _GENERIC_REAGENT_LABELS = re.compile(
     r"^(?:overview|general(?:\s+\w+)?|notes?|note|warning|caution|important|tip|tips|"
@@ -140,6 +158,10 @@ _BASE_SOLVENTS_AND_MEDIA = frozenset({
     "pbs", "dpbs", "dmso", "water", "h2o", "ddh2o", "mqh2o", "ethanol", "etoh", "methanol", "meoh",
     "fbs", "fcs", "rpmi", "rpmi1640", "dmem", "mem", "imdm", "opti-mem", "optimem", "bsa", "hbss",
     "trypsin", "edta", "penstrep",
+})
+_GENERIC_STOCK_TERMS = _BASE_SOLVENTS_AND_MEDIA | frozenset({
+    "sterile", "filter", "filtered", "sterilize", "warm", "cold", "fresh", "dark", "ice", "room",
+    "freeze", "frozen", "thaw", "protect", "light",
 })
 
 
@@ -252,7 +274,8 @@ def _clean_reagent_candidate(raw: str) -> list[tuple[str, str]]:
             return
         if all(w.casefold() in _REAGENT_STOPWORDS for w in words):
             return
-        compact = _compact_id(cleaned)
+        # Derive key from tokenized words so every indexed key is reachable by _query_tokens lookups.
+        compact = _compact_id(" ".join(words))
         if len(compact) < 3 or compact.isdigit() or compact in _REAGENT_STOPWORDS:
             return
         if compact not in seen:
@@ -275,13 +298,14 @@ def _clean_reagent_candidate(raw: str) -> list[tuple[str, str]]:
         for part in re.split(r"[/,;]", inner):
             _add(part)
 
-    # 2. Main name(s) with parentheticals and trailing concentration suffixes removed
+    # 2. Main name(s) with parentheticals and trailing/leading concentration qualifiers removed
     main = _PAREN_CONTENT.sub(" ", text)
     main = _TRAILING_CONC.sub("", main)
+    main = _LEADING_CONC.sub("", main.strip())
     main = re.sub(r"\s+", " ", main).strip(" ,;:-–—")
     if main and not _GENERIC_REAGENT_LABELS.fullmatch(main):
         parts = [p.strip() for p in re.split(r"\s*/\s*", main) if p.strip()]
-        if len(parts) > 1 and all(len(_compact_id(p)) >= 3 for p in parts):
+        if len(parts) > 1 and all(len(_compact_id(" ".join(_query_tokens(p)))) >= 3 for p in parts):
             for part in parts:
                 _add(part)
         else:
@@ -300,6 +324,7 @@ class ProtocolIndex:
     reagent_to_chunks: dict[str, tuple[int, ...]] = None  # type: ignore[assignment]
     reagent_keys: frozenset[str] = frozenset()
     reagent_display: dict[str, str] = None  # type: ignore[assignment]
+    reagent_alias_group: dict[str, int] = None  # type: ignore[assignment]
     chunk_tokens: dict[int, frozenset[str]] = None  # type: ignore[assignment]
     stock_vocab: frozenset[str] = frozenset()
     protocol_roots: frozenset[str] = frozenset()
@@ -311,6 +336,8 @@ class ProtocolIndex:
             object.__setattr__(self, "reagent_to_chunks", {})
         if self.reagent_display is None:
             object.__setattr__(self, "reagent_display", {})
+        if self.reagent_alias_group is None:
+            object.__setattr__(self, "reagent_alias_group", {})
         if self.chunk_tokens is None:
             object.__setattr__(self, "chunk_tokens", {})
         if self.chunk_eligible_ids is None:
@@ -360,6 +387,8 @@ def build_protocol_index(chunks) -> ProtocolIndex:
     safety_indices: set[int] = set()
     reagent_map: dict[str, list[int]] = {}
     reagent_display: dict[str, str] = {}
+    reagent_alias_group: dict[str, int] = {}
+    group_counter = [0]
     chunk_tokens: dict[int, frozenset[str]] = {}
     all_protocol_roots: set[str] = set(discovered_protocol_roots)
     protocol_page_ids: set[str] = set()
@@ -393,7 +422,7 @@ def build_protocol_index(chunks) -> ProtocolIndex:
                 protocol_page_ids.add(source_id)
         if is_stock:
             stock_indices.add(idx)
-            _index_reagents_from_chunk(idx, chunk, reagent_map, reagent_display)
+            _index_reagents_from_chunk(idx, chunk, reagent_map, reagent_display, reagent_alias_group, group_counter)
 
     frozen_roots = frozenset(all_protocol_roots)
     frozen_page_ids = frozenset(protocol_page_ids)
@@ -419,6 +448,7 @@ def build_protocol_index(chunks) -> ProtocolIndex:
         reagent_to_chunks={k: tuple(v) for k, v in reagent_map.items()},
         reagent_keys=frozenset(reagent_map),
         reagent_display=reagent_display,
+        reagent_alias_group=reagent_alias_group,
         chunk_tokens=chunk_tokens,
         stock_vocab=frozenset(stock_vocab),
         protocol_roots=frozen_roots,
@@ -427,17 +457,31 @@ def build_protocol_index(chunks) -> ProtocolIndex:
     )
 
 
+_MD_TABLE_SEP_RE = re.compile(r"^:?-{2,}:?$")
+
+
 def _index_reagents_from_chunk(
     idx: int,
     chunk: dict,
     reagent_map: dict[str, list[int]],
     reagent_display: dict[str, str],
+    reagent_alias_group: dict[str, int],
+    group_counter: list[int],
 ) -> None:
     def _register(pairs: list[tuple[str, str]]) -> None:
+        if not pairs:
+            return
+        existing_gid = next((reagent_alias_group[k] for k, _ in pairs if k in reagent_alias_group), None)
+        if existing_gid is None:
+            group_counter[0] += 1
+            gid = group_counter[0]
+        else:
+            gid = existing_gid
         for key, display in pairs:
             bucket = reagent_map.setdefault(key, [])
             if idx not in bucket:
                 bucket.append(idx)
+            reagent_alias_group.setdefault(key, gid)
             if key not in reagent_display or (len(display) < len(reagent_display[key]) and len(display) >= 3):
                 reagent_display[key] = display
 
@@ -446,20 +490,47 @@ def _index_reagents_from_chunk(
         _register(_clean_reagent_candidate(section))
 
     text = str(chunk.get("text", ""))
+    md_reagent_cols: list[int] | None = None
     for line in text.splitlines():
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
+            md_reagent_cols = None
             continue
         if "|" in stripped:
+            matched_field = False
             for segment in stripped.split("|"):
                 m = _REAGENT_FIELD.match(segment)
                 if not m:
                     continue
                 header = (m.group(1) or m.group(2) or m.group(3) or "").strip()
                 if header and _REAGENT_HEADER.fullmatch(header):
+                    matched_field = True
                     for part in re.split(r"[,;]", m.group(4).strip()):
                         _register(_clean_reagent_candidate(part))
-            continue
+            if matched_field:
+                md_reagent_cols = None
+                continue
+            cells = [c.strip() for c in stripped.strip("|").split("|")]
+            if len(cells) >= 2 and all(_MD_TABLE_SEP_RE.fullmatch(c) for c in cells if c):
+                continue
+            if md_reagent_cols is not None and len(cells) >= 2:
+                for col_i in md_reagent_cols:
+                    if col_i < len(cells):
+                        for part in re.split(r"[,;]", cells[col_i]):
+                            _register(_clean_reagent_candidate(part))
+                continue
+            if len(cells) >= 2:
+                header_cols = [
+                    col_i
+                    for col_i, cell in enumerate(cells)
+                    if _REAGENT_HEADER.fullmatch(cell.strip("*_` "))
+                ]
+                if header_cols:
+                    md_reagent_cols = header_cols
+                    continue
+            md_reagent_cols = None
+        else:
+            md_reagent_cols = None
         lead = _BOLD_LEAD.match(stripped)
         if lead:
             _register(_clean_reagent_candidate(lead.group(1)))
@@ -476,13 +547,31 @@ class ProtocolContext:
     include_safety: bool = False
 
 
+_EXPLICIT_PROTOCOL_INTENT = re.compile(
+    r"\b(?:protocols?|proto[\s-]?cols?|proto\s+ol|sops?|procedures?|workflows?|recipes?|methods?)\b",
+    re.I,
+)
+
+
 def protocol_scope(query: str, chunks, protocol_index: ProtocolIndex) -> frozenset[str] | None:
     """Return explicitly linked/named protocol page IDs, empty frozenset on unresolved link, or None."""
     if not chunks or not protocol_index.protocol_chunks:
         return None
-    linked = set(PAGE_LINK_ID.findall(query))
-    displays = {key for match in DISPLAY_LINK.finditer(query) if (key := _display_key(_link_target(query, match)))}
-    words = " " + " ".join(re.findall(r"\w+", unicodedata.normalize("NFKC", query).casefold())) + " "
+    raw = str(query or "")
+    linked = set(PAGE_LINK_ID.findall(raw))
+    displays = {key for match in DISPLAY_LINK.finditer(raw) if (key := _display_key(_link_target(raw, match)))}
+    allow_named_title = (
+        not linked
+        and not displays
+        and not (LOOKUP.search(raw) or ITEM_ID.search(raw) or SAFETY_QUERY.search(raw) or DATED_NOTE_TITLE.search(raw.strip()))
+        and bool(
+            _EXPLICIT_PROTOCOL_INTENT.search(raw)
+            or SOLUTION_PREP_QUERY.search(raw)
+            or SOLUTION_PREP_ACTION.search(raw)
+            or PROTOCOL_TITLE.search(raw)
+        )
+    )
+    words = " " + " ".join(re.findall(r"\w+", unicodedata.normalize("NFKC", raw).casefold())) + " " if allow_named_title else ""
 
     linked_scopes: set[str] = set()
     found_displays: set[tuple[str, str, str]] = set()
@@ -513,11 +602,12 @@ def protocol_scope(query: str, chunks, protocol_index: ProtocolIndex) -> frozens
                 if matches:
                     found_displays.update(matches)
                     display_scopes.add(source_id)
-            title_words = " ".join(re.findall(r"\w+", unicodedata.normalize("NFKC", chunk.get("title", "")).casefold()))
-            # Require multi-word title match so generic single-word "protocols" doesn't over-restrict to root
-            if title_words and " " in title_words and f" {title_words} " in words:
-                named_scopes.add(source_id)
-                named_ancestors.update(set(c_ids) - {source_id})
+            if allow_named_title and source_id.isdigit():
+                title_words = " ".join(re.findall(r"\w+", unicodedata.normalize("NFKC", chunk.get("title", "")).casefold()))
+                # Require multi-word title match so generic single-word "protocols" doesn't over-restrict to root
+                if title_words and " " in title_words and f" {title_words} " in words:
+                    named_scopes.add(source_id)
+                    named_ancestors.update(set(c_ids) - {source_id})
 
     if linked or displays:
         if linked_scopes == linked and found_displays == displays:
@@ -544,18 +634,25 @@ def _extract_ordered_reagents(text: str, protocol_index: ProtocolIndex, max_word
     n = len(tokens)
     ordered: list[str] = []
     seen: set[str] = set()
-    for i in range(n):
-        # Prefer longest matching span starting at token i
+    i = 0
+    while i < n:
+        # Prefer longest matching span starting at token i and advance past it to avoid sub-span overlap
         best_match = ""
+        best_len = 0
         parts: list[str] = []
         for j in range(i, min(n, i + max_words)):
             parts.append(tokens[j])
             compact = _compact_id(" ".join(parts))
             if compact in protocol_index.reagent_keys:
                 best_match = compact
-        if best_match and best_match not in seen:
-            seen.add(best_match)
-            ordered.append(best_match)
+                best_len = j - i + 1
+        if best_match:
+            if best_match not in seen:
+                seen.add(best_match)
+                ordered.append(best_match)
+            i += best_len
+        else:
+            i += 1
     return ordered
 
 
@@ -573,10 +670,10 @@ def _extract_reagents_from_history(
     protocol_index: ProtocolIndex,
     limit: int = 8,
 ) -> list[str]:
-    """Extract grounded stock-solution reagents from the most recent protocol/assistant turn, ranked by topic proximity."""
+    """Extract grounded stock-solution reagents from the active protocol thread, ranked by topic proximity."""
     if not history or not protocol_index.reagent_keys:
         return []
-    # Collect the most recent assistant message (and up to one preceding assistant message if needed)
+    # Walk backward through the active thread, stopping across any non-protocol topic switch.
     assistant_texts: list[str] = []
     user_texts: list[str] = []
     for item in reversed(list(history)):
@@ -590,6 +687,13 @@ def _extract_reagents_from_history(
                 break
         elif role == "user":
             user_texts.append(content)
+            # If this user turn switched away from protocols/reagents, stop walking older turns
+            if (
+                _classify_standalone_mode(content, protocol_index) is None
+                and not _extract_ordered_reagents(content, protocol_index)
+                and not _is_protocol_followup(content, protocol_index, [])
+            ):
+                break
 
     # Prefer the latest assistant turn that mentions at least one grounded reagent
     source_text = ""
@@ -628,16 +732,23 @@ def _extract_reagents_from_history(
             pos += 1
 
     ranked = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
-    # Deduplicate aliases that point to the exact same chunk set (e.g. TPA and its full IUPAC name),
-    # preferring shorter display forms so retrieval query enrichment stays compact.
+    # Deduplicate true aliases (registered from the same reagent heading/cell group),
+    # preferring shorter display forms (e.g. "TPA" over its full IUPAC name) without
+    # dropping distinct reagents that share a multi-row table chunk.
     deduped: list[str] = []
-    seen_targets: set[tuple[int, ...]] = set()
+    seen_groups: dict[int, int] = {}
     for key, _ in ranked:
-        chunk_sig = protocol_index.reagent_to_chunks.get(key, ())
-        if chunk_sig and chunk_sig in seen_targets:
+        gid = protocol_index.reagent_alias_group.get(key)
+        if gid is not None and gid in seen_groups:
+            prev_pos = seen_groups[gid]
+            prev_key = deduped[prev_pos]
+            cur_disp = protocol_index.reagent_display.get(key, key)
+            prev_disp = protocol_index.reagent_display.get(prev_key, prev_key)
+            if len(cur_disp) < len(prev_disp):
+                deduped[prev_pos] = key
             continue
-        if chunk_sig:
-            seen_targets.add(chunk_sig)
+        if gid is not None:
+            seen_groups[gid] = len(deduped)
         deduped.append(key)
         if len(deduped) >= limit:
             break
@@ -654,16 +765,28 @@ def _classify_standalone_mode(query: str, protocol_index: ProtocolIndex) -> str 
     return None
 
 
+def is_solution_prep_query(query: str, protocol_index: ProtocolIndex | None = None) -> bool:
+    """Return True when `query` is a standalone solution-preparation request."""
+    raw = str(query or "")
+    if SOLUTION_PREP_QUERY.search(raw):
+        return True
+    if protocol_index is not None and SOLUTION_PREP_ACTION.search(raw):
+        return bool(_matched_entity_spans(raw, protocol_index.reagent_keys))
+    return False
+
+
 def _is_protocol_followup(raw: str, protocol_index: ProtocolIndex, direct_reagents: list[str]) -> bool:
     """Return True only when `raw` genuinely continues a prior protocol or stock-solution turn."""
     if LOOKUP.search(raw) or ITEM_ID.search(raw):
         return False
+    if _NON_PREP_PURCHASE_CUE.search(raw) and not SOLUTION_PREP_ACTION.search(raw):
+        return False
     if _EXPLICIT_CONTINUATION.search(raw) or _PROTOCOL_FOLLOWUP_CUE.search(raw):
-        return True
-    if direct_reagents:
         return True
     if _SELF_CONTAINED_QUESTION.search(raw):
         return False
+    if direct_reagents:
+        return True
     if _LOOSE_FOLLOWUP_ELLIPSIS.search(raw):
         return True
     words = _query_tokens(raw)
@@ -681,7 +804,7 @@ def _history_user_turns(history) -> list[str]:
 
 
 def _matching_stock_terms(text: str, protocol_index: ProtocolIndex) -> list[str]:
-    """Return non-stopword terms from `text` that appear in at least one indexed stock-solution chunk."""
+    """Return specific chemical/reagent terms from `text` appearing in stock-solution chunks (excluding solvents/temps)."""
     if not text or not protocol_index.stock_vocab:
         return []
     stock_vocab = protocol_index.stock_vocab
@@ -689,7 +812,14 @@ def _matching_stock_terms(text: str, protocol_index: ProtocolIndex) -> list[str]
     seen: set[str] = set()
     for tok in _query_tokens(text):
         compact = _compact_id(tok)
-        if len(compact) < 3 or compact in _REAGENT_STOPWORDS or compact in seen:
+        if (
+            len(compact) < 3
+            or compact.isdigit()
+            or _TEMP_TOKEN_RE.fullmatch(compact)
+            or compact in _REAGENT_STOPWORDS
+            or compact in _GENERIC_STOCK_TERMS
+            or compact in seen
+        ):
             continue
         if compact in stock_vocab:
             seen.add(compact)
@@ -754,7 +884,8 @@ def resolve_protocol_context(
         )
 
     if standalone_mode == "solution_prep":
-        if direct_reagents or _matching_stock_terms(raw, p_index):
+        has_specific_stock_term = bool(_matching_stock_terms(raw, p_index)) and not _BACKREF_CUES.search(raw)
+        if direct_reagents or has_specific_stock_term:
             return ProtocolContext(
                 mode="solution_prep",
                 retrieval_query=raw,
@@ -810,8 +941,21 @@ def resolve_protocol_context(
     if inherited_mode is None or not _is_protocol_followup(raw, p_index, direct_reagents):
         return ProtocolContext(mode=None, retrieval_query=raw, include_safety=include_safety)
 
+    # Release an inherited single-page scope if the follow-up explicitly asks about reagents
+    # that live outside that page.
+    if inherited_scope and direct_reagents:
+        for key in direct_reagents:
+            reagent_chunks = p_index.reagent_to_chunks.get(key, ())
+            if reagent_chunks and not any(
+                _in_protocol_scope(chunks[i], inherited_scope, eligible_ids=p_index.chunk_eligible_ids.get(i))
+                for i in reagent_chunks
+            ):
+                inherited_scope = None
+                break
+
     if inherited_mode == "solution_prep":
-        if direct_reagents or _matching_stock_terms(raw, p_index):
+        has_specific_stock_term = bool(_matching_stock_terms(raw, p_index)) and not _BACKREF_CUES.search(raw)
+        if direct_reagents or has_specific_stock_term:
             targets = tuple(direct_reagents)
             retrieval = f"{raw} stock solution working solution preparation".strip()
         else:
@@ -839,7 +983,7 @@ def resolve_protocol_context(
 
 
 def _is_attachment_chunk(chunk: dict) -> bool:
-    return str(chunk.get("source_id", "")).startswith("attachment-") or " — " in str(chunk.get("title", ""))
+    return str(chunk.get("source_id", "")).startswith("attachment-")
 
 
 def protocol_hits(
@@ -895,14 +1039,26 @@ def protocol_hits(
                 matches.sort(key=_score_chunk, reverse=True)
                 reagent_buckets.append(matches)
 
-        # 2. Fallback token matching inside stock_pool for explicit query chemical terms not in headings/tables
-        covered_keys = set(context.target_reagents)
+        # 2. Fallback token matching inside stock_pool for explicit query chemical terms not in headings/tables,
+        #    excluding component tokens of already-matched target reagents (e.g. "sodium" from "sodium butyrate")
+        #    and generic solvents/temperatures so unrelated reagents ("Sodium azide, 10%") aren't promoted.
+        covered_tokens = set(context.target_reagents)
+        for key in context.target_reagents:
+            disp = protocol_index.reagent_display.get(key, key)
+            for tok in _query_tokens(disp):
+                c = _compact_id(tok)
+                if c:
+                    covered_tokens.add(c)
         explicit_terms = [
-            _compact_id(tok)
+            c
             for tok in _query_tokens(query)
-            if len(_compact_id(tok)) >= 3
-            and _compact_id(tok) not in _REAGENT_STOPWORDS
-            and _compact_id(tok) not in covered_keys
+            if (c := _compact_id(tok))
+            and len(c) >= 3
+            and not c.isdigit()
+            and not _TEMP_TOKEN_RE.fullmatch(c)
+            and c not in _REAGENT_STOPWORDS
+            and c not in _GENERIC_STOCK_TERMS
+            and c not in covered_tokens
         ]
         if explicit_terms and stock_pool:
             for term in dict.fromkeys(explicit_terms):
