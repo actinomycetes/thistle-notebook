@@ -22,7 +22,7 @@ ATTACHMENT_DOWNLOAD_LINK = re.compile(
 )
 ATTACHMENT_DOWNLOAD_PATH = re.compile(r"(?:^|/)download/attachments/(\d+)/([^/]+)/?$", re.I)
 PREVIEW_ATTACHMENT_RE = re.compile(r"[?&]preview=(?:%2F|/)(\d+)(?:%2F|/)([A-Za-z0-9_-]+)(?:%2F|/)([^&#\s]+)", re.I)
-_SPREADSHEET_FILE = re.compile(r"(?<=[\w)])\.(?:xlsx|xlsm|xls|csv|tsv)(?![\w-])(?!\.\w)", re.I)
+_SPREADSHEET_FILE = re.compile(r"(?<=[\w)\]-])\.(?:xlsx|xlsm|xls|csv|tsv)(?![\w-])(?!\.\w)", re.I)
 _QUOTED_WORKBOOK_RE = re.compile(
     r"""(?:"(?P<dq>[^"\r\n]+?\.(?:xlsx|xlsm|xls|csv|tsv))[.?!]?"|"""
     r"""(?<!\w)'(?P<sq>[^'\r\n]+?\.(?:xlsx|xlsm|xls|csv|tsv))[.?!]?'|"""
@@ -31,8 +31,12 @@ _QUOTED_WORKBOOK_RE = re.compile(
     r"""(?<!\w)\u2018(?P<csq>[^\u2019\r\n]+?\.(?:xlsx|xlsm|xls|csv|tsv))[.?!]?\u2019)""",
     re.I,
 )
-_HARD_BOUNDARY_RE = re.compile(r'(?:[\n?!"\u201c\u201d]|\.(?=\s))')
+_SENTENCE_BOUNDARY_RE = re.compile(r'(?:[?!"\u201c\u201d]|\.(?=\s))')
 _LEADING_SEP_RE = re.compile(r"^[,\s;]+")
+_LABEL_PREFIX_RE = re.compile(
+    r"^(?:file|filename|workbook|spreadsheet|sheet|worksheet|attachment|document|see)\s*:\s+",
+    re.I,
+)
 _LEADING_DET_RE = re.compile(
     r"^(?:the|this|that|our|my|your)\s+"
     r"(?:(?:attached|linked|indexed)\s+)?"
@@ -182,7 +186,7 @@ def is_catalog_lookup(query):
 def has_explicit_workbook_request(query):
     """Return True when `query` explicitly links an attachment download URL or names a workbook file."""
     raw = str(query or "")
-    return bool(ATTACHMENT_DOWNLOAD_LINK.search(raw) or _SPREADSHEET_FILE.search(raw))
+    return bool(ATTACHMENT_DOWNLOAD_LINK.search(raw) or _QUOTED_WORKBOOK_RE.search(raw) or _SPREADSHEET_FILE.search(raw))
 
 
 def _is_spreadsheet_chunk(chunk):
@@ -682,35 +686,15 @@ def _with_optional_determiner_stripped(candidate):
     return tuple(out)
 
 
-def _parse_bare_workbook_targets(segment, ext_start_in_segment):
-    """Parse the exact requested unquoted filename target(s) from a query segment before consulting the index.
-
-    Splits only on sentence/mask boundaries (not internal filename punctuation like commas or
-    parentheses) and recognizes single-target commands first so filenames such as
-    `Inventory, Report.xlsx` or `Annual Inventory Report.xlsx` are matched as complete targets.
-    """
-    prefix_before_ext = segment[:ext_start_in_segment]
-    last_hard = None
-    for m in _HARD_BOUNDARY_RE.finditer(prefix_before_ext):
-        last_hard = m
-    clause = (segment[last_hard.end():] if last_hard else segment).strip()
-    # Strip a leading list separator immediately following a previous workbook/URL reference
-    # (e.g. "Compare Parts.xlsx, Budget.xlsx") without touching commas inside the filename itself.
-    clause = _LEADING_SEP_RE.sub("", clause).strip()
-    # Unwrap a leading open paren/bracket only when it wraps the entire target (no closing pair before ext).
-    if clause.startswith("(") and ")" not in clause:
-        clause = clause[1:].strip()
-    elif clause.startswith("[") and "]" not in clause:
-        clause = clause[1:].strip()
-    if not clause:
-        return ()
-
-    # 1. Direct single-target / connector command: "Summarize <target>", "Compare <t1>", "and <t2>"
+def _parse_clause_targets(clause):
+    """Parse exact filename target(s) from a single uncut clause without splitting internal punctuation."""
+    # 1. Anchored single-target / connector command on the uncut clause:
+    #    "Summarize Dept. Report.xlsx", "Summarize Inventory, Report.xlsx", "Compare <t1>", "and <t2>"
     direct = _DIRECT_WORKBOOK_CMD_RE.match(clause)
     if direct:
         return _with_optional_determiner_stripped(clause[direct.end():])
 
-    # 2. Search/extraction command: "Find <item> in <target>" or "List <target>"
+    # 2. Anchored search/extraction command: "Find <item> in <target>" or "List <target>"
     search_cmd = _SEARCH_WORKBOOK_CMD_RE.match(clause)
     if search_cmd:
         after = clause[search_cmd.end():].strip()
@@ -729,13 +713,56 @@ def _parse_bare_workbook_targets(segment, ext_start_in_segment):
         tail = clause[intro_matches[-1].end():].strip()
         return _with_optional_determiner_stripped(tail)
 
-    # 4. Label prefix like "File: Report.xlsx" (only when not matched by a command/clause above)
-    ext_len = len(segment) - ext_start_in_segment
-    colon_pos = clause.rfind(": ", 0, max(0, len(clause) - ext_len))
-    if colon_pos >= 0:
-        return _with_optional_determiner_stripped(clause[colon_pos + 2 :])
+    # 4. Explicit label prefix like "File: Dept. Report.xlsx"
+    label = _LABEL_PREFIX_RE.match(clause)
+    if label:
+        return _with_optional_determiner_stripped(clause[label.end():])
 
-    # 5. Standalone filename with no framing command (e.g. "Inventory, Report.xlsx")
+    return ()
+
+
+def _parse_bare_workbook_targets(segment, ext_start_in_segment, *, has_prev_ref=False):
+    """Parse the exact requested unquoted filename target(s) from a query segment before consulting the index.
+
+    Recognizes anchored commands on the uncut input (splitting only on mask/newline sentinels) so
+    internal filename punctuation (`. `, `, `, `; `, `: `, `! `, `(v2)`, `[2026]`) is preserved intact.
+    """
+    prefix_before_ext = segment[:ext_start_in_segment]
+    nl_pos = prefix_before_ext.rfind("\n")
+    if nl_pos >= 0:
+        clause = segment[nl_pos + 1:].strip()
+        has_prev_ref = True
+    else:
+        clause = segment.strip()
+
+    if has_prev_ref:
+        clause = _LEADING_SEP_RE.sub("", clause).strip()
+    # Unwrap a leading open paren/bracket only when it wraps the entire target (no closing pair before ext).
+    if clause.startswith("(") and ")" not in clause:
+        clause = clause[1:].strip()
+    elif clause.startswith("[") and "]" not in clause:
+        clause = clause[1:].strip()
+    if not clause:
+        return ()
+
+    # First, recognize anchored commands/clauses on the uncut input so internal filename punctuation
+    # like "Dept. Report.xlsx" or "Inventory, Report.xlsx" is never discarded.
+    parsed = _parse_clause_targets(clause)
+    if parsed:
+        return parsed
+
+    # If a multi-sentence preamble precedes the command (e.g. "Hello. Summarize Dept. Report.xlsx."),
+    # scan sentence boundaries left-to-right for the first suffix that starts a recognized command.
+    ext_len = len(segment) - ext_start_in_segment
+    clause_before_ext = clause[: max(0, len(clause) - ext_len)]
+    for m in _SENTENCE_BOUNDARY_RE.finditer(clause_before_ext):
+        sub_clause = clause[m.end():].strip()
+        if sub_clause:
+            sub_parsed = _parse_clause_targets(sub_clause)
+            if sub_parsed:
+                return sub_parsed
+
+    # Standalone filename with no framing command (e.g. "Dept. Report.xlsx" or "Inventory, Report.xlsx")
     return _with_optional_determiner_stripped(clause)
 
 
@@ -785,7 +812,7 @@ def _match_workbook_requests(query, chunks, *, inventory_only=False):
     prev_end = 0
     for ext_m in workbook_ext_matches:
         seg = masked_query[prev_end:ext_m.end()]
-        targets = _parse_bare_workbook_targets(seg, ext_m.start() - prev_end)
+        targets = _parse_bare_workbook_targets(seg, ext_m.start() - prev_end, has_prev_ref=prev_end > 0)
         if not targets:
             return set()
         bare_target_groups.append(targets)

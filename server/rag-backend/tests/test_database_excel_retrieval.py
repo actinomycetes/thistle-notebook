@@ -570,72 +570,96 @@ class DatabaseExcelRetrievalTests(unittest.TestCase):
             [],
         )
 
-        # 3. Internal filename punctuation (commas, parentheses): exact match wins and missing names return []
-        comma_chunks = [
-            *base_chunks,
-            *rag.parse_and_chunk_markdown(sync.render_markdown(
-                "Office — Inventory, Report.xlsx",
-                "attachment-102",
-                f"{WIKI_BASE}/pages/viewpage.action?pageId=100&preview=%2F100%2F102%2FInventory%2C+Report.xlsx",
-                "## Worksheet CommaInv\n\nRow 2 | A (Item): Desk | B (Count): 14",
-                parent_id="100",
-                ancestor_ids=("100",),
-            )),
-            *rag.parse_and_chunk_markdown(sync.render_markdown(
-                "Office — Report (v2).xlsx",
-                "attachment-103",
-                f"{WIKI_BASE}/pages/viewpage.action?pageId=100&preview=%2F100%2F103%2FReport+%28v2%29.xlsx",
-                "## Worksheet V2\n\nRow 2 | A (Revision): 2 | B (Total): 250",
-                parent_id="100",
-                ancestor_ids=("100",),
-            )),
+        # 3. Table-driven internal filename punctuation cases sharing the same indexed suffix (`Report.xlsx`):
+        #    every punctuation mark (period+space, comma, semicolon, colon, exclamation, parens, brackets)
+        #    resolves strictly to the exact filename when present and returns [] when absent.
+        punct_cases = [
+            ("attachment-102", "Inventory, Report.xlsx", "Missing, Report.xlsx"),
+            ("attachment-103", "Dept. Report.xlsx", "Jan. Report.xlsx"),
+            ("attachment-104", "Q1; Report.xlsx", "Q2; Report.xlsx"),
+            ("attachment-105", "Q1: Report.xlsx", "Q2: Report.xlsx"),
+            ("attachment-106", "Draft! Report.xlsx", "Final! Report.xlsx"),
+            ("attachment-107", "Report (v2).xlsx", "Missing (v2).xlsx"),
+            ("attachment-108", "Report [2026].xlsx", "Missing [2026].xlsx"),
         ]
-        idx_comma, st_comma = make_index(comma_chunks)
+        punct_chunks = [
+            *base_chunks,
+            *(
+                chunk
+                for att_id, fname, _ in punct_cases
+                for chunk in rag.parse_and_chunk_markdown(sync.render_markdown(
+                    f"Office — {fname}",
+                    att_id,
+                    f"{WIKI_BASE}/pages/viewpage.action?pageId=100&preview=%2F100%2F{att_id.removeprefix('attachment-')}%2F{fname}",
+                    f"## Worksheet {att_id}\n\nRow 2 | A (File): {fname} | B (Total): 250",
+                    parent_id="100",
+                    ancestor_ids=("100",),
+                ))
+            ),
+        ]
+        idx_punct, st_punct = make_index(punct_chunks)
 
-        for comma_hit_q, expected_id, expected_title in (
-            ("Summarize Inventory, Report.xlsx.", "attachment-102", "Office — Inventory, Report.xlsx"),
-            ('Summarize "Inventory, Report.xlsx".', "attachment-102", "Office — Inventory, Report.xlsx"),
-            ("Can you summarize Inventory, Report.xlsx?", "attachment-102", "Office — Inventory, Report.xlsx"),
-            ("What is in Inventory, Report.xlsx?", "attachment-102", "Office — Inventory, Report.xlsx"),
-            ("Summarize Report (v2).xlsx.", "attachment-103", "Office — Report (v2).xlsx"),
-            ("Summarize Report.xlsx.", "attachment-101", "Office — Report.xlsx"),
-        ):
-            with self.subTest(comma_hit_q=comma_hit_q):
-                self.assertEqual(workbook_scope(comma_hit_q, comma_chunks), {expected_id})
-                self.assertEqual(
-                    [h["title"] for h in asyncio.run(idx_comma.search(comma_hit_q))],
-                    [expected_title],
-                )
-                self.assertEqual(
-                    [s["title"] for s in asyncio.run(run_chat(st_comma, comma_hit_q))["sources"]],
-                    [expected_title],
-                )
+        for att_id, existing_name, missing_name in punct_cases:
+            expected_title = f"Office — {existing_name}"
+            for hit_q in (
+                f"Summarize {existing_name}.",
+                f'Summarize "{existing_name}".',
+                f"Can you summarize {existing_name}?",
+                f"What is in {existing_name}?",
+                f"Hello. Summarize {existing_name}.",
+            ):
+                with self.subTest(hit_q=hit_q):
+                    self.assertEqual(workbook_scope(hit_q, punct_chunks), {att_id})
+                    self.assertEqual(
+                        [h["title"] for h in asyncio.run(idx_punct.search(hit_q))],
+                        [expected_title],
+                    )
+                    self.assertEqual(
+                        [s["title"] for s in asyncio.run(run_chat(st_punct, hit_q))["sources"]],
+                        [expected_title],
+                    )
+            for miss_q in (
+                f"Summarize {missing_name}.",
+                f'Summarize "{missing_name}".',
+                f"Can you summarize {missing_name}?",
+                f"What is in {missing_name}?",
+                f"Compare Report.xlsx and {missing_name}.",
+            ):
+                with self.subTest(miss_q=miss_q):
+                    self.assertEqual(workbook_scope(miss_q, punct_chunks), set())
+                    self.assertEqual(asyncio.run(idx_punct.search(miss_q)), [])
+                    self.assertEqual(asyncio.run(run_chat(st_punct, miss_q))["sources"], [])
 
-        # Comma-separated list of two workbooks where the second also contains an internal comma
-        compare_comma_q = "Compare Report.xlsx, Inventory, Report.xlsx."
-        self.assertEqual(workbook_scope(compare_comma_q, comma_chunks), {"attachment-101", "attachment-102"})
+        # Short-name control still resolves strictly to Office — Report.xlsx
         self.assertEqual(
-            {h["title"] for h in asyncio.run(idx_comma.search(compare_comma_q))},
-            {"Office — Report.xlsx", "Office — Inventory, Report.xlsx"},
+            [h["title"] for h in asyncio.run(idx_punct.search("Summarize Report.xlsx."))],
+            ["Office — Report.xlsx"],
         )
         self.assertEqual(
-            {s["title"] for s in asyncio.run(run_chat(st_comma, compare_comma_q))["sources"]},
-            {"Office — Report.xlsx", "Office — Inventory, Report.xlsx"},
+            [s["title"] for s in asyncio.run(run_chat(st_punct, "Summarize Report.xlsx."))["sources"]],
+            ["Office — Report.xlsx"],
         )
 
-        # Missing comma-containing or parenthesized filenames must NOT fall back to Report.xlsx
-        for comma_miss_q in (
-            "Summarize Missing, Report.xlsx.",
-            'Summarize "Missing, Report.xlsx".',
-            "Can you summarize Missing, Report.xlsx?",
-            "What is in Missing, Report.xlsx?",
-            "Summarize Missing (v2).xlsx.",
-            "Compare Report.xlsx and Missing, Report.xlsx.",
+        # Comma-separated list of two workbooks where the second also contains internal punctuation
+        for compare_q, expected_ids, expected_titles in (
+            (
+                "Compare Report.xlsx, Inventory, Report.xlsx.",
+                {"attachment-101", "attachment-102"},
+                {"Office — Report.xlsx", "Office — Inventory, Report.xlsx"},
+            ),
+            (
+                "Compare Report.xlsx and Dept. Report.xlsx.",
+                {"attachment-101", "attachment-103"},
+                {"Office — Report.xlsx", "Office — Dept. Report.xlsx"},
+            ),
         ):
-            with self.subTest(comma_miss_q=comma_miss_q):
-                self.assertEqual(workbook_scope(comma_miss_q, comma_chunks), set())
-                self.assertEqual(asyncio.run(idx_comma.search(comma_miss_q)), [])
-                self.assertEqual(asyncio.run(run_chat(st_comma, comma_miss_q))["sources"], [])
+            with self.subTest(compare_q=compare_q):
+                self.assertEqual(workbook_scope(compare_q, punct_chunks), expected_ids)
+                self.assertEqual({h["title"] for h in asyncio.run(idx_punct.search(compare_q))}, expected_titles)
+                self.assertEqual(
+                    {s["title"] for s in asyncio.run(run_chat(st_punct, compare_q))["sources"]},
+                    expected_titles,
+                )
 
     def test_owner_chat_exhaustive_explicit_workbook_search(self):
         origin = wiki_owner.WIKI_ORIGIN
