@@ -20,23 +20,33 @@ export const CAMPUS_ELM_ORGS = new Set([
   'deepseek-ai',
   'google',
   'microsoft',
+]);
+
+// University-hosted embedding-only orgs on EDINA ELM (not chat models in RAG backend ON_CAMPUS_ELM_ORGS).
+export const CAMPUS_ELM_EMBEDDING_ORGS = new Set([
   'snowflake',
 ]);
 
-export function classify(id) {
+export function classify(id, campusOrgs = null) {
   const s = String(id || '').trim();
   const low = s.toLowerCase();
   const slash = s.indexOf('/');
   const org = slash > 0 ? low.slice(0, slash) : '';
   const name = slash > 0 ? low.slice(slash + 1) : low;
-  // ELM's University-hosted vLLM models come from allowlisted open-weight orgs without cloud suffixes.
-  const local = slash > 0 && !!name && CAMPUS_ELM_ORGS.has(org) && !/(?::|-)cloud\b/i.test(name);
   let kind = 'chat';
   if (low.includes('embed')) kind = 'embedding';
   else if (/whisper|transcribe/.test(low)) kind = 'transcription';
   else if (/tts|dall-e|gpt-image|-audio|realtime/.test(low)) kind = 'other';
   else if (/moderation|safety|guard/.test(low)) kind = 'moderation';
   else if (/^(babbage|davinci)|^gpt-3\.5-turbo-instruct/.test(low)) kind = 'other';
+  // ELM's University-hosted vLLM models come from allowlisted open-weight orgs without cloud suffixes.
+  const orgSet = campusOrgs instanceof Set
+    ? campusOrgs
+    : (Array.isArray(campusOrgs)
+      ? new Set(campusOrgs.map(o => String(o || '').trim().toLowerCase()).filter(Boolean))
+      : CAMPUS_ELM_ORGS);
+  const allowedOrg = orgSet.has(org) || (!campusOrgs && kind === 'embedding' && CAMPUS_ELM_EMBEDDING_ORGS.has(org));
+  const local = slash > 0 && !!name && allowedOrg && !/(?::|-)cloud\b/i.test(name);
   let vision, reasoning, context;
   if (local) {
     vision = /qwen3\.5|mistral-small-4/.test(low);

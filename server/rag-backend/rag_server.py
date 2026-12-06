@@ -1456,9 +1456,11 @@ ON_CAMPUS_ELM_ORGS = frozenset(
 )
 
 
+_CLOUD_MODEL_TAG_RE = re.compile(r"(?::|-)cloud\b", re.IGNORECASE)
+
+
 def is_cloud_local_model_tag(model: str) -> bool:
-    low = (model or "").strip().lower()
-    return low.endswith((":cloud", "-cloud"))
+    return bool(_CLOUD_MODEL_TAG_RE.search((model or "").strip()))
 
 
 def is_university_hosted_elm_model(model: str) -> bool:
@@ -1466,7 +1468,12 @@ def is_university_hosted_elm_model(model: str) -> bool:
     if "/" not in raw:
         return False
     org, _, name = raw.partition("/")
-    return bool(name.strip()) and org.strip().lower() in ON_CAMPUS_ELM_ORGS
+    clean_name = name.strip()
+    return (
+        bool(clean_name)
+        and org.strip().lower() in ON_CAMPUS_ELM_ORGS
+        and not is_cloud_local_model_tag(clean_name)
+    )
 
 
 class ChatMessage(BaseModel):
@@ -1591,6 +1598,7 @@ async def health(response: Response = None, _auth: None = Depends(verify_token))
         "local_auto": bool(auto_model),
         "local_auto_complex_model": auto_model or None,
         "default_elm_model": DEFAULT_ELM_MODEL,
+        "on_campus_elm_orgs": sorted(ON_CAMPUS_ELM_ORGS),
         "max_concurrent_local_chats": MAX_CONCURRENT_LOCAL_CHATS,
         "ollama_num_ctx": OLLAMA_NUM_CTX,
         "ollama_think": OLLAMA_THINK,
@@ -1605,6 +1613,7 @@ async def models(response: Response = None, _auth: None = Depends(verify_token))
     return {
         "default_local_model": DEFAULT_LOCAL_MODEL,
         "default_elm_model": DEFAULT_ELM_MODEL,
+        "on_campus_elm_orgs": sorted(ON_CAMPUS_ELM_ORGS),
         "local_models": local_models,
     }
 

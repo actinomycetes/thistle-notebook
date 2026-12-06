@@ -228,7 +228,7 @@ export function buildCitationMarkdown(answer, sources = []) {
   return body ? `${body}\n\n${citeLine}` : citeLine;
 }
 
-export function validateRagRequest({ serverUrl, token, provider = 'local', model = '', elmKey = '', onCampusOnly = false, classifyModel = null }) {
+export function validateRagRequest({ serverUrl, token, provider = 'local', model = '', elmKey = '', onCampusOnly = false, classifyModel = null, onCampusElmOrgs = null }) {
   const norm = normalizeServerUrl(serverUrl);
   if (!norm.ok) return { ok: false, reason: norm.error };
   const tokCheck = validateHeaderSecret(token, 'Lab access token');
@@ -252,7 +252,7 @@ export function validateRagRequest({ serverUrl, token, provider = 'local', model
       };
     }
     if (onCampusOnly) {
-      const isLocalModel = mod && typeof classifyModel === 'function' ? !!classifyModel(mod)?.local : false;
+      const isLocalModel = !!mod && isCampusElmModel(mod, { classifyModel, onCampusElmOrgs });
       if (!isLocalModel) {
         return {
           ok: false,
@@ -350,14 +350,29 @@ export const CURATED_ELM_MODELS = [
 ];
 
 const _FALLBACK_CAMPUS_ORGS = new Set([
-  'qwen', 'meta-llama', 'mistralai', 'utter-project', 'deepseek-ai', 'google', 'microsoft', 'snowflake',
+  'qwen', 'meta-llama', 'mistralai', 'utter-project', 'deepseek-ai', 'google', 'microsoft',
 ]);
 
-function _fallbackIsCampusElm(id) {
+export function normalizeCampusElmOrgs(orgs) {
+  if (orgs instanceof Set) {
+    return new Set([...orgs].map(o => String(o || '').trim().toLowerCase()).filter(Boolean));
+  }
+  if (!Array.isArray(orgs)) return null;
+  return new Set(orgs.map(o => String(o || '').trim().toLowerCase()).filter(Boolean));
+}
+
+function _isCampusElmByOrgs(id, orgSet) {
   const s = String(id || '').trim().toLowerCase();
   const slash = s.indexOf('/');
   if (slash <= 0 || slash === s.length - 1) return false;
-  return _FALLBACK_CAMPUS_ORGS.has(s.slice(0, slash)) && !isLocalCloudModel(s.slice(slash + 1));
+  return orgSet.has(s.slice(0, slash)) && !isLocalCloudModel(s.slice(slash + 1));
+}
+
+export function isCampusElmModel(id, { classifyModel = null, onCampusElmOrgs = null } = {}) {
+  const serverSet = normalizeCampusElmOrgs(onCampusElmOrgs);
+  if (serverSet !== null) return _isCampusElmByOrgs(id, serverSet);
+  if (typeof classifyModel === 'function') return !!classifyModel(id)?.local;
+  return _isCampusElmByOrgs(id, _FALLBACK_CAMPUS_ORGS);
 }
 
 function _qwenPriority(id) {
@@ -365,6 +380,17 @@ function _qwenPriority(id) {
   if (s === DEFAULT_ELM_MODEL) return 2;
   if (/^qwen\//i.test(s)) return 1;
   return 0;
+}
+
+function _pickDefaultElmModel(sortedIds, { defaultElmModel = DEFAULT_ELM_MODEL, onCampusOnly = false, isLocalFn }) {
+  const enabled = sortedIds.filter(id => !onCampusOnly || isLocalFn(id));
+  if (!enabled.length) return sortedIds[0] || '';
+  return enabled.find(id => id === DEFAULT_ELM_MODEL)
+    || enabled.find(id => isLocalFn(id) && _qwenPriority(id) > 0)
+    || enabled.find(id => id === defaultElmModel && isLocalFn(id))
+    || enabled.find(id => isLocalFn(id))
+    || enabled.find(id => id === defaultElmModel)
+    || enabled[0];
 }
 
 export function formatLocalModelLabel(modelId, defaultLocalModel = '') {
@@ -379,9 +405,9 @@ export function formatLocalModelLabel(modelId, defaultLocalModel = '') {
   return isDefault ? `${id} (${desc} · Server default)` : `${id} (${desc})`;
 }
 
-export function formatElmModelLabel(modelId, defaultElmModel = '', classifyModel = null) {
+export function formatElmModelLabel(modelId, defaultElmModel = '', classifyModel = null, onCampusElmOrgs = null) {
   const id = String(modelId || '').trim();
-  const isLocal = typeof classifyModel === 'function' ? !!classifyModel(id)?.local : _fallbackIsCampusElm(id);
+  const isLocal = isCampusElmModel(id, { classifyModel, onCampusElmOrgs });
   const residency = isLocal
     ? 'University-hosted — allowed on-campus only'
     : 'External cloud — blocked in on-campus mode';
@@ -398,28 +424,36 @@ export function buildModelOptions({
   onCampusOnly = false,
   localAuto = false,
   classifyModel = null,
+  onCampusElmOrgs = null,
 } = {}) {
   const options = [];
   const seen = new Set();
 
   if (provider === 'elm') {
-    const raw = [...(Array.isArray(elmModels) && elmModels.length ? elmModels : CURATED_ELM_MODELS)];
-    if (defaultElmModel && !raw.includes(defaultElmModel)) raw.push(defaultElmModel);
-    const isLocalFn = id => (typeof classifyModel === 'function' ? !!classifyModel(id)?.local : _fallbackIsCampusElm(id));
+    const liveCatalog = Array.isArray(elmModels)
+      ? elmModels.map(id => String(id || '').trim()).filter(Boolean)
+      : [];
+    const hasLiveCatalog = liveCatalog.length > 0;
+    const raw = hasLiveCatalog ? liveCatalog : [...CURATED_ELM_MODELS];
+    if (!hasLiveCatalog && defaultElmModel && !raw.includes(defaultElmModel)) raw.push(defaultElmModel);
+    const isLocalFn = id => isCampusElmModel(id, { classifyModel, onCampusElmOrgs });
     const sorted = raw
       .map(id => String(id || '').trim())
       .filter(id => id && !seen.has(id) && seen.add(id))
       .sort((a, b) => (Number(isLocalFn(b)) - Number(isLocalFn(a))) || (_qwenPriority(b) - _qwenPriority(a)));
+    const effectiveDefault = _pickDefaultElmModel(sorted, { defaultElmModel, onCampusOnly, isLocalFn });
     for (const id of sorted) {
       const local = isLocalFn(id);
+      const isDefault = !!effectiveDefault && id === effectiveDefault;
       options.push({
         value: id,
-        label: formatElmModelLabel(id, defaultElmModel, classifyModel),
+        label: formatElmModelLabel(id, effectiveDefault, classifyModel, onCampusElmOrgs),
         disabled: !!onCampusOnly && !local,
+        isDefault,
       });
     }
   } else {
-    if (localAuto) options.push({ value: AUTO_MODEL_VALUE, label: 'Auto · Match model to the question', disabled: false });
+    if (localAuto) options.push({ value: AUTO_MODEL_VALUE, label: 'Auto · Match model to the question', disabled: false, isDefault: false });
     const raw = [...(Array.isArray(localModels) ? localModels : [])];
     if (defaultLocalModel && !raw.includes(defaultLocalModel)) raw.unshift(defaultLocalModel);
     const sorted = raw
@@ -431,11 +465,12 @@ export function buildModelOptions({
         value: id,
         label: formatLocalModelLabel(id, defaultLocalModel),
         disabled: !!onCampusOnly && isLocalCloudModel(id),
+        isDefault: !!defaultLocalModel && id === defaultLocalModel,
       });
     }
   }
 
-  options.push({ value: CUSTOM_MODEL_VALUE, label: 'Custom model ID…', disabled: false });
+  options.push({ value: CUSTOM_MODEL_VALUE, label: 'Custom model ID…', disabled: false, isDefault: false });
   return options;
 }
 
@@ -484,6 +519,7 @@ export function createWikiRag(ctx) {
   let serverModels = {
     defaultLocal: 'qwen2.5:7b',
     defaultElm: DEFAULT_ELM_MODEL,
+    onCampusElmOrgs: null,
     localModels: ['qwen2.5:7b', 'qwen2.5:14b'],
     localAuto: false,
     healthChecked: false,
@@ -551,21 +587,8 @@ export function createWikiRag(ctx) {
     return Array.isArray(live) ? live : [];
   }
 
-  function isCampusElmModel(id) {
-    return typeof classifyModel === 'function' ? !!classifyModel(id)?.local : _fallbackIsCampusElm(id);
-  }
-
   function pickDefaultOption(concrete, provider) {
-    if (provider === 'elm') {
-      return concrete.find(o => o.value === DEFAULT_ELM_MODEL && !o.disabled)
-        || concrete.find(o => !o.disabled && isCampusElmModel(o.value) && _qwenPriority(o.value) > 0)
-        || concrete.find(o => o.value === serverModels.defaultElm && !o.disabled && isCampusElmModel(o.value))
-        || concrete.find(o => !o.disabled && isCampusElmModel(o.value))
-        || concrete.find(o => o.value === serverModels.defaultElm && !o.disabled)
-        || concrete.find(o => !o.disabled)
-        || concrete[0];
-    }
-    return concrete.find(o => o.value === serverModels.defaultLocal && !o.disabled)
+    return concrete.find(o => o.isDefault && !o.disabled)
       || concrete.find(o => !o.disabled)
       || concrete[0];
   }
@@ -605,6 +628,7 @@ export function createWikiRag(ctx) {
       onCampusOnly: !!onCampusOnly?.(),
       localAuto: serverModels.localAuto || (!serverModels.healthChecked && desired === AUTO_MODEL_VALUE),
       classifyModel,
+      onCampusElmOrgs: serverModels.onCampusElmOrgs,
     });
     const res = populateSelectEl(cfgModelSelect, opts, desired, prov);
     cfgModel.hidden = !res.isCustom;
@@ -625,6 +649,7 @@ export function createWikiRag(ctx) {
       onCampusOnly: !!onCampusOnly?.(),
       localAuto: serverModels.localAuto || (!serverModels.healthChecked && desired === AUTO_MODEL_VALUE),
       classifyModel,
+      onCampusElmOrgs: serverModels.onCampusElmOrgs,
     });
     const res = populateSelectEl(quickModelSelect, opts, desired, prov);
     if (autoHint) {
@@ -662,6 +687,7 @@ export function createWikiRag(ctx) {
       onCampusOnly: !!onCampusOnly?.(),
       localAuto: serverModels.localAuto || (!serverModels.healthChecked && desired === AUTO_MODEL_VALUE),
       classifyModel,
+      onCampusElmOrgs: serverModels.onCampusElmOrgs,
     }).filter(o => o.value !== CUSTOM_MODEL_VALUE);
     const pick = pickDefaultOption(opts, prov);
     return pick?.value || (prov === 'elm' ? DEFAULT_ELM_MODEL : serverModels.defaultLocal);
@@ -738,6 +764,9 @@ export function createWikiRag(ctx) {
       if (typeof data?.default_elm_model === 'string' && data.default_elm_model.trim()) {
         serverModels.defaultElm = data.default_elm_model.trim();
       }
+      if (Array.isArray(data?.on_campus_elm_orgs)) {
+        serverModels.onCampusElmOrgs = normalizeCampusElmOrgs(data.on_campus_elm_orgs);
+      }
       if (Array.isArray(data?.local_models) && data.local_models.length) {
         serverModels.localModels = data.local_models.map(m => String(m || '').trim()).filter(Boolean);
         const lowModel = String(cfg.model || '').trim().toLowerCase();
@@ -801,6 +830,9 @@ export function createWikiRag(ctx) {
       }
       if (typeof data?.default_elm_model === 'string' && data.default_elm_model.trim()) {
         serverModels.defaultElm = data.default_elm_model.trim();
+      }
+      if (Array.isArray(data?.on_campus_elm_orgs)) {
+        serverModels.onCampusElmOrgs = normalizeCampusElmOrgs(data.on_campus_elm_orgs);
       }
       const chunks = Number(data?.indexed_chunks);
       const reindexing = data?.reindexing === true;
@@ -1238,6 +1270,7 @@ export function createWikiRag(ctx) {
       elmKey,
       onCampusOnly: !!onCampusOnly?.(),
       classifyModel,
+      onCampusElmOrgs: serverModels.onCampusElmOrgs,
     });
     if (!check.ok) {
       settingsPanel.hidden = false;
@@ -1506,6 +1539,7 @@ export function createWikiRag(ctx) {
     if (cfg.serverUrl !== norm.url || cfg.token !== cfgToken.value.trim()) {
       serverModels.localAuto = false;
       serverModels.healthChecked = false;
+      serverModels.onCampusElmOrgs = null;
     }
     cfg = {
       serverUrl: norm.url,

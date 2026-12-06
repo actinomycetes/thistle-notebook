@@ -31,6 +31,11 @@ import {
   validateHeaderSecret,
   validateRagRequest,
 } from '../mobile/js/rag-core.js';
+import { classify as classifyDesktopElm, CAMPUS_ELM_ORGS as DESKTOP_CAMPUS_ELM_ORGS } from '../js/elm.js';
+import {
+  buildModelOptions as buildDesktopModelOptions,
+  validateRagRequest as validateDesktopRagRequest,
+} from '../js/rag.js';
 
 function makeMemoryStorage() {
   const map = new Map();
@@ -381,20 +386,53 @@ test('normalizeTaggedGemmaModel handles both gemma4:12b and gemma4:26b case-inse
   );
 });
 
-test('ELM defaults to Qwen, classifies Snowflake as campus, and lists local/campus models before paid/cloud', () => {
+test('ELM picks available default from live catalog, uses curated fallback only when catalog is empty, and lists local before paid', () => {
   assert.equal(DEFAULT_ELM_MODEL, 'Qwen/Qwen3.5-397B-A17B-FP8');
-  assert.equal(classifyElmModel('Snowflake/snowflake-arctic-embed-l-v2.0').local, true);
 
-  const elmOpts = buildModelOptions({
-    provider: 'elm',
-    elmModels: ['gpt-4o', 'meta-llama/Llama-3.3-70B-Instruct', 'gpt-4o-mini', 'Qwen/Qwen3.5-397B-A17B-FP8'],
-  }).filter(o => o.value !== CUSTOM_MODEL_VALUE);
-  assert.deepEqual(
-    elmOpts.map(o => o.value),
-    ['Qwen/Qwen3.5-397B-A17B-FP8', 'meta-llama/Llama-3.3-70B-Instruct', 'gpt-4o', 'gpt-4o-mini'],
-  );
-  assert.equal(elmOpts[0].isDefault, true);
+  // 1. Live catalog missing Qwen MUST NOT append unavailable Qwen/Qwen3.5-397B-A17B-FP8
+  for (const build of [buildModelOptions, buildDesktopModelOptions]) {
+    const onlyMistral = build({
+      provider: 'elm',
+      elmModels: ['mistralai/available'],
+      classifyModel: classifyDesktopElm,
+    }).filter(o => o.value !== CUSTOM_MODEL_VALUE);
+    assert.deepEqual(onlyMistral.map(o => o.value), ['mistralai/available']);
+    assert.equal(onlyMistral[0].isDefault, true);
+    assert.equal(onlyMistral.some(o => o.value === DEFAULT_ELM_MODEL), false);
 
+    // Mixed live catalog missing Qwen still prefers available campus model over paid and never injects Qwen
+    const mixedNoQwen = build({
+      provider: 'elm',
+      elmModels: ['gpt-4o', 'mistralai/available'],
+      classifyModel: classifyDesktopElm,
+    }).filter(o => o.value !== CUSTOM_MODEL_VALUE);
+    assert.deepEqual(mixedNoQwen.map(o => o.value), ['mistralai/available', 'gpt-4o']);
+    assert.equal(mixedNoQwen[0].isDefault, true);
+    assert.equal(mixedNoQwen[1].isDefault, false);
+
+    // 2. Live catalog containing Qwen lists Qwen first and marks it as default ahead of other campus & paid models
+    const withQwen = build({
+      provider: 'elm',
+      elmModels: ['gpt-4o', 'meta-llama/Llama-3.3-70B-Instruct', 'gpt-4o-mini', 'Qwen/Qwen3.5-397B-A17B-FP8'],
+      classifyModel: classifyDesktopElm,
+    }).filter(o => o.value !== CUSTOM_MODEL_VALUE);
+    assert.deepEqual(
+      withQwen.map(o => o.value),
+      ['Qwen/Qwen3.5-397B-A17B-FP8', 'meta-llama/Llama-3.3-70B-Instruct', 'gpt-4o', 'gpt-4o-mini'],
+    );
+    assert.equal(withQwen[0].isDefault, true);
+
+    // 3. Missing/empty live catalog falls back to curated list with Qwen default
+    const curated = build({
+      provider: 'elm',
+      elmModels: [],
+      classifyModel: classifyDesktopElm,
+    }).filter(o => o.value !== CUSTOM_MODEL_VALUE);
+    assert.equal(curated[0].value, DEFAULT_ELM_MODEL);
+    assert.equal(curated[0].isDefault, true);
+  }
+
+  // 4. Local Ollama lists locally hosted models ahead of :cloud tags
   const localOpts = buildModelOptions({
     provider: 'local',
     localModels: ['deepseek:cloud', 'qwen2.5:7b', 'qwen3:32b-cloud', 'gemma4:12b'],
@@ -404,4 +442,94 @@ test('ELM defaults to Qwen, classifies Snowflake as campus, and lists local/camp
     localOpts.map(o => o.value),
     ['qwen2.5:7b', 'gemma4:12b', 'deepseek:cloud', 'qwen3:32b-cloud'],
   );
+});
+
+test('desktop and mobile residency policies agree with backend default and adopt server-advertised on_campus_elm_orgs', () => {
+  // Embedding-only Snowflake stays on-campus in js/elm.js for direct ELM embeddings,
+  // while Snowflake chat models are NOT on-campus under default RAG server policy.
+  assert.equal(classifyDesktopElm('Snowflake/snowflake-arctic-embed-l-v2.0').local, true);
+  assert.equal(classifyDesktopElm('Snowflake/example-chat').local, false);
+  assert.equal(classifyElmModel('Snowflake/example-chat').local, false);
+  assert.equal(classifyDesktopElm('Qwen/Qwen3.5-397B-A17B-FP8').local, true);
+  assert.equal(classifyElmModel('Qwen/Qwen3.5-397B-A17B-FP8').local, true);
+
+  // Default chat org allowlist matches backend ON_CAMPUS_ELM_ORG_PREFIXES default
+  assert.deepEqual(
+    [...DESKTOP_CAMPUS_ELM_ORGS].sort(),
+    ['deepseek-ai', 'google', 'meta-llama', 'microsoft', 'mistralai', 'qwen', 'utter-project'],
+  );
+
+  // Under default policy, both clients block Snowflake/example-chat and allow Qwen with onCampusOnly=true
+  for (const validate of [validateRagRequest, validateDesktopRagRequest]) {
+    assert.equal(
+      validate({
+        serverUrl: 'https://lab-wiki-rag.tagawa-lab.org',
+        token: 'tok',
+        provider: 'elm',
+        model: 'Snowflake/example-chat',
+        elmKey: 'elm-123',
+        onCampusOnly: true,
+        classifyModel: classifyDesktopElm,
+      }).ok,
+      false,
+    );
+    assert.equal(
+      validate({
+        serverUrl: 'https://lab-wiki-rag.tagawa-lab.org',
+        token: 'tok',
+        provider: 'elm',
+        model: 'Qwen/Qwen3.5-397B-A17B-FP8',
+        elmKey: 'elm-123',
+        onCampusOnly: true,
+        classifyModel: classifyDesktopElm,
+      }).ok,
+      true,
+    );
+  }
+
+  // When server advertises a narrower policy (e.g. ['mistralai']), UI disables/blocks Qwen and allows mistralai
+  for (const [build, validate] of [
+    [buildModelOptions, validateRagRequest],
+    [buildDesktopModelOptions, validateDesktopRagRequest],
+  ]) {
+    const restricted = build({
+      provider: 'elm',
+      elmModels: ['Qwen/Qwen3.5-397B-A17B-FP8', 'mistralai/available'],
+      onCampusOnly: true,
+      classifyModel: classifyDesktopElm,
+      onCampusElmOrgs: ['mistralai'],
+    }).filter(o => o.value !== CUSTOM_MODEL_VALUE);
+    assert.equal(restricted[0].value, 'mistralai/available');
+    assert.equal(restricted[0].disabled, false);
+    assert.equal(restricted[0].isDefault, true);
+    assert.equal(restricted[1].value, 'Qwen/Qwen3.5-397B-A17B-FP8');
+    assert.equal(restricted[1].disabled, true);
+
+    assert.equal(
+      validate({
+        serverUrl: 'https://lab-wiki-rag.tagawa-lab.org',
+        token: 'tok',
+        provider: 'elm',
+        model: 'Qwen/Qwen3.5-397B-A17B-FP8',
+        elmKey: 'elm-123',
+        onCampusOnly: true,
+        classifyModel: classifyDesktopElm,
+        onCampusElmOrgs: ['mistralai'],
+      }).ok,
+      false,
+    );
+    assert.equal(
+      validate({
+        serverUrl: 'https://lab-wiki-rag.tagawa-lab.org',
+        token: 'tok',
+        provider: 'elm',
+        model: 'Snowflake/example-chat',
+        elmKey: 'elm-123',
+        onCampusOnly: true,
+        classifyModel: classifyDesktopElm,
+        onCampusElmOrgs: ['qwen', 'snowflake'],
+      }).ok,
+      true,
+    );
+  }
 });

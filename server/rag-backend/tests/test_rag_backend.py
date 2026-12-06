@@ -1353,6 +1353,37 @@ class SecurityAndHardeningTests(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_on_campus_elm_orgs_advertised_and_aligned_with_residency_policy(self) -> None:
+        async def run() -> None:
+            health_payload = await rag_server.health(_auth=None)
+            models_payload = await rag_server.models(_auth=None)
+            expected = sorted(rag_server.ON_CAMPUS_ELM_ORGS)
+            self.assertEqual(health_payload["on_campus_elm_orgs"], expected)
+            self.assertEqual(models_payload["on_campus_elm_orgs"], expected)
+            self.assertNotIn("snowflake", expected)
+            self.assertIn("qwen", expected)
+
+            # Default policy blocks Snowflake/example-chat and cloud-tagged names, allows Qwen
+            self.assertFalse(rag_server.is_university_hosted_elm_model("Snowflake/example-chat"))
+            self.assertFalse(rag_server.is_university_hosted_elm_model("Qwen/example:cloud"))
+            self.assertFalse(rag_server.is_university_hosted_elm_model("Qwen/example-cloud"))
+            self.assertTrue(rag_server.is_university_hosted_elm_model("Qwen/Qwen3.5-397B-A17B-FP8"))
+
+            with self.assertRaises(rag_server.HTTPException) as ctx:
+                await rag_server.chat(
+                    rag_server.ChatRequest(
+                        query="Test",
+                        provider="elm",
+                        model="Snowflake/example-chat",
+                        elm_api_key="elm-test-key",
+                        on_campus_only=True,
+                    ),
+                    _auth=None,
+                )
+            self.assertEqual(ctx.exception.status_code, 400)
+
+        asyncio.run(run())
+
 
 if __name__ == "__main__":
     unittest.main()

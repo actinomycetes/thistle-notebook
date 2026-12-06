@@ -24,11 +24,11 @@ import {
   makeId,
   makeSessionTitle,
   normalizeServerUrl,
+  normalizeCampusElmOrgs,
   normalizeInventoryBoxes,
   normalizeTaggedGemmaModel,
   normalizeTopK,
   parseSseLines,
-  qwenPriority,
   saveConfig as storeConfig,
   saveSessions as storeSessions,
   sessionToHistory,
@@ -80,6 +80,7 @@ let elmModels = [];
 let serverModels = {
   defaultLocal: 'qwen2.5:7b',
   defaultElm: DEFAULT_ELM_MODEL,
+  onCampusElmOrgs: null,
   localModels: ['qwen2.5:7b', 'qwen2.5:14b'],
   localAuto: false,
   healthChecked: false,
@@ -212,18 +213,8 @@ function availableModelSelection(model, provider) {
   return model;
 }
 
-function pickDefaultOption(concrete, provider) {
-  if (provider === 'elm') {
-    const isLocal = id => !!classifyElmModel(id)?.local;
-    return concrete.find(o => o.value === DEFAULT_ELM_MODEL && !o.disabled)
-      || concrete.find(o => !o.disabled && isLocal(o.value) && qwenPriority(o.value) > 0)
-      || concrete.find(o => o.value === serverModels.defaultElm && !o.disabled && isLocal(o.value))
-      || concrete.find(o => !o.disabled && isLocal(o.value))
-      || concrete.find(o => o.value === serverModels.defaultElm && !o.disabled)
-      || concrete.find(o => !o.disabled)
-      || concrete[0];
-  }
-  return concrete.find(o => o.value === serverModels.defaultLocal && !o.disabled)
+function pickDefaultOption(concrete) {
+  return concrete.find(o => o.isDefault && !o.disabled)
     || concrete.find(o => !o.disabled)
     || concrete[0];
 }
@@ -243,8 +234,9 @@ function currentEffectiveModel(provider = cfg.provider, model = cfg.model, onCam
     onCampusOnly: onCampus,
     localAuto: serverModels.localAuto || (!serverModels.healthChecked && desired === AUTO_MODEL_VALUE),
     classifyModel: classifyElmModel,
+    onCampusElmOrgs: serverModels.onCampusElmOrgs,
   }).filter(o => o.value !== CUSTOM_MODEL_VALUE);
-  const pick = pickDefaultOption(opts, prov);
+  const pick = pickDefaultOption(opts);
   return pick?.value || (prov === 'elm' ? DEFAULT_ELM_MODEL : serverModels.defaultLocal);
 }
 
@@ -364,6 +356,9 @@ async function refreshServerModels(url, headers, reqId) {
     if (typeof data?.default_elm_model === 'string' && data.default_elm_model.trim()) {
       serverModels.defaultElm = data.default_elm_model.trim();
     }
+    if (Array.isArray(data?.on_campus_elm_orgs)) {
+      serverModels.onCampusElmOrgs = normalizeCampusElmOrgs(data.on_campus_elm_orgs);
+    }
     if (Array.isArray(data?.local_models) && data.local_models.length) {
       serverModels.localModels = data.local_models.map(m => String(m || '').trim()).filter(Boolean);
       if (cfg.provider === 'local') {
@@ -442,6 +437,9 @@ async function checkHealth(quiet = false, poll = false) {
     }
     if (typeof data?.default_elm_model === 'string' && data.default_elm_model.trim()) {
       serverModels.defaultElm = data.default_elm_model.trim();
+    }
+    if (Array.isArray(data?.on_campus_elm_orgs)) {
+      serverModels.onCampusElmOrgs = normalizeCampusElmOrgs(data.on_campus_elm_orgs);
     }
 
     const chunks = Number(data?.indexed_chunks);
@@ -922,6 +920,7 @@ async function sendQuery(rawQuery) {
     topK: cfg.topK,
     onCampusOnly: !!cfg.onCampusOnly,
     classifyModel: classifyElmModel,
+    onCampusElmOrgs: serverModels.onCampusElmOrgs,
   });
   if (!check.ok) {
     openSettingsSheet();
@@ -1127,6 +1126,7 @@ function renderModelSheet() {
     onCampusOnly: !!cfg.onCampusOnly,
     localAuto: serverModels.localAuto,
     classifyModel: classifyElmModel,
+    onCampusElmOrgs: serverModels.onCampusElmOrgs,
   });
 
   const activeVal = currentEffectiveModel(prov, cfg.model);
@@ -1219,6 +1219,7 @@ function renderSettingsModelSelect(providerOverride = null, modelOverride = null
     onCampusOnly: !!cfgOnCampusOnly.checked,
     localAuto: serverModels.localAuto || (!serverModels.healthChecked && desired === AUTO_MODEL_VALUE),
     classifyModel: classifyElmModel,
+    onCampusElmOrgs: serverModels.onCampusElmOrgs,
   });
 
   cfgModelSelect.replaceChildren(
@@ -1227,7 +1228,7 @@ function renderSettingsModelSelect(providerOverride = null, modelOverride = null
 
   const concrete = opts.filter(o => o.value !== CUSTOM_MODEL_VALUE);
   if (!desired) {
-    const pick = pickDefaultOption(concrete, prov);
+    const pick = pickDefaultOption(concrete);
     if (pick) cfgModelSelect.value = pick.value;
     cfgCustomModel.hidden = true;
     cfgCustomModel.value = '';
@@ -1382,6 +1383,7 @@ async function handleSaveSettings() {
   if (cfg.serverUrl !== norm.url || cfg.token !== tokCheck.value) {
     serverModels.localAuto = false;
     serverModels.healthChecked = false;
+    serverModels.onCampusElmOrgs = null;
   }
 
   cfg = {
