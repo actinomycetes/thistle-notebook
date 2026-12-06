@@ -485,11 +485,11 @@ def _is_inventory_followup(raw, prior_entities=()):
         or _EXPLICIT_CONTINUATION.search(raw)
     ):
         return True
+    if prior_entities and _matched_entity_spans(raw, prior_entities):
+        return True
     if _SELF_CONTAINED_QUESTION.search(raw):
         return False
     if _FOLLOWUP_INVENTORY_CUE.search(raw):
-        return True
-    if prior_entities and _matched_entity_spans(raw, prior_entities):
         return True
     if _LOOSE_FOLLOWUP_ELLIPSIS.search(raw):
         return True
@@ -536,11 +536,20 @@ def _eligible_inventory_ids(chunk):
     return ids
 
 
-def _scope_matches_domain(scope, domain, chunks):
-    """Return True if at least one chunk in `scope` belongs to `domain`."""
-    if not scope or not domain or not chunks:
-        return True
-    return any(in_inventory_scope(c, scope) and _chunk_matches_domain(c, domain) for c in chunks)
+def _scope_domains(scope, chunks):
+    """Return inventory domains explicitly signalled by chunks inside `scope`."""
+    if not scope or not chunks:
+        return set()
+    domains = set()
+    for chunk in chunks:
+        if not in_inventory_scope(chunk, scope):
+            continue
+        label = f"{chunk.get('title', '')} {chunk.get('section', '')}"
+        if _PLASMID_DOMAIN_TITLE.search(label):
+            domains.add("plasmid")
+        if _CELL_DOMAIN_TITLE.search(label):
+            domains.add("cell")
+    return domains
 
 
 def resolve_inventory_context(query, history=(), chunks=(), *, indexed_entities=None):
@@ -626,13 +635,10 @@ def resolve_inventory_context(query, history=(), chunks=(), *, indexed_entities=
     # Release inherited scope if the follow-up explicitly switches inventory domains
     # (e.g. Turn 1: "Line-A7 in Cell Database" -> Turn 2: "Do we have plasmid pLV-701?").
     current_domain = _domain_preference(cleaned)
-    if (
-        named_scope is None
-        and effective_scope
-        and current_domain
-        and not _scope_matches_domain(effective_scope, current_domain, chunks)
-    ):
-        effective_scope = None
+    if named_scope is None and effective_scope and current_domain:
+        scope_domains = _scope_domains(effective_scope, chunks)
+        if scope_domains and current_domain not in scope_domains:
+            effective_scope = None
 
     current_has_inv_cue = bool(LOOKUP.search(cleaned) or ITEM_ID.search(cleaned))
     if current_has_inv_cue:
