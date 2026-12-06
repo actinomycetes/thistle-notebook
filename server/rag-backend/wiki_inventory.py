@@ -31,7 +31,8 @@ _QUOTED_WORKBOOK_RE = re.compile(
     r"""(?<!\w)\u2018(?P<csq>[^\u2019\r\n]+?\.(?:xlsx|xlsm|xls|csv|tsv))[.?!]?\u2019)""",
     re.I,
 )
-_CLAUSE_SPLIT_RE = re.compile(r'(?:[:;,(\[\n?!"\u201c\u201d]|\.(?=\s))')
+_HARD_BOUNDARY_RE = re.compile(r'(?:[\n?!"\u201c\u201d]|\.(?=\s))')
+_LEADING_SEP_RE = re.compile(r"^[,\s;]+")
 _LEADING_DET_RE = re.compile(
     r"^(?:the|this|that|our|my|your)\s+"
     r"(?:(?:attached|linked|indexed)\s+)?"
@@ -41,9 +42,9 @@ _LEADING_DET_RE = re.compile(
 _DIRECT_WORKBOOK_CMD_RE = re.compile(
     r"^(?:"
     r"(?:and|or|vs\.?|versus|with|plus|&)\s+|"
-    r"(?:(?:please|pls|kindly)\s+)?"
+    r"(?:(?:please|pls|kindly),?\s+)?"
     r"(?:(?:can|could|would|will)\s+you\s+)?"
-    r"(?:(?:please|pls|kindly)\s+)?"
+    r"(?:(?:please|pls|kindly),?\s+)?"
     r"(?:"
     r"summarize|summarise|describe|explain|review|analyze|analyse|inspect|examine|"
     r"check|verify|audit|validate|read|open|view|compare|diff|contrast|"
@@ -54,9 +55,9 @@ _DIRECT_WORKBOOK_CMD_RE = re.compile(
     re.I,
 )
 _SEARCH_WORKBOOK_CMD_RE = re.compile(
-    r"^(?:(?:please|pls|kindly)\s+)?"
+    r"^(?:(?:please|pls|kindly),?\s+)?"
     r"(?:(?:can|could|would|will)\s+you\s+)?"
-    r"(?:(?:please|pls|kindly)\s+)?"
+    r"(?:(?:please|pls|kindly),?\s+)?"
     r"(?:find|locate|look\s+up|lookup|search(?:\s+for)?|query|extract|list|show(?:\s+me)?|"
     r"display|fetch|get|give\s+me|tell\s+me\s+about|scan)\s+",
     re.I,
@@ -684,15 +685,23 @@ def _with_optional_determiner_stripped(candidate):
 def _parse_bare_workbook_targets(segment, ext_start_in_segment):
     """Parse the exact requested unquoted filename target(s) from a query segment before consulting the index.
 
-    For direct commands like `Summarize Annual Inventory Report.xlsx.` or `Compare Parts.xlsx and
-    Annual Inventory Report.xlsx.`, the entire target after the command/connector is parsed as a single
-    exact filename so interior words (e.g. `Inventory`) cannot split the name into a shorter suffix.
+    Splits only on sentence/mask boundaries (not internal filename punctuation like commas or
+    parentheses) and recognizes single-target commands first so filenames such as
+    `Inventory, Report.xlsx` or `Annual Inventory Report.xlsx` are matched as complete targets.
     """
     prefix_before_ext = segment[:ext_start_in_segment]
-    last_delim = None
-    for m in _CLAUSE_SPLIT_RE.finditer(prefix_before_ext):
-        last_delim = m
-    clause = (segment[last_delim.end():] if last_delim else segment).strip()
+    last_hard = None
+    for m in _HARD_BOUNDARY_RE.finditer(prefix_before_ext):
+        last_hard = m
+    clause = (segment[last_hard.end():] if last_hard else segment).strip()
+    # Strip a leading list separator immediately following a previous workbook/URL reference
+    # (e.g. "Compare Parts.xlsx, Budget.xlsx") without touching commas inside the filename itself.
+    clause = _LEADING_SEP_RE.sub("", clause).strip()
+    # Unwrap a leading open paren/bracket only when it wraps the entire target (no closing pair before ext).
+    if clause.startswith("(") and ")" not in clause:
+        clause = clause[1:].strip()
+    elif clause.startswith("[") and "]" not in clause:
+        clause = clause[1:].strip()
     if not clause:
         return ()
 
@@ -720,7 +729,13 @@ def _parse_bare_workbook_targets(segment, ext_start_in_segment):
         tail = clause[intro_matches[-1].end():].strip()
         return _with_optional_determiner_stripped(tail)
 
-    # 4. Standalone filename with no framing command (e.g. "Annual Inventory Report.xlsx")
+    # 4. Label prefix like "File: Report.xlsx" (only when not matched by a command/clause above)
+    ext_len = len(segment) - ext_start_in_segment
+    colon_pos = clause.rfind(": ", 0, max(0, len(clause) - ext_len))
+    if colon_pos >= 0:
+        return _with_optional_determiner_stripped(clause[colon_pos + 2 :])
+
+    # 5. Standalone filename with no framing command (e.g. "Inventory, Report.xlsx")
     return _with_optional_determiner_stripped(clause)
 
 

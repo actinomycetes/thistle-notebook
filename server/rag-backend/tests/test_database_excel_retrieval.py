@@ -570,6 +570,73 @@ class DatabaseExcelRetrievalTests(unittest.TestCase):
             [],
         )
 
+        # 3. Internal filename punctuation (commas, parentheses): exact match wins and missing names return []
+        comma_chunks = [
+            *base_chunks,
+            *rag.parse_and_chunk_markdown(sync.render_markdown(
+                "Office — Inventory, Report.xlsx",
+                "attachment-102",
+                f"{WIKI_BASE}/pages/viewpage.action?pageId=100&preview=%2F100%2F102%2FInventory%2C+Report.xlsx",
+                "## Worksheet CommaInv\n\nRow 2 | A (Item): Desk | B (Count): 14",
+                parent_id="100",
+                ancestor_ids=("100",),
+            )),
+            *rag.parse_and_chunk_markdown(sync.render_markdown(
+                "Office — Report (v2).xlsx",
+                "attachment-103",
+                f"{WIKI_BASE}/pages/viewpage.action?pageId=100&preview=%2F100%2F103%2FReport+%28v2%29.xlsx",
+                "## Worksheet V2\n\nRow 2 | A (Revision): 2 | B (Total): 250",
+                parent_id="100",
+                ancestor_ids=("100",),
+            )),
+        ]
+        idx_comma, st_comma = make_index(comma_chunks)
+
+        for comma_hit_q, expected_id, expected_title in (
+            ("Summarize Inventory, Report.xlsx.", "attachment-102", "Office — Inventory, Report.xlsx"),
+            ('Summarize "Inventory, Report.xlsx".', "attachment-102", "Office — Inventory, Report.xlsx"),
+            ("Can you summarize Inventory, Report.xlsx?", "attachment-102", "Office — Inventory, Report.xlsx"),
+            ("What is in Inventory, Report.xlsx?", "attachment-102", "Office — Inventory, Report.xlsx"),
+            ("Summarize Report (v2).xlsx.", "attachment-103", "Office — Report (v2).xlsx"),
+            ("Summarize Report.xlsx.", "attachment-101", "Office — Report.xlsx"),
+        ):
+            with self.subTest(comma_hit_q=comma_hit_q):
+                self.assertEqual(workbook_scope(comma_hit_q, comma_chunks), {expected_id})
+                self.assertEqual(
+                    [h["title"] for h in asyncio.run(idx_comma.search(comma_hit_q))],
+                    [expected_title],
+                )
+                self.assertEqual(
+                    [s["title"] for s in asyncio.run(run_chat(st_comma, comma_hit_q))["sources"]],
+                    [expected_title],
+                )
+
+        # Comma-separated list of two workbooks where the second also contains an internal comma
+        compare_comma_q = "Compare Report.xlsx, Inventory, Report.xlsx."
+        self.assertEqual(workbook_scope(compare_comma_q, comma_chunks), {"attachment-101", "attachment-102"})
+        self.assertEqual(
+            {h["title"] for h in asyncio.run(idx_comma.search(compare_comma_q))},
+            {"Office — Report.xlsx", "Office — Inventory, Report.xlsx"},
+        )
+        self.assertEqual(
+            {s["title"] for s in asyncio.run(run_chat(st_comma, compare_comma_q))["sources"]},
+            {"Office — Report.xlsx", "Office — Inventory, Report.xlsx"},
+        )
+
+        # Missing comma-containing or parenthesized filenames must NOT fall back to Report.xlsx
+        for comma_miss_q in (
+            "Summarize Missing, Report.xlsx.",
+            'Summarize "Missing, Report.xlsx".',
+            "Can you summarize Missing, Report.xlsx?",
+            "What is in Missing, Report.xlsx?",
+            "Summarize Missing (v2).xlsx.",
+            "Compare Report.xlsx and Missing, Report.xlsx.",
+        ):
+            with self.subTest(comma_miss_q=comma_miss_q):
+                self.assertEqual(workbook_scope(comma_miss_q, comma_chunks), set())
+                self.assertEqual(asyncio.run(idx_comma.search(comma_miss_q)), [])
+                self.assertEqual(asyncio.run(run_chat(st_comma, comma_miss_q))["sources"], [])
+
     def test_owner_chat_exhaustive_explicit_workbook_search(self):
         origin = wiki_owner.WIKI_ORIGIN
         chunks = [
