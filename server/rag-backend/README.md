@@ -2,6 +2,37 @@
 
 Companion FastAPI + Playwright hybrid RAG service for the **📘 AI Assist** drawer in Thistle Notebook.
 
+## Wiki PAT activation pilot
+
+Run the pilot separately from the production RAG service. It checks an Edinburgh wiki personal access token using the current-user REST endpoint and exchanges it for a 15-minute in-memory pilot session. Desktop and mobile AI Assist are locked until verification. The pilot chat uses a synthetic answer, and the pilot server does not load the wiki index or use an inference provider.
+
+```bash
+cd server/rag-backend
+python -m uvicorn pat_pilot:app --host 127.0.0.1 --port 8766
+```
+
+Open the [desktop pilot](http://127.0.0.1:8766/?wiki-pat-pilot=1) or the [mobile pilot](http://127.0.0.1:8766/mobile/?wiki-pat-pilot=1) in a browser on the machine running the server. Enter the university wiki PAT in AI Assist Settings. The browser does not save the PAT, pilot session, or pilot chat. Reloading the tab requires verification again.
+
+The **How to create a wiki PAT** help in both frontends opens Edinburgh's wiki and shows the steps under **Settings → Personal access tokens**. Copy the token before closing the creation dialog and use it only in the PAT field.
+
+The pilot accepts PATs only on HTTP or HTTPS origins at `127.0.0.1` or `localhost`. Hosted copies show instructions for opening the local pilot. From the repository root, run `npm run test:wiki-pat-pilot` with Playwright and Chromium installed. Set `PAT_PILOT_TEST_PYTHON` to the interpreter with the backend dependencies if it differs from `python3`. The test starts a temporary service that verifies synthetic PATs.
+
+## Owner PAT access
+
+Owner access is disabled by default. To enable it, set `WIKI_PAT_OWNER_USER_KEY` in the private backend environment to the stable `userKey` returned by the Edinburgh wiki's `GET /rest/api/user/current` for the owner's PAT. Set it from the approved host and keep the PAT out of environment files, commands, and logs. Run a wiki sync and reindex after upgrading so cached sources have page IDs and pinned attachment versions. Use loopback Ollama with local embedding and chat models and `OLLAMA_NO_CLOUD=1` in the Ollama service environment.
+
+Open [desktop owner access](https://actinomycetes.github.io/thistle-notebook/?wiki-owner=1) or [mobile owner access](https://actinomycetes.github.io/thistle-notebook/mobile/?wiki-owner=1), then verify the PAT in AI Assist Settings. The owner uses their PAT alone and can search without signing into the wiki in that browser. The tab keeps its PAT and chat in memory. The existing lab-token endpoints continue to serve the shared interface and run indexing.
+
+Owner queries reuse the shared index. For each request the wiki verifies the owner's identity and the candidate sources. Page excerpts must match the owner's current rendered page. An attachment must be readable, have a readable parent, and match the indexed version. Sources and inventory graphics use only verified evidence. Each query starts with fresh evidence, so include any item name or ID again in a follow-up.
+
+If the wiki rejects a previously verified PAT, AI Assist locks and shows how to create and verify a replacement in Settings. When the wiki refuses owner access for that account, AI Assist displays an access message.
+
+## Nightly crawler sign-in alerts
+
+Before exporting pages, the nightly sync verifies its saved SSO session. If the wiki requires sign-in, the job stops before replacing the export or index. It logs the action needed and writes an empty, private `.login-required` marker next to the configured `AUTH_STATE_FILE`. Desktop and mobile AI Assist show a warning while that marker is present. Both check on connection and about every five minutes while open. Search continues against the last completed index.
+
+The crawler operator runs `python sync_wiki.py --login` on the crawler host using the deployment environment, completes university SSO, and reruns the nightly job or waits for the next scheduled run. A verified interactive login or a successful sync clears the warning. Wiki outages do not create a sign-in warning.
+
 ## Architecture
 
 - **`sync_wiki.py`** — Exports Confluence wiki pages (via an authenticated browser session saved in `auth_state.json`), linearizes HTML tables into self-contained `- **Column**: Value | ...` records so plasmid/cell-line rows stay paired with their headers across chunks, writes Markdown with frontmatter under `wiki_export/`, and triggers `POST /api/reindex`.

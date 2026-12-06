@@ -2,6 +2,7 @@
 .env
 lab_token.txt
 auth_state.json
+*.login-required
 
 # Generated wiki export, vector/BM25 indices, and logs
 wiki_export/

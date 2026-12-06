@@ -69,11 +69,13 @@ _load_dotenv_file(resolve_env_file())
 from wiki_attachments import IMAGE_SUFFIXES, MAX_BYTES, SUPPORTED, extract_sections
 from wiki_inventory import inventory_scopes
 from wiki_protocols import protocol_scopes
+from wiki_sync_status import crawler_login_marker, set_crawler_login_required
 
 WIKI_BASE_URL = os.getenv("WIKI_BASE_URL", "https://www.wiki.ed.ac.uk").rstrip("/")
 WIKI_SPACE_KEY = os.getenv("WIKI_SPACE_KEY", "TAG")
 WIKI_EXPORT_DIR = Path(os.getenv("WIKI_EXPORT_DIR", str(BASE_DIR / "wiki_export")))
 AUTH_STATE_FILE = Path(os.getenv("AUTH_STATE_FILE", str(BASE_DIR / "auth_state.json")))
+CRAWLER_LOGIN_MARKER = crawler_login_marker(BASE_DIR)
 LAB_TOKEN_FILE = Path(os.getenv("LAB_TOKEN_FILE", str(BASE_DIR / "lab_token.txt")))
 RAG_SERVER_URL = os.getenv("RAG_SERVER_URL", "http://127.0.0.1:8000").rstrip("/")
 
@@ -228,18 +230,20 @@ def render_markdown(
     scopes=(),
     ancestor_ids=(),
     protocol_scopes=(),
+    attachment_version=None,
 ) -> str:
     clean_title = (title or "Untitled").replace('"', "'").replace("\n", " ").strip()
     parent = f'parent_id: "{parent_id}"\n' if parent_id else ""
     inventory = f'inventory_scopes: "{",".join(scopes)}"\n' if scopes else ""
     protocols = f'protocol_scopes: "{",".join(protocol_scopes)}"\n' if protocol_scopes else ""
     lineage = f'ancestor_ids: "{",".join(ancestor_ids)}"\n' if ancestor_ids else ""
+    version = f'attachment_version: "{attachment_version}"\n' if type(attachment_version) is int else ""
     return (
         "---\n"
         f'title: "{clean_title}"\n'
         f'id: "{page_id}"\n'
         f'url: "{url}"\n'
-        f"{parent}{inventory}{protocols}{lineage}"
+        f"{parent}{inventory}{protocols}{lineage}{version}"
         "---\n\n"
         f"{body_md}\n"
     )
@@ -277,6 +281,29 @@ def _restrict_file_permissions(path: Path) -> None:
         os.chmod(path, 0o600)
 
 
+class CrawlerLoginRequired(RuntimeError):
+    """The crawler needs a fresh interactive wiki login."""
+
+
+def verify_crawler_session(api, base_url: str) -> None:
+    response = api.get(f"{base_url.rstrip('/')}/rest/api/user/current", max_redirects=0)
+    try:
+        if response.status in (301, 302, 303, 307, 308, 401, 403):
+            raise CrawlerLoginRequired("The saved wiki login was rejected.")
+        if not response.ok:
+            raise RuntimeError(f"Wiki session check returned HTTP {response.status}.")
+        try:
+            user = response.json()
+        except ValueError as exc:
+            raise RuntimeError("The wiki session check did not return JSON.") from exc
+        if isinstance(user, dict) and user.get("type") == "anonymous":
+            raise CrawlerLoginRequired("The wiki sees the saved crawler session as anonymous.")
+        if not isinstance(user, dict) or user.get("type") not in ("known", "user"):
+            raise RuntimeError("The wiki session check returned an unexpected identity response.")
+    finally:
+        response.dispose()
+
+
 def interactive_login() -> None:
     from playwright.sync_api import sync_playwright
 
@@ -286,6 +313,7 @@ def interactive_login() -> None:
         page = context.new_page()
         page.goto(f"{WIKI_BASE_URL}/display/{WIKI_SPACE_KEY}")
         input("Complete University SSO login in the browser window, then press Enter here… ")
+        verify_crawler_session(context.request, WIKI_BASE_URL)
         AUTH_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
         context.storage_state(path=str(AUTH_STATE_FILE))
         _restrict_file_permissions(AUTH_STATE_FILE)
@@ -417,6 +445,7 @@ def reconcile_export_dir(
             scopes=item.get("inventory_scopes", ()),
             ancestor_ids=item.get("ancestor_ids", ()),
             protocol_scopes=item.get("protocol_scopes", ()),
+            attachment_version=item.get("attachment_version"),
         )
         key = page_id or fname
         rendered_by_id[key] = (fname, md_content)
@@ -465,9 +494,8 @@ def crawl_confluence_pages(
 
         resp = get_page_fn(endpoint)
         status = getattr(resp, "status", None)
-        if status in (401, 403):
-            notify_windows("Lab Wiki Sync", "Session expired — run sync_wiki.py --login")
-            raise RuntimeError("Confluence session expired (HTTP 401/403). Re-run with --login.")
+        if status == 401:
+            raise CrawlerLoginRequired("The wiki rejected the crawler session during the crawl.")
         if not getattr(resp, "ok", False):
             raise RuntimeError(f"Confluence API returned HTTP {status}")
 
@@ -524,7 +552,7 @@ def _over_limit(size):
         return False
 
 
-def _download_attachment(api, url: str, base_url: str) -> bytes:
+def _download_attachment(api, url: str, base_url: str) -> tuple[bytes, str]:
     for _ in range(6):
         response = api.get(url, max_redirects=0)
         try:
@@ -537,8 +565,8 @@ def _download_attachment(api, url: str, base_url: str) -> bytes:
                 except ValueError as exc:
                     raise RuntimeError("External attachment redirect; check the saved wiki login.") from exc
                 continue
-            if response.status in (401, 403):
-                notify_windows("Lab Wiki Sync", "Attachment access denied — check access and saved login")
+            if response.status == 401:
+                raise CrawlerLoginRequired("The wiki rejected the crawler session during an attachment download.")
             if not response.ok:
                 raise RuntimeError(f"Attachment download returned HTTP {response.status}")
             if "text/html" in response.headers.get("content-type", "").lower():
@@ -548,7 +576,7 @@ def _download_attachment(api, url: str, base_url: str) -> bytes:
             body = response.body()
             if len(body) > MAX_BYTES:
                 raise AttachmentTooLarge()
-            return body
+            return body, url
         finally:
             response.dispose()
     raise RuntimeError("Too many attachment redirects")
@@ -619,7 +647,7 @@ def crawl_with_attachments(api, base_url: str, space_key: str, limit: int, repor
             page["parent_id"] = ancestor_ids[-1]
         manifest = page["attachment_manifest"] = []
         parent = f"{base_url.rstrip('/')}/rest/api/content/{quote(page_id, safe='')}"
-        listing = f"{parent}/child/attachment?start=0&limit={limit}"
+        listing = f"{parent}/child/attachment?expand=version&start=0&limit={limit}"
         attachments = crawl_confluence_pages(get_listing, base_url, space_key, limit, listing)
         for item in sorted(attachments, key=lambda entry: (entry["title"].casefold(), str(entry["id"]))):
             filename = item["title"]
@@ -638,7 +666,7 @@ def crawl_with_attachments(api, base_url: str, space_key: str, limit: int, repor
             try:
                 if _over_limit(size):
                     raise AttachmentTooLarge()
-                content = _download_attachment(api, link, base_url)
+                content, downloaded_url = _download_attachment(api, link, base_url)
             except AttachmentTooLarge:
                 manifest.append(f"{entry} — above the import size limit")
                 logger.warning("Skipping oversized attachment %s (%s)", attachment_id, filename)
@@ -669,6 +697,10 @@ def crawl_with_attachments(api, base_url: str, space_key: str, limit: int, repor
                 if worksheets:
                     summary += " (" + ", ".join(worksheets[:4]) + ("…" if len(worksheets) > 4 else "") + ")"
                 manifest.append(f"{entry} — {summary}")
+                attachment_version = (item.get("version") or {}).get("number")
+                version_params = dict(parse_qsl(urlparse(link).query))
+                if downloaded_url != link or version_params.get("version") != str(attachment_version):
+                    attachment_version = None
                 documents.append({
                     "id": f"attachment-{attachment_id}",
                     "title": f"{page['title']} — {filename}",
@@ -678,6 +710,7 @@ def crawl_with_attachments(api, base_url: str, space_key: str, limit: int, repor
                     "inventory_scopes": scopes,
                     "protocol_scopes": p_scopes,
                     "ancestor_ids": [*ancestor_ids, page_id],
+                    "attachment_version": attachment_version,
                 })
             else:
                 manifest.append(f"{entry} — no searchable text extracted")
@@ -694,21 +727,33 @@ def _fetch_all_confluence_pages(
     from playwright.sync_api import sync_playwright
 
     if not auth_state_file.is_file():
-        raise FileNotFoundError(
-            f"Missing {auth_state_file}. Run `python sync_wiki.py --login` first to authenticate."
-        )
+        raise CrawlerLoginRequired("The crawler has no saved wiki login.")
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         try:
             context = browser.new_context(storage_state=str(auth_state_file))
-            return crawl_with_attachments(
-                context.request,
-                base_url=base_url,
-                space_key=space_key,
-                limit=limit,
-                report=report,
-            )
+            verify_crawler_session(context.request, base_url)
+            try:
+                return crawl_with_attachments(
+                    context.request,
+                    base_url=base_url,
+                    space_key=space_key,
+                    limit=limit,
+                    report=report,
+                )
+            except CrawlerLoginRequired:
+                raise
+            except RuntimeError:
+                # A crawl can encounter an SSO redirect after the initial session check.
+                # Confirm it is an auth failure before asking the operator to sign in.
+                try:
+                    verify_crawler_session(context.request, base_url)
+                except CrawlerLoginRequired:
+                    raise
+                except Exception:
+                    pass
+                raise
         finally:
             browser.close()
 
@@ -757,10 +802,18 @@ def main() -> None:
     parser.add_argument("--attachment-report", type=Path, default=os.getenv("WIKI_ATTACHMENT_REPORT") or None,
                         help="Write the completed crawl's private HTML report to this path.")
     args = parser.parse_args()
-    if args.login:
-        interactive_login()
-    else:
-        sync_space(run_reindex=not args.no_reindex, attachment_report=args.attachment_report)
+    try:
+        if args.login:
+            interactive_login()
+        else:
+            sync_space(run_reindex=not args.no_reindex, attachment_report=args.attachment_report)
+    except CrawlerLoginRequired as exc:
+        set_crawler_login_required(CRAWLER_LOGIN_MARKER, True)
+        message = "Wiki sync needs a new login. Run sync_wiki.py --login on the crawler host."
+        notify_windows("Lab Wiki Sync", message)
+        logger.error("%s %s", exc, message)
+        raise SystemExit(1) from None
+    set_crawler_login_required(CRAWLER_LOGIN_MARKER, False)
 
 
 if __name__ == "__main__":  # pragma: no cover

@@ -10,6 +10,7 @@ const SHELL_ASSETS = [
   './css/mobile.css',
   './js/app.js',
   './js/rag-core.js',
+  './js/wiki-pat-pilot.js',
   './js/md.js',
   './js/util.js',
   './js/version.js',
