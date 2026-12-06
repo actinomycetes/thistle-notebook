@@ -5,7 +5,7 @@ import {
   $, $$, h, toast, copyText, maskSecret, IS_COARSE_POINTER, formatRelativeDay, formatTimeShort,
 } from './util.js';
 import { renderMarkdown } from './md.js';
-import { WIKI_PAT_INSTRUCTION, WIKI_PAT_AVAILABLE, WIKI_PAT_REQUESTED, WIKI_STATUS_POLL_MS, exchangeWikiPat, patRejectionMessage, wikiPatRequest, preparePatFields, wikiApiUrl, wikiPatServer } from './wiki-pat-pilot.js';
+import { WIKI_MEMBER_PAT, WIKI_PAT_INSTRUCTION, WIKI_PAT_AVAILABLE, WIKI_PAT_REQUESTED, WIKI_STATUS_POLL_MS, exchangeWikiPat, patRejectionMessage, wikiPatRequest, preparePatFields, wikiApiUrl, wikiPatServer } from './wiki-pat-pilot.js';
 import {
   AUTO_MODEL_VALUE,
   CUSTOM_MODEL_VALUE,
@@ -1312,10 +1312,22 @@ function closeSettingsSheet() {
   settingsSheetOverlay.hidden = true;
 }
 
+function resetPatChats() {
+  if (inFlight) {
+    inFlight.abortCtrl.abort();
+    inFlight.ui = null;
+  }
+  store = loadSessions(null);
+  chatInputEl.value = '';
+  renderChatList();
+  renderActiveSession();
+}
+
 function expirePatSession(message = '') {
   patEpoch += 1;
   healthRequest += 1;
   clearTimeout(healthTimer);
+  if (cfg.token) resetPatChats();
   cfg.token = '';
   patUi?.update(false);
   if (WIKI_PAT_AVAILABLE) btnSaveSettings.disabled = false;
@@ -1352,6 +1364,7 @@ async function handlePatSettings() {
   try {
     const verifiedToken = await exchangeWikiPat(pat);
     if (opEpoch !== patEpoch) return;
+    if (prevToken !== verifiedToken) resetPatChats();
     cfg.token = verifiedToken;
     cfg = { ...cfg, model: chosenModel, topK: chosenTopK };
     patAlert.hidden = true;
@@ -1617,7 +1630,7 @@ function init() {
   renderActiveSession();
   syncSendButton();
   checkHealth(true);
-  if (!WIKI_PAT_REQUESTED) registerServiceWorker();
+  if (!WIKI_PAT_REQUESTED || WIKI_MEMBER_PAT) registerServiceWorker();
 }
 
 init();

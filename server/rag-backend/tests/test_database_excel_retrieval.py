@@ -696,7 +696,7 @@ class DatabaseExcelRetrievalTests(unittest.TestCase):
                 )
 
     @unittest.skipUnless(httpx is not None and wiki_owner is not None, "httpx not installed")
-    def test_owner_chat_exhaustive_explicit_workbook_search(self):
+    def test_member_chat_exhaustive_explicit_workbook_search(self):
         origin = wiki_owner.WIKI_ORIGIN
         chunks = [
             *rag.parse_and_chunk_markdown(sync.render_markdown(
@@ -729,7 +729,7 @@ class DatabaseExcelRetrievalTests(unittest.TestCase):
         ranked_limited = asyncio.run(index.search("Summarize Budget.xlsx", top_k=1, exhaustive=False))
         self.assertEqual([c["title"] for c in ranked_limited], ["Office Home — Budget.xlsx"])
 
-        # End-to-end /api/owner/chat: denied Office Home attachment (202) ranks first,
+        # End-to-end /api/chat: denied Office Home attachment (202) ranks first,
         # readable Finance attachment (203) must still be returned at both top_k=1 and top_k=2.
         model_messages: list[list[dict[str, str]]] = []
 
@@ -739,7 +739,7 @@ class DatabaseExcelRetrievalTests(unittest.TestCase):
 
         def fake_wiki(request: httpx.Request) -> httpx.Response:
             if request.url.path.endswith("/user/current"):
-                return httpx.Response(200, json={"type": "known", "userKey": "fixture-owner-key"})
+                return httpx.Response(200, json={"type": "known", "userKey": "fixture-member-key"})
             content_id = request.url.path.rsplit("/", 1)[-1]
             if content_id in {"100", "202"}:
                 return httpx.Response(403)
@@ -771,20 +771,19 @@ class DatabaseExcelRetrievalTests(unittest.TestCase):
                 headers={"Authorization": f"Bearer {pat}"},
             )
 
-        async def run_owner_query(top_k: int):
+        async def run_member_query(top_k: int):
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=rag.app),
                 base_url="http://test",
             ) as client:
                 return await client.post(
-                    "/api/owner/chat",
-                    headers={"Authorization": "Bearer owner"},
+                    "/api/chat",
+                    headers={"Authorization": "Bearer member"},
                     json={"query": "Summarize Budget.xlsx", "top_k": top_k},
                 )
 
         with ExitStack() as stack:
             for name, value in {
-                "WIKI_PAT_OWNER_USER_KEY": "fixture-owner-key",
                 "OLLAMA_BASE_URL": "http://127.0.0.1:11434",
                 "DEFAULT_LOCAL_MODEL": "fixture-local",
                 "AUTO_COMPLEX_MODEL": "",
@@ -798,7 +797,7 @@ class DatabaseExcelRetrievalTests(unittest.TestCase):
             for top_k in (1, 2):
                 with self.subTest(top_k=top_k):
                     model_messages.clear()
-                    resp = asyncio.run(run_owner_query(top_k))
+                    resp = asyncio.run(run_member_query(top_k))
                     self.assertEqual(resp.status_code, 200)
                     events = [
                         json.loads(line.removeprefix("data: "))

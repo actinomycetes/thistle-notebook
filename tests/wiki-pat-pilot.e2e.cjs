@@ -117,7 +117,10 @@ async function checkHostedFrontend(browser, origin, mobile, owner = false) {
   }
 }
 
-async function checkOwnerFrontend(browser, origin, mobile) {
+async function checkProductionFrontend(browser, origin, mobile, owner = true) {
+  const mode = owner ? 'owner' : 'member';
+  const apiPrefix = `/api/${mode}`;
+  const chatEndpoint = owner ? '/api/owner/chat' : '/api/chat';
   const hosted = 'https://actinomycetes.github.io';
   const api = 'https://lab-wiki-rag.tagawa-lab.org';
   const context = await browser.newContext({ ...(mobile ? devices['iPhone 13'] : {}), serviceWorkers: 'block' });
@@ -151,12 +154,12 @@ async function checkOwnerFrontend(browser, origin, mobile) {
       }
       paths.push(endpoint);
       const auth = request.headers().authorization;
-      if (endpoint === '/api/owner/access') {
+      if (endpoint === `${apiPrefix}/access`) {
         assert.equal(auth, undefined);
-        await route.fulfill({ headers, json: { mode: 'wiki-owner-pat' } });
+        await route.fulfill({ headers, json: { mode: `wiki-${mode}-pat` } });
         return;
       }
-      if (endpoint === '/api/owner/health') {
+      if (endpoint === `${apiPrefix}/health`) {
         if (pendingHealthGate && auth === `Bearer ${pendingHealthGate.pat}`) {
           const gate = pendingHealthGate;
           pendingHealthGate = null;
@@ -169,12 +172,12 @@ async function checkOwnerFrontend(browser, origin, mobile) {
         }
         await route.fulfill({ headers, json: { status: 'ok', default_local_model: 'fixture-local',
           wiki_sync_login_required: crawlerLoginRequired } });
-      } else if (endpoint === '/api/owner/models') {
+      } else if (endpoint === `${apiPrefix}/models`) {
         assert.equal(auth, `Bearer ${expectedPat}`);
         await route.fulfill({ headers, json: { local_models: ['fixture-local'] } });
       } else {
         assert.equal(auth, `Bearer ${expectedPat}`);
-        assert.equal(endpoint, '/api/owner/chat');
+        assert.equal(endpoint, chatEndpoint);
         assert.equal(request.postDataJSON().provider, 'local');
         await route.fulfill(revoke
           ? { status: 401, headers, json: { detail: 'PAT revoked' } }
@@ -186,7 +189,7 @@ async function checkOwnerFrontend(browser, origin, mobile) {
     const controls = mobile
       ? { settings: '#btnTopSettings', openSettings: '#btnTopSettings', token: '#cfgToken', verify: '#btnSaveSettings', input: '#chatInput', send: '#btnSend' }
       : { settings: '#btnWikiRag', openSettings: '#wikiRagSettingsToggle', token: '#ragCfgToken', verify: '#ragCfgSave', input: '#wikiRagInput', send: '#wikiRagSubmit' };
-    await page.goto(`${hosted}/thistle-notebook/${mobile ? 'mobile/' : ''}?wiki-owner=1`);
+    await page.goto(`${hosted}/thistle-notebook/${mobile ? 'mobile/' : ''}${owner ? '?wiki-owner=1' : ''}`);
     await page.click(controls.settings);
     assert.equal(await page.locator(controls.input).isDisabled(), true);
     const statusRow = page.locator('.pat-status-row');
@@ -216,13 +219,14 @@ async function checkOwnerFrontend(browser, origin, mobile) {
 
     // Clear PAT during an in-flight replacement that later FAILS must keep PAT inactive & chat locked
     const failGate = armHealthGate('synthetic-slow-bad-pat');
-    const failResp = page.waitForResponse(res => res.url().endsWith('/api/owner/health') && res.status() === 401);
+    const failResp = page.waitForResponse(res => res.url().endsWith(`${apiPrefix}/health`) && res.status() === 401);
     await page.fill(controls.token, 'synthetic-slow-bad-pat');
     await page.click(controls.verify);
     await failGate.arrivedPromise;
     await clearBtn.click();
     assert.equal(await statusRow.getAttribute('data-pat-status'), 'inactive');
     assert.equal(await clearBtn.isVisible(), false);
+    assert.equal(await page.getByText('Owner fixture answer', { exact: true }).count(), 0);
     assert.equal(await page.locator(controls.input).isDisabled(), true);
     failGate.release();
     await failResp;
@@ -238,7 +242,7 @@ async function checkOwnerFrontend(browser, origin, mobile) {
     await page.click(controls.openSettings);
     expectedPat = 'synthetic-slow-ok-pat';
     const okGate = armHealthGate('synthetic-slow-ok-pat');
-    const okResp = page.waitForResponse(res => res.url().endsWith('/api/owner/health') && res.status() === 200);
+    const okResp = page.waitForResponse(res => res.url().endsWith(`${apiPrefix}/health`) && res.status() === 200);
     await page.fill(controls.token, 'synthetic-slow-ok-pat');
     await page.click(controls.verify);
     await okGate.arrivedPromise;
@@ -260,7 +264,7 @@ async function checkOwnerFrontend(browser, origin, mobile) {
     await page.waitForFunction(selector => !document.querySelector(selector).disabled, controls.input);
     revoke = true;
     await page.fill(controls.input, 'Check the fixture again');
-    const denied = page.waitForResponse(res => res.url().endsWith('/api/owner/chat'));
+    const denied = page.waitForResponse(res => res.url().endsWith(chatEndpoint));
     await page.click(controls.send);
     assert.equal((await denied).status(), 401);
     await page.waitForFunction(selector => document.querySelector(selector).disabled, controls.input);
@@ -276,9 +280,9 @@ async function checkOwnerFrontend(browser, origin, mobile) {
     await page.waitForFunction(selector => !document.querySelector(selector).disabled, controls.input);
     await renewal.waitFor({ state: 'hidden' });
     await syncAlert.waitFor({ state: 'hidden' });
-    assert.equal(paths[0], '/api/owner/access');
-    assert.ok(paths.includes('/api/owner/models'));
-    console.log(`PASS ${mobile ? 'mobile' : 'desktop'} owner PAT, status/replace/clear, revocation and renewal`);
+    assert.equal(paths[0], `${apiPrefix}/access`);
+    assert.ok(paths.includes(`${apiPrefix}/models`));
+    console.log(`PASS ${mobile ? 'mobile' : 'desktop'} ${mode} PAT, status/replace/clear, revocation and renewal`);
   } finally {
     await context.close();
   }
@@ -307,8 +311,10 @@ async function main() {
     await checkHostedFrontend(browser, origin, true);
     await checkHostedFrontend(browser, origin, false, true);
     await checkHostedFrontend(browser, origin, true, true);
-    await checkOwnerFrontend(browser, origin, false);
-    await checkOwnerFrontend(browser, origin, true);
+    await checkProductionFrontend(browser, origin, false);
+    await checkProductionFrontend(browser, origin, true);
+    await checkProductionFrontend(browser, origin, false, false);
+    await checkProductionFrontend(browser, origin, true, false);
   } finally {
     clearTimeout(startupTimer);
     await browser?.close();

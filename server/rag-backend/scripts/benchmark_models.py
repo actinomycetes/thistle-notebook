@@ -1,4 +1,4 @@
-"""Multi-turn speed and answer-quality benchmark for local Ollama models via Lab Wiki RAG /api/chat.
+"""Multi-turn speed and answer-quality benchmark for local Ollama models via the Lab Wiki RAG owner endpoint.
 
 Usage:
     python scripts/benchmark_models.py --questions C:\\wiki-sync-data\\benchmark_questions.json ^
@@ -22,12 +22,14 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import statistics
 import time
+import warnings
 from datetime import datetime, timezone
+from getpass import GetPassWarning, getpass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -68,29 +70,6 @@ DEFAULT_QUESTIONS: list[dict[str, Any]] = [
 ]
 
 
-def _load_env_file(path: Path) -> None:
-    if not path.is_file():
-        return
-    for raw in path.read_text(encoding="utf-8-sig").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        k, v = line.split("=", 1)
-        k = k.strip()
-        v = v.strip().strip('"').strip("'")
-        if k and k not in os.environ:
-            os.environ[k] = v
-
-
-def _read_token(token_file: Path) -> str:
-    env_tok = os.getenv("LAB_ACCESS_TOKEN", "").lstrip("\ufeff").strip()
-    if env_tok:
-        return env_tok
-    if not token_file.is_file():
-        raise FileNotFoundError(f"Lab token file not found: {token_file}")
-    return token_file.read_text(encoding="utf-8-sig").lstrip("\ufeff").strip()
-
-
 def _stream_chat_turn(
     client: httpx.Client,
     base_url: str,
@@ -116,7 +95,7 @@ def _stream_chat_turn(
 
     with client.stream(
         "POST",
-        f"{base_url}/api/chat",
+        f"{base_url}/api/owner/chat",
         headers=headers,
         json=payload,
         timeout=httpx.Timeout(600.0, connect=15.0),
@@ -217,8 +196,6 @@ def _render_markdown(report: dict[str, Any]) -> str:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Benchmark local Ollama models on multi-turn Lab Wiki RAG series.")
     parser.add_argument("--base-url", default="http://127.0.0.1:8000", help="RAG server base URL.")
-    parser.add_argument("--env-file", default=os.getenv("RAG_ENV_FILE", r"C:\wiki-sync-data\.env"))
-    parser.add_argument("--token-file", default="", help="Override path to lab_token.txt.")
     parser.add_argument("--models", nargs="*", default=None, help="Explicit list of local Ollama model tags.")
     parser.add_argument("--questions", default="", help="Path to JSON file of question series.")
     parser.add_argument("--top-k", type=int, default=8, help="Number of RAG chunks retrieved per turn.")
@@ -227,25 +204,37 @@ def main() -> None:
     parser.add_argument("--out-md", default="", help="Write Markdown comparison report to this path.")
     args = parser.parse_args()
 
-    _load_env_file(Path(args.env_file))
-    token_path = Path(args.token_file) if args.token_file else Path(os.getenv("LAB_TOKEN_FILE", r"C:\wiki-sync-data\lab_token.txt"))
-    token = _read_token(token_path)
-    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
     base_url = args.base_url.rstrip("/")
+    endpoint = urlsplit(base_url)
+    approved = base_url == "https://lab-wiki-rag.tagawa-lab.org" or (
+        endpoint.scheme in ("http", "https") and endpoint.hostname in ("localhost", "127.0.0.1", "::1")
+        and endpoint.username is None and not (endpoint.path or endpoint.query or endpoint.fragment)
+    )
+    if not approved:
+        parser.error("Use the official HTTPS backend or a loopback backend on the approved host.")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", GetPassWarning)
+        try:
+            token = getpass("University Wiki owner PAT: ").strip()
+        except (GetPassWarning, EOFError):
+            parser.error("Enter the owner PAT in an interactive terminal.")
+    if not token:
+        parser.error("A University Wiki owner PAT is required.")
+    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
 
     questions = DEFAULT_QUESTIONS
     if args.questions:
         questions = json.loads(Path(args.questions).read_text(encoding="utf-8-sig"))
 
-    with httpx.Client() as client:
-        health = client.get(f"{base_url}/api/health", headers=headers, timeout=10.0)
+    with httpx.Client(trust_env=False, follow_redirects=False) as client:
+        health = client.get(f"{base_url}/api/owner/health", headers=headers, timeout=10.0)
         health.raise_for_status()
         health_data = health.json()
 
         if args.models:
             models = args.models
         else:
-            mres = client.get(f"{base_url}/api/models", headers=headers, timeout=15.0)
+            mres = client.get(f"{base_url}/api/owner/models", headers=headers, timeout=15.0)
             mres.raise_for_status()
             models = mres.json().get("local_models") or []
 

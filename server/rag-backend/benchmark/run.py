@@ -144,7 +144,11 @@ def start_backend(
     env.update(RAG_ENV_FILE=str(env_file), NO_PROXY="127.0.0.1,localhost", PYTHONDONTWRITEBYTECODE="1")
     with (root / "backend.log").open("w", encoding="utf-8") as log:
         process = subprocess.Popen(
-            [sys.executable, "-m", "uvicorn", "rag_server:app", "--host", "127.0.0.1", "--port", str(port)],
+            [sys.executable, "-c", (
+                "import uvicorn; from rag_server import app, chat; "
+                "app.add_api_route('/api/benchmark/chat', chat, methods=['POST']); "
+                f"uvicorn.run(app, host='127.0.0.1', port={int(port)})"
+            )],
             cwd=repo / "server" / "rag-backend",
             env=env,
             stdout=log,
@@ -230,7 +234,7 @@ def stream_turn(
     pieces: list[str] = []
     sources: list[dict[str, Any]] = []
     try:
-        with client.stream("POST", "/api/chat", json=payload, headers=headers) as response:
+        with client.stream("POST", "/api/benchmark/chat", json=payload, headers=headers) as response:
             response.raise_for_status()
             for line in response.iter_lines():
                 if not line.startswith("data:"):

@@ -866,10 +866,23 @@ export function createWikiRag(ctx) {
 
   let patEpoch = 0;
 
+  function resetPatChats() {
+    for (const flight of inFlightByNb.values()) {
+      flight.abortCtrl.abort();
+      flight.ui = null;
+    }
+    inFlightByNb.clear();
+    storesByNb.clear();
+    inputEl.value = '';
+    renderSessionSelect();
+    renderActiveSession();
+  }
+
   function expirePatSession(message = '') {
     patEpoch += 1;
     healthRequest += 1;
     clearTimeout(healthTimer);
+    if (cfg.token) resetPatChats();
     cfg.token = '';
     patUi?.update(false);
     if (WIKI_PAT_AVAILABLE) cfgSaveBtn.disabled = false;
@@ -1536,6 +1549,7 @@ export function createWikiRag(ctx) {
       try {
         const verifiedToken = await exchangeWikiPat(pat);
         if (opEpoch !== patEpoch) return;
+        if (prevToken !== verifiedToken) resetPatChats();
         cfg.token = verifiedToken;
         cfg = { ...cfg, model: chosenModel };
         patAlert.hidden = true;

@@ -55,13 +55,12 @@ The app's **❓ Help** links to all of these:
 
 ## AI Assist
 
-1. Open **📘 AI Assist** or press **Alt+W**. In **Settings**, enter the approved wiki backend URL and lab access token,
-   then choose **Save & test connection**.
-2. Select a local Ollama or ELM model, then ask a wiki question. Source links point to the indexed page or attachment,
-   with a page, worksheet or slide label when available.
-3. If your backend offers **Auto**, choose it in the local model picker. Routine questions use the server's default
-   model. A comparison, calculation or synthesis may use the alternate model. Each answer names the model that ran,
-   and the label stays with saved chat history.
+1. Open **📘 AI Assist** or press **Alt+W**. In **Settings**, verify your University Wiki personal access token (PAT).
+   Use **How to create a wiki PAT** in Settings if you need one.
+2. Select a local Ollama model and ask a wiki question. Each query uses your Wiki permissions for pages and attachments.
+3. If the backend offers **Auto**, choose it in the model picker. Each answer shows the model that ran.
+
+The configured owner can search the full synced index from the [owner URL](https://actinomycetes.github.io/thistle-notebook/?wiki-owner=1) with a current owner PAT.
 
 See the [backend guide](server/rag-backend/README.md) for local setup, Auto configuration, and nightly maintenance on
 macOS or Windows. The [synthetic benchmark guide](server/rag-backend/benchmark/README.md) covers model and host comparisons.

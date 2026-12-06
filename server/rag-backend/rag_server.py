@@ -46,7 +46,7 @@ from wiki_inventory import (
     resolve_inventory_context,
     workbook_scope,
 )
-from wiki_owner import WIKI_ORIGIN, open_owner_wiki, require_owner_enabled
+from wiki_owner import WIKI_ORIGIN, open_wiki, require_owner_enabled
 from wiki_protocols import (
     ProtocolContext,
     ProtocolIndex,
@@ -1629,7 +1629,6 @@ async def reindex(_auth: None = Depends(verify_token)) -> dict[str, Any]:
     }
 
 
-@app.post("/api/chat")
 async def chat(req: ChatRequest, _auth: None = Depends(verify_token)) -> StreamingResponse:
     requested_model = (req.model or "").strip()
     if req.on_campus_only:
@@ -1663,7 +1662,7 @@ async def chat(req: ChatRequest, _auth: None = Depends(verify_token)) -> Streami
     return chat_response(req)
 
 
-def chat_response(req: ChatRequest, authorized=None) -> StreamingResponse:
+def chat_response(req: ChatRequest, authorized=None, *, private=False) -> StreamingResponse:
     async def event_generator() -> AsyncIterator[str]:
         try:
             if authorized is not None:
@@ -1739,13 +1738,13 @@ def chat_response(req: ChatRequest, authorized=None) -> StreamingResponse:
                 else:
                     yield _sse({"type": "token", "content": token})
         except Exception as exc:
-            if authorized is None:
+            if not private:
                 logger.error("Chat streaming error (%s): %s", type(exc).__name__, exc)
             else:
-                logger.error("Owner chat streaming error (%s)", type(exc).__name__)
+                logger.error("Wiki PAT chat streaming error (%s)", type(exc).__name__)
             safe_msg = (
                 "Internal RAG server error."
-                if authorized is not None or req.provider == "elm"
+                if private or req.provider == "elm"
                 else (str(exc) if isinstance(exc, RuntimeError) else "Internal RAG server error.")
             )
             yield _sse({"type": "error", "message": safe_msg})
@@ -1762,19 +1761,28 @@ def chat_response(req: ChatRequest, authorized=None) -> StreamingResponse:
     )
 
 
-owner_chat_semaphore = asyncio.Semaphore(max(1, int(os.getenv("MAX_CONCURRENT_OWNER_CHATS", "2"))))
+member_chat_semaphore = asyncio.Semaphore(
+    max(1, int(os.getenv("MAX_CONCURRENT_MEMBER_CHATS", os.getenv("MAX_CONCURRENT_OWNER_CHATS", "2"))))
+)
 
 
-def owner_inference():
+def pat_inference():
     endpoint = urlsplit(OLLAMA_BASE_URL)
     models = list(dict.fromkeys(model for model in (DEFAULT_LOCAL_MODEL, AUTO_COMPLEX_MODEL)
                                 if model and model != AUTO_MODEL))
     if (endpoint.hostname not in {"localhost", "127.0.0.1", "::1"}
             or endpoint.scheme not in {"http", "https"}
             or endpoint.username is not None or endpoint.path or endpoint.query or endpoint.fragment
-            or any(model.lower().endswith((":cloud", "-cloud")) for model in [*models, EMBED_MODEL])):
-        raise HTTPException(503, "Owner search requires a local inference endpoint.")
+            or any(is_cloud_local_model_tag(model) for model in [*models, EMBED_MODEL])):
+        raise HTTPException(503, "Wiki PAT search requires a local inference endpoint.")
     return models
+
+
+def pat_authorization(authorization: str | None = Header(default=None)) -> str | None:
+    internal_token = load_expected_token()
+    if internal_token and hmac.compare_digest((authorization or "").encode(), f"Bearer {internal_token}".encode()):
+        raise HTTPException(401, "University wiki PAT required.")
+    return authorization
 
 
 @app.get("/api/owner/access")
@@ -1785,9 +1793,19 @@ async def owner_discovery(response: Response):
 
 
 @app.get("/api/owner/health")
-async def owner_health(response: Response, authorization: str | None = Header(default=None)):
-    async with open_owner_wiki(authorization, WIKI_PAT_OWNER_USER_KEY):
-        models = owner_inference()
+async def owner_health(response: Response, authorization: str | None = Depends(pat_authorization)):
+    require_owner_enabled(WIKI_PAT_OWNER_USER_KEY)
+    return await pat_health(response, authorization, owner_key=WIKI_PAT_OWNER_USER_KEY)
+
+
+@app.get("/api/member/health")
+async def member_health(response: Response, authorization: str | None = Depends(pat_authorization)):
+    return await pat_health(response, authorization)
+
+
+async def pat_health(response, authorization, *, owner_key=None):
+    async with open_wiki(authorization, owner_key=owner_key):
+        models = pat_inference()
     auto_model = AUTO_COMPLEX_MODEL if AUTO_COMPLEX_MODEL not in (AUTO_MODEL, DEFAULT_LOCAL_MODEL) else ""
     response.headers["Cache-Control"] = "no-store"
     return {"status": "ok", "reindexing": rag_index.is_building,
@@ -1796,14 +1814,30 @@ async def owner_health(response: Response, authorization: str | None = Header(de
 
 
 @app.get("/api/owner/models")
-async def owner_models(response: Response, authorization: str | None = Header(default=None)):
-    async with open_owner_wiki(authorization, WIKI_PAT_OWNER_USER_KEY):
-        models = owner_inference()
+async def owner_models(response: Response, authorization: str | None = Depends(pat_authorization)):
+    require_owner_enabled(WIKI_PAT_OWNER_USER_KEY)
+    return await pat_models(response, authorization, owner_key=WIKI_PAT_OWNER_USER_KEY)
+
+
+@app.get("/api/member/models")
+async def member_models(response: Response, authorization: str | None = Depends(pat_authorization)):
+    return await pat_models(response, authorization)
+
+
+async def pat_models(response, authorization, *, owner_key=None):
+    async with open_wiki(authorization, owner_key=owner_key):
+        models = pat_inference()
     response.headers["Cache-Control"] = "no-store"
     return {"default_local_model": DEFAULT_LOCAL_MODEL, "local_models": models}
 
 
-async def owner_evidence(req, access):
+@app.get("/api/member/access")
+async def member_discovery(response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    return {"mode": "wiki-member-pat"}
+
+
+async def member_evidence(req, access):
     from sync_wiki import normalize_frontmatter_title, render_page_markdown
 
     state = rag_index._state
@@ -1870,16 +1904,28 @@ async def owner_evidence(req, access):
     return hits, boxes_for_query(req.query, verified_locations, scope=scope)
 
 
+def validate_pat_model(req):
+    models = pat_inference()
+    if req.provider != "local" or (req.model and req.model not in [*models, AUTO_MODEL]):
+        raise HTTPException(400, "Wiki PAT search uses configured local models only.")
+
+
+@app.post("/api/chat")
+async def member_chat(req: ChatRequest, authorization: str | None = Depends(pat_authorization)):
+    async with member_chat_semaphore:
+        async with open_wiki(authorization) as access:
+            validate_pat_model(req)
+            authorized = await member_evidence(req, access)
+    # Prior assistant turns could refer to sources whose permissions have changed.
+    return chat_response(req.model_copy(update={"history": []}), authorized=authorized, private=True)
+
+
 @app.post("/api/owner/chat")
-async def owner_chat(req: ChatRequest, authorization: str | None = Header(default=None)):
-    async with owner_chat_semaphore:
-        async with open_owner_wiki(authorization, WIKI_PAT_OWNER_USER_KEY) as access:
-            models = owner_inference()
-            if req.provider != "local" or (req.model and req.model not in [*models, AUTO_MODEL]):
-                raise HTTPException(400, "Owner search uses configured local models only.")
-            authorized = await owner_evidence(req, access)
-    # Prior assistant turns could contain information whose permission has since changed.
-    return chat_response(req.model_copy(update={"history": []}), authorized=authorized)
+async def owner_chat(req: ChatRequest, authorization: str | None = Depends(pat_authorization)):
+    require_owner_enabled(WIKI_PAT_OWNER_USER_KEY)
+    async with open_wiki(authorization, owner_key=WIKI_PAT_OWNER_USER_KEY):
+        validate_pat_model(req)
+    return chat_response(req, private=True)
 
 
 if __name__ == "__main__":  # pragma: no cover
