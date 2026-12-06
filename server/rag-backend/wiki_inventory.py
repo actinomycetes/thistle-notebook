@@ -43,10 +43,9 @@ _LEADING_DET_RE = re.compile(
     r"(?:(?:excel|spreadsheet|workbook|file|sheet|worksheet|attachment|document)\s+)?",
     re.I,
 )
+_CONNECTOR_PREFIX_RE = re.compile(r"^(?:and|or|vs\.?|versus|with|plus|&)\s+", re.I)
 _DIRECT_WORKBOOK_CMD_RE = re.compile(
-    r"^(?:"
-    r"(?:and|or|vs\.?|versus|with|plus|&)\s+|"
-    r"(?:(?:please|pls|kindly),?\s+)?"
+    r"^(?:(?:please|pls|kindly),?\s+)?"
     r"(?:(?:can|could|would|will)\s+you\s+)?"
     r"(?:(?:please|pls|kindly),?\s+)?"
     r"(?:"
@@ -54,8 +53,7 @@ _DIRECT_WORKBOOK_CMD_RE = re.compile(
     r"check|verify|audit|validate|read|open|view|compare|diff|contrast|"
     r"print|dump|export|parse|use|using|see|consult|reference|load|cite|quote"
     r")\s+"
-    r"(?:(?:in|from|on|of|about|for)\s+)?"
-    r")",
+    r"(?:(?:in|from|on|of|about|for)\s+)?",
     re.I,
 )
 _SEARCH_WORKBOOK_CMD_RE = re.compile(
@@ -686,10 +684,14 @@ def _with_optional_determiner_stripped(candidate):
     return tuple(out)
 
 
-def _parse_clause_targets(clause):
+def _parse_clause_targets(clause, *, allow_connector=True):
     """Parse exact filename target(s) from a single uncut clause without splitting internal punctuation."""
     # 1. Anchored single-target / connector command on the uncut clause:
     #    "Summarize Dept. Report.xlsx", "Summarize Inventory, Report.xlsx", "Compare <t1>", "and <t2>"
+    if allow_connector:
+        connector = _CONNECTOR_PREFIX_RE.match(clause)
+        if connector:
+            return _with_optional_determiner_stripped(clause[connector.end():])
     direct = _DIRECT_WORKBOOK_CMD_RE.match(clause)
     if direct:
         return _with_optional_determiner_stripped(clause[direct.end():])
@@ -725,7 +727,9 @@ def _parse_bare_workbook_targets(segment, ext_start_in_segment, *, has_prev_ref=
     """Parse the exact requested unquoted filename target(s) from a query segment before consulting the index.
 
     Recognizes anchored commands on the uncut input (splitting only on mask/newline sentinels) so
-    internal filename punctuation (`. `, `, `, `; `, `: `, `! `, `(v2)`, `[2026]`) is preserved intact.
+    internal filename punctuation (`. `, `, `, `; `, `: `, `! `, `(v2)`, `[2026]`) is preserved intact,
+    and also considers independently introduced commands after sentence boundaries when the full
+    uncut candidate does not resolve (without ever accepting a bare suffix alone).
     """
     prefix_before_ext = segment[:ext_start_in_segment]
     nl_pos = prefix_before_ext.rfind("\n")
@@ -745,22 +749,30 @@ def _parse_bare_workbook_targets(segment, ext_start_in_segment, *, has_prev_ref=
     if not clause:
         return ()
 
-    # First, recognize anchored commands/clauses on the uncut input so internal filename punctuation
-    # like "Dept. Report.xlsx" or "Inventory, Report.xlsx" is never discarded.
-    parsed = _parse_clause_targets(clause)
-    if parsed:
-        return parsed
+    candidates = []
 
-    # If a multi-sentence preamble precedes the command (e.g. "Hello. Summarize Dept. Report.xlsx."),
-    # scan sentence boundaries left-to-right for the first suffix that starts a recognized command.
+    def add_candidates(items):
+        for item in items:
+            if item not in candidates:
+                candidates.append(item)
+
+    # First, prefer an exact match from the uncut input so internal filename punctuation
+    # like "Dept. Report.xlsx" or "Inventory, Report.xlsx" wins intact.
+    add_candidates(_parse_clause_targets(clause))
+
+    # Next, consider independently introduced commands/clauses after a sentence boundary
+    # (e.g. "I have a question. Summarize Report.xlsx." or "Summarize the totals. Use Report.xlsx.").
+    # A bare suffix like "Report.xlsx" after "Jan." has no introducing command and is never added.
     ext_len = len(segment) - ext_start_in_segment
     clause_before_ext = clause[: max(0, len(clause) - ext_len)]
     for m in _SENTENCE_BOUNDARY_RE.finditer(clause_before_ext):
         sub_clause = clause[m.end():].strip()
         if sub_clause:
-            sub_parsed = _parse_clause_targets(sub_clause)
-            if sub_parsed:
-                return sub_parsed
+            allow_conn = m.group() in {'"', "\u201c", "\u201d"}
+            add_candidates(_parse_clause_targets(sub_clause, allow_connector=allow_conn))
+
+    if candidates:
+        return tuple(candidates)
 
     # Standalone filename with no framing command (e.g. "Dept. Report.xlsx" or "Inventory, Report.xlsx")
     return _with_optional_determiner_stripped(clause)

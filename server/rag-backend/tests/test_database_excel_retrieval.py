@@ -630,15 +630,36 @@ class DatabaseExcelRetrievalTests(unittest.TestCase):
                     self.assertEqual(asyncio.run(idx_punct.search(miss_q)), [])
                     self.assertEqual(asyncio.run(run_chat(st_punct, miss_q))["sources"], [])
 
-        # Short-name control still resolves strictly to Office — Report.xlsx
-        self.assertEqual(
-            [h["title"] for h in asyncio.run(idx_punct.search("Summarize Report.xlsx."))],
-            ["Office — Report.xlsx"],
-        )
-        self.assertEqual(
-            [s["title"] for s in asyncio.run(run_chat(st_punct, "Summarize Report.xlsx."))["sources"]],
-            ["Office — Report.xlsx"],
-        )
+        # Short-name & multi-sentence preamble controls (first sentence has a verb/auxiliary,
+        # second sentence introduces an independent command targeting Report.xlsx or Dept. Report.xlsx)
+        for multi_sent_q, expected_id, expected_title in (
+            ("Summarize Report.xlsx.", "attachment-101", "Office — Report.xlsx"),
+            ("Hello. Summarize Report.xlsx.", "attachment-101", "Office — Report.xlsx"),
+            ("I have a question. Summarize Report.xlsx.", "attachment-101", "Office — Report.xlsx"),
+            ("Summarize the totals. Use Report.xlsx.", "attachment-101", "Office — Report.xlsx"),
+            ("I have a question. Summarize Dept. Report.xlsx.", "attachment-103", "Office — Dept. Report.xlsx"),
+            ("Summarize the totals. Use Dept. Report.xlsx.", "attachment-103", "Office — Dept. Report.xlsx"),
+        ):
+            with self.subTest(multi_sent_q=multi_sent_q):
+                self.assertEqual(workbook_scope(multi_sent_q, punct_chunks), {expected_id})
+                self.assertEqual(
+                    [h["title"] for h in asyncio.run(idx_punct.search(multi_sent_q))],
+                    [expected_title],
+                )
+                self.assertEqual(
+                    [s["title"] for s in asyncio.run(run_chat(st_punct, multi_sent_q))["sources"]],
+                    [expected_title],
+                )
+
+        # Multi-sentence preamble with a missing abbreviated filename must STILL fail closed
+        for multi_miss_q in (
+            "I have a question. Summarize Jan. Report.xlsx.",
+            "Summarize the totals. Use Jan. Report.xlsx.",
+        ):
+            with self.subTest(multi_miss_q=multi_miss_q):
+                self.assertEqual(workbook_scope(multi_miss_q, punct_chunks), set())
+                self.assertEqual(asyncio.run(idx_punct.search(multi_miss_q)), [])
+                self.assertEqual(asyncio.run(run_chat(st_punct, multi_miss_q))["sources"], [])
 
         # Comma-separated list of two workbooks where the second also contains internal punctuation
         for compare_q, expected_ids, expected_titles in (
