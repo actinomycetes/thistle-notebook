@@ -12,6 +12,13 @@ const serverCode = [
   'uvicorn.run(create_app(verify), host="127.0.0.1", port=0, access_log=False)',
 ].join('\n');
 
+async function openInitialSettings(page, mobile) {
+  if (!mobile) {
+    await page.waitForFunction(() => typeof document.querySelector('#btnWikiRag')?.onclick === 'function');
+  }
+  await page.click(mobile ? '#btnTopSettings' : '#btnWikiRag');
+}
+
 async function checkFrontend(browser, origin, mobile) {
   const context = await browser.newContext(mobile ? devices['iPhone 13'] : {});
   try {
@@ -24,7 +31,7 @@ async function checkFrontend(browser, origin, mobile) {
       : { settings: '#btnWikiRag', token: '#ragCfgToken', verify: '#ragCfgSave', input: '#wikiRagInput', send: '#wikiRagSubmit' };
     const target = `${origin}${mobile ? '/mobile/' : '/'}?wiki-pat-pilot=1`;
     await page.goto(target);
-    await page.click(controls.settings);
+    await openInitialSettings(page, mobile);
     assert.equal(await page.locator(controls.input).isDisabled(), true);
     assert.equal(await page.locator(controls.token).inputValue(), '');
     await page.getByText('How to create a wiki PAT', { exact: true }).click();
@@ -59,7 +66,7 @@ async function checkFrontend(browser, origin, mobile) {
     assert.ok(!stored.includes('synthetic-valid-pat') && !stored.includes(session));
     assert.ok(!stored.includes('Find the synthetic fixture'));
     await page.reload();
-    await page.click(controls.settings);
+    await openInitialSettings(page, mobile);
     assert.equal(await page.locator(controls.input).isDisabled(), true);
     console.log(`PASS ${mobile ? 'mobile' : 'desktop'} PAT gate, synthetic chat, and reload isolation`);
   } finally {
@@ -90,7 +97,7 @@ async function checkHostedFrontend(browser, origin, mobile, owner = false) {
     });
     const page = await context.newPage();
     await page.goto(`${hosted}${mobile ? '/mobile/' : '/'}?${owner ? 'wiki-owner' : 'wiki-pat-pilot'}=1`);
-    await page.click(mobile ? '#btnTopSettings' : '#btnWikiRag');
+    await openInitialSettings(page, mobile);
     const input = page.locator(mobile ? '#cfgToken' : '#ragCfgToken');
     assert.equal(await input.isVisible(), false);
     assert.equal(await input.isDisabled(), true);
@@ -216,7 +223,7 @@ async function checkProductionFrontend(browser, origin, mobile, owner = true) {
       ? { settings: '#btnTopSettings', openSettings: '#btnTopSettings', token: '#cfgToken', verify: '#btnSaveSettings', input: '#chatInput', send: '#btnSend' }
       : { settings: '#btnWikiRag', openSettings: '#wikiRagSettingsToggle', token: '#ragCfgToken', verify: '#ragCfgSave', input: '#wikiRagInput', send: '#wikiRagSubmit' };
     await page.goto(`${hosted}/thistle-notebook/${mobile ? 'mobile/' : ''}${owner ? '?wiki-owner=1' : ''}`);
-    await page.click(controls.settings);
+    await openInitialSettings(page, mobile);
     assert.equal(await page.locator(controls.input).isDisabled(), true);
     const statusRow = page.locator('.pat-status-row');
     const clearBtn = page.locator('.pat-clear-btn');
