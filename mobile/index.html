@@ -4,11 +4,11 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <!-- Privacy: the browser blocks any network request except to this site, ELM, and the Lab Wiki RAG server (connect-src). -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://cdnjs.cloudflare.com; worker-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' https://elm.edina.ac.uk https://lab-wiki-rag.tagawa-lab.org http://localhost:8000 http://127.0.0.1:8000; object-src 'none'; base-uri 'self'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; worker-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' https://elm.edina.ac.uk https://lab-wiki-rag.tagawa-lab.org http://localhost:8000 http://127.0.0.1:8000; object-src 'none'; base-uri 'self'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <meta name="theme-color" content="#0f172a" id="themeColorMeta">
 <meta name="apple-mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
 <meta name="apple-mobile-web-app-title" content="Wiki Assist">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="description" content="Smartphone and iPad optimised Lab Wiki Assist chat for Thistle Notebook.">
@@ -18,8 +18,8 @@
 <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
 <link rel="apple-touch-icon" sizes="180x180" href="icons/apple-touch-icon.png">
 <link rel="stylesheet" href="css/mobile.css">
-<script src="https://cdnjs.cloudflare.com/ajax/libs/marked/12.0.2/marked.min.js" integrity="sha384-/TQbtLCAerC3jgaim+N78RZSDYV7ryeoBCVqTuzRrFec2akfBkHS7ACQ3PQhvMVi" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/dompurify/3.1.6/purify.min.js" integrity="sha384-+VfUPEb0PdtChMwmBcBmykRMDd+v6D/oFmB3rZM/puCMDYcIvF968OimRh4KQY9a" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
+<script src="js/vendor/marked.min.js"></script>
+<script src="js/vendor/purify.min.js"></script>
 <script type="module" src="js/app.js"></script>
 </head>
 <body>
@@ -100,8 +100,8 @@
     <div id="privacyBanner" class="privacy-banner" hidden>
       🏛 <strong>On-campus only:</strong> Local LLM (Ollama) or University-hosted ELM models only; external cloud models are blocked.
     </div>
-    <div id="patAlert" class="privacy-banner" role="alert" hidden></div>
-    <div id="wikiSyncAlert" class="privacy-banner" role="status" hidden>Wiki updates are paused. The crawler operator needs to sign in to the university wiki on the server. Search uses the last completed index.</div>
+    <div id="patAlert" class="privacy-banner alert-err" role="alert" hidden></div>
+    <div id="wikiSyncAlert" class="privacy-banner alert-warn" role="status" hidden>Wiki updates are paused. The crawler operator needs to sign in to the university wiki on the server. Search uses the last completed index.</div>
 
     <main class="chat-stage" id="chatStage">
       <div class="chat-messages" id="chatMessages" role="log" aria-live="polite" aria-label="AI Assist conversation"></div>

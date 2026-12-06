@@ -132,8 +132,10 @@ function startLoopbackServer() {
     ok(!!afterActivate.ownedKey && afterActivate.ownedUrls.includes(`${PREFIX}index.html`)
       && afterActivate.ownedUrls.includes(`${PREFIX}css/mobile.css`)
       && afterActivate.ownedUrls.includes(`${PREFIX}js/app.js`)
+      && afterActivate.ownedUrls.includes(`${PREFIX}js/vendor/marked.min.js`)
+      && afterActivate.ownedUrls.includes(`${PREFIX}js/vendor/purify.min.js`)
       && afterActivate.ownedUrls.includes(`${PREFIX}icons/apple-touch-icon.png`),
-      'current owned cache holds declared app-shell assets including PNG touch icon');
+      'current owned cache holds declared app-shell assets including vendored JS and PNG touch icon');
 
     // 2b. Verify iOS PNG icon, Auto explanation in model menu (not permanent chat banner),
     //     and collapsible sources placed AFTER the answer (2 visible initially).

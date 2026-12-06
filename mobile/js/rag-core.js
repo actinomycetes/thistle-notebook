@@ -38,10 +38,27 @@ const LOCAL_MODEL_DESCRIPTIONS = {
   'phi4:14b': 'STEM reasoning · 16K context',
 };
 
+export const CAMPUS_ELM_ORGS = new Set([
+  'qwen',
+  'meta-llama',
+  'mistralai',
+  'utter-project',
+  'deepseek-ai',
+  'google',
+  'microsoft',
+]);
+
+export function isLocalCloudModel(id) {
+  return /(?::|-)cloud\b/i.test(String(id || '').trim());
+}
+
 export function classifyElmModel(id) {
   const s = String(id || '').trim();
   const low = s.toLowerCase();
-  const local = s.includes('/'); // ELM's University-hosted vLLM models use "org/name"
+  const slash = s.indexOf('/');
+  const org = slash > 0 ? low.slice(0, slash) : '';
+  const name = slash > 0 ? low.slice(slash + 1) : low;
+  const local = slash > 0 && !!name && CAMPUS_ELM_ORGS.has(org) && !isLocalCloudModel(name);
   let kind = 'chat';
   if (low.includes('embed')) kind = 'embedding';
   else if (/whisper|transcribe/.test(low)) kind = 'transcription';
@@ -80,14 +97,14 @@ export function localModelDescription(modelId) {
 
 export function formatLocalModelLabel(modelId, defaultLocalModel = '') {
   const id = String(modelId || '').trim();
-  const desc = localModelDescription(id);
+  const desc = isLocalCloudModel(id) ? 'External cloud — blocked in on-campus mode' : localModelDescription(id);
   const isDefault = !!defaultLocalModel && id === defaultLocalModel;
   return isDefault ? `${id} (${desc} · Server default)` : `${id} (${desc})`;
 }
 
 export function formatElmModelLabel(modelId, defaultElmModel = '', classifyModel = classifyElmModel) {
   const id = String(modelId || '').trim();
-  const isLocal = typeof classifyModel === 'function' ? !!classifyModel(id)?.local : id.includes('/');
+  const isLocal = typeof classifyModel === 'function' ? !!classifyModel(id)?.local : classifyElmModel(id).local;
   const residency = isLocal
     ? 'University-hosted — allowed on-campus only'
     : 'External cloud — blocked in on-campus mode';
@@ -111,7 +128,7 @@ export function buildModelOptions({
   if (provider === 'elm') {
     const raw = [...(Array.isArray(elmModels) && elmModels.length ? elmModels : CURATED_ELM_MODELS)];
     if (defaultElmModel && !raw.includes(defaultElmModel)) raw.push(defaultElmModel);
-    const isLocalFn = id => (typeof classifyModel === 'function' ? !!classifyModel(id)?.local : id.includes('/'));
+    const isLocalFn = id => (typeof classifyModel === 'function' ? !!classifyModel(id)?.local : classifyElmModel(id).local);
     const sorted = raw
       .map(id => String(id || '').trim())
       .filter(id => id && !seen.has(id) && seen.add(id))
@@ -146,15 +163,16 @@ export function buildModelOptions({
     for (const id of raw.map(x => String(x || '').trim())) {
       if (!id || id === AUTO_MODEL_VALUE || seen.has(id)) continue;
       seen.add(id);
+      const cloud = isLocalCloudModel(id);
       const isDefault = !!defaultLocalModel && id === defaultLocalModel;
-      const desc = localModelDescription(id);
+      const desc = cloud ? '☁ External cloud' : localModelDescription(id);
       options.push({
         value: id,
         title: localModelDisplayName(id),
         subtitle: desc + (isDefault ? ' · Server default' : ''),
         label: formatLocalModelLabel(id, defaultLocalModel),
-        disabled: false,
-        residency: 'local',
+        disabled: !!onCampusOnly && cloud,
+        residency: cloud ? 'cloud' : 'local',
         isDefault,
       });
     }
@@ -174,13 +192,16 @@ export function buildModelOptions({
 
 export function normalizeTaggedGemmaModel(currentModel, localModels, localAuto = false) {
   const m = String(currentModel || '').trim();
-  if (!/^gemma4:(12b|26b)$/.test(m) || !Array.isArray(localModels) || localModels.includes(m)) {
+  const low = m.toLowerCase();
+  if (!/^gemma4:(12b|26b)$/i.test(m) || !Array.isArray(localModels)) {
     return null;
   }
-  const matchingTag = localModels.filter(tag => tag.startsWith(`${m}-`));
+  if (localModels.some(tag => String(tag || '').trim().toLowerCase() === low)) {
+    return null;
+  }
+  const matchingTag = localModels.filter(tag => String(tag || '').trim().toLowerCase().startsWith(`${low}-`));
   if (matchingTag.length === 1) return matchingTag[0];
-  if (m === 'gemma4:12b') return localAuto ? AUTO_MODEL_VALUE : '';
-  return null;
+  return localAuto ? AUTO_MODEL_VALUE : '';
 }
 
 export function normalizeServerUrl(raw) {
@@ -214,11 +235,15 @@ export function normalizeInventoryBoxes(boxes = []) {
     const rackRaw = String(box.rack || '').trim();
     const rackMatch = rackRaw.match(/^(RZ)(\d+)$/i);
     const location = rackMatch ? `Tank ${rackMatch[1].toUpperCase()} · Rack ${rackMatch[2]}` : rackRaw;
+    const rawLevel = box.level;
+    const level = Number.isInteger(rawLevel) && rawLevel > 0
+      ? rawLevel
+      : (typeof rawLevel === 'string' && rawLevel.trim() ? rawLevel.trim() : '');
     out.push({
       item: String(box.item || '').trim(),
       rack: rackRaw,
       location,
-      level: box.level,
+      level,
       batch: String(box.batch || '').trim(),
       sheet: String(box.sheet || '').trim() || 'Source worksheet',
       url: sanitizeSourceUrl(box.url),
@@ -249,13 +274,17 @@ function escapeMdLinkText(text) {
   return String(text || 'Wiki Page').replace(/[\[\]\\]/g, '\\$&').replace(/\r?\n/g, ' ');
 }
 
+function escapeMdLinkUrl(url) {
+  return String(url || '').replace(/\(/g, '%28').replace(/\)/g, '%29');
+}
+
 export function buildCitationMarkdown(answer, sources = []) {
   const body = String(answer || '').trim();
   const refs = dedupeSources(sources).map(src => {
     const label = src.section && src.section.toLowerCase() !== 'overview'
       ? `${src.title} (${src.section})`
       : src.title;
-    return src.url ? `[${escapeMdLinkText(label)}](${src.url})` : escapeMdLinkText(label);
+    return src.url ? `[${escapeMdLinkText(label)}](${escapeMdLinkUrl(src.url)})` : escapeMdLinkText(label);
   });
   if (!refs.length) return body;
   const citeLine = `> **Lab Wiki sources:** ${refs.join(' · ')}`;
@@ -328,6 +357,12 @@ export function validateRagRequest({
   if (!tokCheck.ok) return { ok: false, reason: tokCheck.error };
   const prov = provider === 'elm' ? 'elm' : 'local';
   const mod = String(model || '').trim();
+  if (prov === 'local' && onCampusOnly && mod && isLocalCloudModel(mod)) {
+    return {
+      ok: false,
+      reason: 'On-campus only mode is enabled. External cloud Ollama models (e.g. :cloud) are blocked; choose a local Ollama model.',
+    };
+  }
   if (prov === 'elm') {
     const elmCheck = validateHeaderSecret(elmKey, 'ELM API key');
     if (!elmCheck.ok) {

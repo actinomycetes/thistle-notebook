@@ -308,4 +308,74 @@ test('normalizeInventoryBoxes validates 1..100 slots, formats Tank/Rack, and san
   assert.deepEqual(boxes[0].slots, [41, 42]);
   assert.equal(boxes[1].url, '');
   assert.equal(boxes[1].restricted, true);
+
+  // Missing or invalid box.level normalizes cleanly to '' instead of undefined
+  const noLevel = normalizeInventoryBoxes([{ item: 'C0200', rack: 'rz2', slots: [5] }]);
+  assert.equal(noLevel[0].location, 'Tank RZ · Rack 2');
+  assert.equal(noLevel[0].level, '');
+});
+
+test('onCampusOnly blocks non-allowlisted org/model ELM IDs and :cloud/-cloud Ollama tags', () => {
+  // Explicit University-hosted org allowlist blocks external org/name models like openai/gpt-4o or anthropic/...
+  assert.equal(classifyElmModel('Qwen/Qwen3.5-397B-A17B-FP8').local, true);
+  assert.equal(classifyElmModel('mistralai/Mistral-Small-4-119B-2603').local, true);
+  assert.equal(classifyElmModel('openai/gpt-4o').local, false);
+  assert.equal(classifyElmModel('vendor/external-model').local, false);
+  assert.equal(classifyElmModel('Qwen/Qwen3-cloud').local, false);
+
+  assert.equal(
+    validateRagRequest({
+      serverUrl: 'https://lab-wiki-rag.tagawa-lab.org',
+      token: 'tok',
+      provider: 'elm',
+      model: 'openai/gpt-4o',
+      elmKey: 'elm-123',
+      onCampusOnly: true,
+    }).ok,
+    false,
+  );
+
+  // Ollama :cloud and -cloud models are disabled in options and rejected in validateRagRequest under onCampusOnly
+  const localOpts = buildModelOptions({
+    provider: 'local',
+    localModels: ['qwen2.5:7b', 'qwen3:32b-cloud', 'deepseek:cloud'],
+    defaultLocalModel: 'qwen2.5:7b',
+    onCampusOnly: true,
+  });
+  assert.equal(localOpts.find(o => o.value === 'qwen2.5:7b').disabled, false);
+  assert.equal(localOpts.find(o => o.value === 'qwen3:32b-cloud').disabled, true);
+  assert.equal(localOpts.find(o => o.value === 'deepseek:cloud').disabled, true);
+
+  assert.equal(
+    validateRagRequest({
+      serverUrl: 'https://lab-wiki-rag.tagawa-lab.org',
+      token: 'tok',
+      provider: 'local',
+      model: 'deepseek:cloud',
+      onCampusOnly: true,
+    }).ok,
+    false,
+  );
+});
+
+test('buildCitationMarkdown percent-encodes parentheses in wiki URLs', () => {
+  const md = buildCitationMarkdown('Answer', [
+    { title: 'Report (v2)', url: 'https://www.wiki.ed.ac.uk/display/TAG/Report+(v2)', section: 'Overview' },
+  ]);
+  assert.ok(md.includes('[Report (v2)](https://www.wiki.ed.ac.uk/display/TAG/Report+%28v2%29)'), md);
+});
+
+test('normalizeTaggedGemmaModel handles both gemma4:12b and gemma4:26b case-insensitively', () => {
+  assert.equal(
+    normalizeTaggedGemmaModel('Gemma4:26B', ['qwen2.5:7b', 'gemma4:26b-a4b-it-mtp-q4_K_M'], true),
+    'gemma4:26b-a4b-it-mtp-q4_K_M',
+  );
+  assert.equal(
+    normalizeTaggedGemmaModel('gemma4:26b', ['qwen2.5:7b'], true),
+    AUTO_MODEL_VALUE,
+  );
+  assert.equal(
+    normalizeTaggedGemmaModel('gemma4:26b', ['qwen2.5:7b'], false),
+    '',
+  );
 });

@@ -123,6 +123,16 @@
   flex-shrink: 0;
 }
 
+.wiki-rag-alert.warn {
+  background: rgba(245, 158, 11, 0.14);
+  color: var(--warn, #d97706);
+}
+
+.wiki-rag-alert.err {
+  background: rgba(239, 68, 68, 0.14);
+  color: var(--danger);
+}
+
 .wiki-rag-settings {
   padding: 10px 12px;
   background: var(--panel);
@@ -283,11 +293,32 @@
 
 .wiki-rag-box {
   margin: .7rem 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--panel-2);
+}
+
+.wiki-rag-box.restricted {
+  border-color: var(--danger);
 }
 
 .wiki-rag-box figcaption {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
   font-weight: 600;
   margin-bottom: .35rem;
+}
+
+.wiki-rag-box-warn {
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(239, 68, 68, 0.16);
+  color: var(--danger);
 }
 
 .wiki-rag-box-grid {
@@ -311,6 +342,10 @@
   color: #fff;
   font-weight: 700;
   opacity: 1;
+}
+
+.wiki-rag-box.restricted .wiki-rag-box-grid .occupied {
+  background: var(--danger);
 }
 
 .wiki-rag-box p {

@@ -647,6 +647,16 @@ input[type="checkbox"] {
   display: none;
 }
 
+.privacy-banner.alert-warn {
+  background: var(--warn-bg, rgba(245, 158, 11, 0.14));
+  color: var(--warn-tx, #f59e0b);
+}
+
+.privacy-banner.alert-err {
+  background: var(--danger-soft, rgba(239, 68, 68, 0.14));
+  color: var(--danger, #ef4444);
+}
+
 /* ---- Chat Stage ---- */
 .chat-stage {
   flex: 1;
