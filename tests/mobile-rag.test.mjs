@@ -572,3 +572,59 @@ test('mobile chat header pill and picker row agree under advertised server resid
   assert.ok(qwenAllowed.subtitle.startsWith('🏛 University-hosted'));
   assert.ok(qwenPillAllowed.startsWith('🏛 '), qwenPillAllowed);
 });
+
+test('preparePatFields exposes PAT status, replace hints, and Clear PAT action', async () => {
+  const prevLocation = globalThis.location;
+  const prevDocument = globalThis.document;
+  try {
+    globalThis.location = new URL('https://actinomycetes.github.io/thistle-notebook/mobile/?wiki-owner=1');
+    const makeEl = tag => {
+      const el = {
+        tagName: tag.toUpperCase(),
+        style: {},
+        dataset: {},
+        hidden: false,
+        disabled: false,
+        value: '',
+        textContent: '',
+        placeholder: '',
+        children: [],
+        beforeNodes: [],
+        listeners: new Map(),
+        append(...nodes) { this.children.push(...nodes); },
+        before(...nodes) { this.beforeNodes.push(...nodes); },
+        closest() { return { style: {} }; },
+        addEventListener(ev, fn) { this.listeners.set(ev, fn); },
+      };
+      return el;
+    };
+    globalThis.document = { createElement: makeEl };
+    const { preparePatFields } = await import(`../mobile/js/wiki-pat-pilot.js?test=${Date.now()}`);
+    const label = makeEl('label');
+    const input = makeEl('input');
+    input.labels = [label];
+    const remember = makeEl('input');
+    const provider = makeEl('select');
+    const submit = makeEl('button');
+    let cleared = 0;
+
+    const ui = preparePatFields(input, remember, provider, submit, { onClear: () => { cleared += 1; } });
+    assert.equal(ui.statusRow.dataset.patStatus, 'inactive');
+    assert.equal(ui.clearBtn.hidden, true);
+    assert.equal(submit.textContent, 'Verify wiki PAT');
+
+    ui.update(true);
+    assert.equal(ui.statusRow.dataset.patStatus, 'active');
+    assert.equal(ui.clearBtn.hidden, false);
+    assert.match(input.placeholder, /replace/i);
+    assert.equal(submit.textContent, 'Save / Replace wiki PAT');
+
+    input.value = 'typed-secret';
+    ui.clearBtn.listeners.get('click')();
+    assert.equal(input.value, '');
+    assert.equal(cleared, 1);
+  } finally {
+    globalThis.location = prevLocation;
+    globalThis.document = prevDocument;
+  }
+});

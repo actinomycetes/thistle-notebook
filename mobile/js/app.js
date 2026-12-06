@@ -92,6 +92,7 @@ let healthTimer = 0;
 let healthRequest = 0;
 let searchFilter = '';
 let userNearBottom = true;
+let patUi = null;
 
 // ---- DOM References ----
 const appShell = $('#appShell');
@@ -1298,6 +1299,7 @@ function openSettingsSheet() {
   cfgRememberElmKey.checked = !!cfg.rememberElmKey;
   if (cfgTopK) cfgTopK.value = String(normalizeTopK(cfg.topK));
   cfgOnCampusOnly.checked = !!cfg.onCampusOnly;
+  patUi?.update(!!cfg.token);
   syncSettingsProviderUi();
   renderSettingsModelSelect();
   showSettingsDiag('');
@@ -1312,6 +1314,7 @@ function closeSettingsSheet() {
 function expirePatSession(message = '') {
   clearTimeout(healthTimer);
   cfg.token = '';
+  patUi?.update(false);
   patAlert.hidden = !message;
   patAlert.textContent = message;
   setConnectionStatus(WIKI_PAT_AVAILABLE ? 'Wiki PAT required' : 'PAT access unavailable',
@@ -1336,22 +1339,35 @@ async function handlePatSettings() {
     toast('Settings updated');
     return;
   }
+  const prevToken = cfg.token;
+  const hadActiveToken = !!prevToken;
   btnSaveSettings.disabled = true;
-  expirePatSession();
+  if (!hadActiveToken) expirePatSession();
   showSettingsDiag('Verifying wiki PAT…');
   try {
-    cfg.token = await exchangeWikiPat(pat);
+    const verifiedToken = await exchangeWikiPat(pat);
+    cfg.token = verifiedToken;
     cfg = { ...cfg, model: chosenModel, topK: chosenTopK };
+    patAlert.hidden = true;
+    patAlert.textContent = '';
+    patUi?.update(true);
     const result = await checkHealth(true);
     if (!result.ok && !result.superseded) throw new Error(result.message);
     syncSendButton();
     renderModelPillAndHint();
     if (!activeSession().messages.length) renderEmptyState();
     closeSettingsSheet();
-    toast('Wiki PAT verified');
+    toast(hadActiveToken ? 'Wiki PAT replaced and verified' : 'Wiki PAT verified');
   } catch (err) {
-    expirePatSession(err.message);
-    showSettingsDiag(err.message, 'err');
+    if (hadActiveToken) {
+      cfg.token = prevToken;
+      patUi?.update(true);
+      checkHealth(true);
+      showSettingsDiag(`Replacement PAT failed: ${err.message} Previous PAT is still active.`, 'err');
+    } else {
+      expirePatSession(err.message);
+      showSettingsDiag(err.message, 'err');
+    }
   } finally {
     btnSaveSettings.disabled = false;
   }
@@ -1574,7 +1590,14 @@ function init() {
   initTheme();
   initViewportSync();
   if (WIKI_PAT_REQUESTED) {
-    preparePatFields(cfgToken, cfgRememberToken, cfgProvider, btnSaveSettings);
+    patUi = preparePatFields(cfgToken, cfgRememberToken, cfgProvider, btnSaveSettings, {
+      onClear: () => {
+        expirePatSession();
+        if (!activeSession().messages.length) renderEmptyState();
+        showSettingsDiag('Wiki PAT cleared from memory. Paste a PAT to reconnect.');
+        toast('Wiki PAT cleared from memory');
+      },
+    });
     cfgUrl.readOnly = true;
     cfgUrl.parentElement.querySelector('.preset-row').hidden = true;
   }

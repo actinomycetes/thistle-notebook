@@ -34,7 +34,7 @@ export function wikiPatRequest(token, model, topK) {
     model: owner ? model : 'synthetic-fixture', topK: owner ? (topK ?? 5) : 1 };
 }
 
-export function preparePatFields(input, remember, provider, submit) {
+export function preparePatFields(input, remember, provider, submit, { onClear } = {}) {
   remember.closest('label').style.display = 'none';
   provider.disabled = true;
   const label = input.labels[0];
@@ -48,11 +48,9 @@ export function preparePatFields(input, remember, provider, submit) {
     submit.style.display = 'none';
     note.textContent = WIKI_PAT_INSTRUCTION;
     label.before(note);
-    return;
+    return { update() {} };
   }
   label.textContent = 'University wiki personal access token';
-  input.placeholder = 'Paste your wiki PAT';
-  submit.textContent = 'Verify wiki PAT';
   note.textContent = owner
     ? 'Owner access uses your current Wiki permissions. The PAT stays in memory until you close or reload this page.'
     : 'PAT pilot. This connection searches synthetic examples only.';
@@ -78,7 +76,38 @@ export function preparePatFields(input, remember, provider, submit) {
     steps.append(item);
   }
   help.append(summary, steps);
-  label.before(note, help);
+
+  const statusRow = document.createElement('div');
+  statusRow.className = 'pat-status-row';
+  const statusText = document.createElement('span');
+  statusText.className = 'pat-status-text';
+  const clearBtn = document.createElement('button');
+  clearBtn.type = 'button';
+  clearBtn.className = 'pat-clear-btn';
+  clearBtn.textContent = 'Clear PAT';
+  clearBtn.hidden = true;
+  clearBtn.addEventListener('click', () => {
+    input.value = '';
+    onClear?.();
+  });
+  statusRow.append(statusText, clearBtn);
+
+  label.before(note, help, statusRow);
+
+  const update = active => {
+    const isActive = !!active;
+    statusRow.dataset.patStatus = isActive ? 'active' : 'inactive';
+    statusText.textContent = isActive
+      ? 'Wiki PAT verified (active in memory for this tab).'
+      : 'No wiki PAT verified yet.';
+    clearBtn.hidden = !isActive;
+    input.placeholder = isActive
+      ? 'Leave blank to keep active PAT, or paste a new PAT to replace'
+      : 'Paste your wiki PAT';
+    submit.textContent = isActive ? 'Save / Replace wiki PAT' : 'Verify wiki PAT';
+  };
+  update(false);
+  return { update, statusRow, clearBtn };
 }
 
 export async function exchangeWikiPat(value) {

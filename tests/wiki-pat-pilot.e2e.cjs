@@ -147,13 +147,18 @@ async function checkOwnerFrontend(browser, origin, mobile) {
         await route.fulfill({ headers, json: { mode: 'wiki-owner-pat' } });
         return;
       }
-      assert.equal(auth, `Bearer ${expectedPat}`);
       if (endpoint === '/api/owner/health') {
+        if (auth !== `Bearer ${expectedPat}`) {
+          await route.fulfill({ status: 401, headers, json: { detail: 'Invalid PAT' } });
+          return;
+        }
         await route.fulfill({ headers, json: { status: 'ok', default_local_model: 'fixture-local',
           wiki_sync_login_required: crawlerLoginRequired } });
       } else if (endpoint === '/api/owner/models') {
+        assert.equal(auth, `Bearer ${expectedPat}`);
         await route.fulfill({ headers, json: { local_models: ['fixture-local'] } });
       } else {
+        assert.equal(auth, `Bearer ${expectedPat}`);
         assert.equal(endpoint, '/api/owner/chat');
         assert.equal(request.postDataJSON().provider, 'local');
         await route.fulfill(revoke
@@ -164,11 +169,15 @@ async function checkOwnerFrontend(browser, origin, mobile) {
     });
     const page = await context.newPage();
     const controls = mobile
-      ? { settings: '#btnTopSettings', token: '#cfgToken', verify: '#btnSaveSettings', input: '#chatInput', send: '#btnSend' }
-      : { settings: '#btnWikiRag', token: '#ragCfgToken', verify: '#ragCfgSave', input: '#wikiRagInput', send: '#wikiRagSubmit' };
+      ? { settings: '#btnTopSettings', openSettings: '#btnTopSettings', token: '#cfgToken', verify: '#btnSaveSettings', input: '#chatInput', send: '#btnSend' }
+      : { settings: '#btnWikiRag', openSettings: '#wikiRagSettingsToggle', token: '#ragCfgToken', verify: '#ragCfgSave', input: '#wikiRagInput', send: '#wikiRagSubmit' };
     await page.goto(`${hosted}/thistle-notebook/${mobile ? 'mobile/' : ''}?wiki-owner=1`);
     await page.click(controls.settings);
     assert.equal(await page.locator(controls.input).isDisabled(), true);
+    const statusRow = page.locator('.pat-status-row');
+    const clearBtn = page.locator('.pat-clear-btn');
+    assert.equal(await statusRow.getAttribute('data-pat-status'), 'inactive');
+    assert.equal(await clearBtn.isVisible(), false);
     await page.fill(controls.token, 'synthetic-owner-pat');
     await page.click(controls.verify);
     await page.waitForFunction(selector => !document.querySelector(selector).disabled, controls.input);
@@ -179,6 +188,27 @@ async function checkOwnerFrontend(browser, origin, mobile) {
     await page.getByText('Owner fixture answer', { exact: true }).waitFor();
     const storage = await page.evaluate(() => JSON.stringify([ { ...localStorage }, { ...sessionStorage } ]));
     assert.ok(!storage.includes('synthetic-owner-pat') && !storage.includes('Owner fixture answer'));
+
+    // Reopen Settings: PAT status is shown, invalid replacement keeps active PAT, Clear PAT signs out
+    await page.click(controls.openSettings);
+    assert.equal(await statusRow.getAttribute('data-pat-status'), 'active');
+    assert.equal(await clearBtn.isVisible(), true);
+    await page.fill(controls.token, 'synthetic-wrong-replacement');
+    await page.click(controls.verify);
+    await page.waitForFunction(selector => !document.querySelector(selector).disabled, controls.verify);
+    assert.equal(await statusRow.getAttribute('data-pat-status'), 'active');
+    assert.equal(await page.locator(controls.input).isDisabled(), false);
+
+    // Clear PAT drops the in-memory token and re-locks chat input
+    await clearBtn.click();
+    assert.equal(await statusRow.getAttribute('data-pat-status'), 'inactive');
+    assert.equal(await clearBtn.isVisible(), false);
+    assert.equal(await page.locator(controls.input).isDisabled(), true);
+
+    // Verify again, then exercise server-side 401 revocation and renewal
+    await page.fill(controls.token, 'synthetic-owner-pat');
+    await page.click(controls.verify);
+    await page.waitForFunction(selector => !document.querySelector(selector).disabled, controls.input);
     revoke = true;
     await page.fill(controls.input, 'Check the fixture again');
     const denied = page.waitForResponse(res => res.url().endsWith('/api/owner/chat'));
@@ -199,7 +229,7 @@ async function checkOwnerFrontend(browser, origin, mobile) {
     await syncAlert.waitFor({ state: 'hidden' });
     assert.equal(paths[0], '/api/owner/access');
     assert.ok(paths.includes('/api/owner/models'));
-    console.log(`PASS ${mobile ? 'mobile' : 'desktop'} owner PAT, revocation and renewal, crawler sign-in alert and recovery`);
+    console.log(`PASS ${mobile ? 'mobile' : 'desktop'} owner PAT, status/replace/clear, revocation and renewal`);
   } finally {
     await context.close();
   }

@@ -181,6 +181,40 @@
   gap: 6px;
 }
 
+.pat-status-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.pat-status-row[data-pat-status="active"] {
+  border-color: var(--ok, #16a34a);
+  color: var(--ok, #16a34a);
+}
+
+.pat-clear-btn {
+  padding: 2px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text);
+  font-size: 11px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.pat-clear-btn:hover {
+  border-color: var(--danger, #dc2626);
+  color: var(--danger, #dc2626);
+}
+
 .wiki-rag-messages {
   flex: 1;
   min-height: 0;
