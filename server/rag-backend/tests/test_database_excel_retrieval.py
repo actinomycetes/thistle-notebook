@@ -463,6 +463,113 @@ class DatabaseExcelRetrievalTests(unittest.TestCase):
         hits_home = asyncio.run(index.search("shared calendar"))
         self.assertTrue(any(h["title"] == "Office Home" for h in hits_home), hits_home)
 
+    def test_unquoted_filename_with_framing_words_requires_exact_target(self):
+        """Interior words like 'Inventory' or 'Database' inside a requested filename must not split the target."""
+        base_chunks = [
+            *rag.parse_and_chunk_markdown(sync.render_markdown(
+                "Office",
+                "100",
+                f"{WIKI_BASE}/pages/100",
+                "General office landing page and annual calendar.",
+            )),
+            *rag.parse_and_chunk_markdown(sync.render_markdown(
+                "Office — Report.xlsx",
+                "attachment-101",
+                f"{WIKI_BASE}/pages/viewpage.action?pageId=100&preview=%2F100%2F101%2FReport.xlsx",
+                "## Worksheet Summary\n\nRow 2 | A (Topic): Office | B (Total): 100",
+                parent_id="100",
+                ancestor_ids=("100",),
+            )),
+        ]
+        long_chunks = [
+            *base_chunks,
+            *rag.parse_and_chunk_markdown(sync.render_markdown(
+                "Finance — Annual Inventory Report.xlsx",
+                "attachment-202",
+                f"{WIKI_BASE}/pages/viewpage.action?pageId=200&preview=%2F200%2F202%2FAnnual+Inventory+Report.xlsx",
+                "## Worksheet Inventory\n\nRow 2 | A (Year): FY26 | B (Total): 9000",
+                parent_id="200",
+                ancestor_ids=("100", "200"),
+            )),
+        ]
+
+        def make_index(corpus):
+            st = rag.IndexState(corpus, None, rag.BM25Okapi([rag.tokenize_for_bm25(c["text"]) for c in corpus]))
+            idx = rag.HybridIndex()
+            idx._state = st
+            return idx, st
+
+        async def run_chat(st, query: str):
+            async def fake_model(messages, **options):
+                yield "OK"
+
+            with patch.object(rag.rag_index, "_state", st), patch.object(rag, "stream_ollama", fake_model):
+                response = await rag.chat(rag.ChatRequest(query=query))
+                events = [
+                    json.loads(part.removeprefix("data: "))
+                    async for part in response.body_iterator
+                    if part.startswith("data: ")
+                ]
+                return events[0]
+
+        # 1. Only Report.xlsx indexed: missing longer names containing framing words must return zero sources
+        idx_short, st_short = make_index(base_chunks)
+        for missing_long_q in (
+            "Summarize Annual Inventory Report.xlsx.",
+            "Can you summarize Annual Inventory Report.xlsx?",
+            "What is in Annual Inventory Report.xlsx?",
+            "Summarize Inventory Report.xlsx.",
+            "Summarize Database Report.xlsx.",
+            "Summarize File Report.xlsx.",
+            "Summarize Summary of Report.xlsx.",
+        ):
+            with self.subTest(missing_long_q=missing_long_q):
+                self.assertEqual(workbook_scope(missing_long_q, base_chunks), set())
+                self.assertEqual(asyncio.run(idx_short.search(missing_long_q)), [])
+                self.assertEqual(asyncio.run(run_chat(st_short, missing_long_q))["sources"], [])
+
+        # Short-name control returns only Office — Report.xlsx
+        for short_q in ("Summarize Report.xlsx.", "Summarize the workbook Report.xlsx."):
+            with self.subTest(short_q=short_q):
+                self.assertEqual(workbook_scope(short_q, base_chunks), {"attachment-101"})
+                self.assertEqual([h["title"] for h in asyncio.run(idx_short.search(short_q))], ["Office — Report.xlsx"])
+                self.assertEqual(
+                    [s["title"] for s in asyncio.run(run_chat(st_short, short_q))["sources"]],
+                    ["Office — Report.xlsx"],
+                )
+
+        # 2. Both Report.xlsx and Annual Inventory Report.xlsx indexed: each resolves strictly to its exact counterpart
+        idx_both, st_both = make_index(long_chunks)
+        for exact_long_q in (
+            "Summarize Annual Inventory Report.xlsx.",
+            "Can you summarize Annual Inventory Report.xlsx?",
+            "What is in Annual Inventory Report.xlsx?",
+        ):
+            with self.subTest(exact_long_q=exact_long_q):
+                self.assertEqual(workbook_scope(exact_long_q, long_chunks), {"attachment-202"})
+                self.assertEqual(
+                    [h["title"] for h in asyncio.run(idx_both.search(exact_long_q))],
+                    ["Finance — Annual Inventory Report.xlsx"],
+                )
+                self.assertEqual(
+                    [s["title"] for s in asyncio.run(run_chat(st_both, exact_long_q))["sources"]],
+                    ["Finance — Annual Inventory Report.xlsx"],
+                )
+
+        self.assertEqual(
+            [h["title"] for h in asyncio.run(idx_both.search("Summarize Report.xlsx."))],
+            ["Office — Report.xlsx"],
+        )
+        self.assertEqual(
+            [s["title"] for s in asyncio.run(run_chat(st_both, "Summarize Report.xlsx."))["sources"]],
+            ["Office — Report.xlsx"],
+        )
+        self.assertEqual(asyncio.run(idx_both.search("Summarize Quarterly Inventory Report.xlsx.")), [])
+        self.assertEqual(
+            asyncio.run(run_chat(st_both, "Summarize Quarterly Inventory Report.xlsx."))["sources"],
+            [],
+        )
+
     def test_owner_chat_exhaustive_explicit_workbook_search(self):
         origin = wiki_owner.WIKI_ORIGIN
         chunks = [

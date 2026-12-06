@@ -31,33 +31,42 @@ _QUOTED_WORKBOOK_RE = re.compile(
     r"""(?<!\w)\u2018(?P<csq>[^\u2019\r\n]+?\.(?:xlsx|xlsm|xls|csv|tsv))[.?!]?\u2019)""",
     re.I,
 )
-_PRECEDING_TOKEN_RE = re.compile(r"([^\s:;,()\[\]{}?!&+/—–-]+)$")
-_WORKBOOK_PRECEDING_WORDS = frozenset({
-    # Determiners, pronouns, and discourse fillers
-    "a", "an", "the", "this", "that", "these", "those", "my", "our", "your", "their", "his", "her", "its",
-    "both", "either", "each", "every", "me", "us", "you", "it", "them", "please", "pls", "kindly",
-    "just", "only", "also", "too",
-    # Prepositions and conjunctions
-    "in", "into", "inside", "within", "on", "onto", "at", "of", "from", "for", "to", "by", "via", "per",
-    "with", "without", "about", "regarding", "concerning", "around", "over", "under", "through", "across",
-    "between", "among", "using", "versus", "vs", "and", "or", "nor", "plus", "than", "as", "like",
-    # Auxiliaries and question words
-    "is", "are", "was", "were", "be", "been", "being", "do", "does", "did", "have", "has", "had",
-    "can", "could", "will", "would", "shall", "should", "may", "might", "must",
-    "what", "which", "where", "when", "who", "how", "why", "whether", "if",
-    # Request / file-action verbs
-    "summarize", "summarise", "summary", "describe", "explain", "review", "analyze", "analyse", "inspect",
-    "examine", "check", "verify", "audit", "validate", "read", "open", "view", "show", "display", "list",
-    "print", "dump", "export", "extract", "parse", "scan", "search", "query", "find", "locate", "lookup",
-    "fetch", "get", "give", "tell", "compare", "diff", "contrast", "match", "crosscheck", "use", "see",
-    "consult", "reference", "load", "import", "upload", "download", "attach", "include", "exclude", "skip",
-    "ignore", "update", "edit", "filter", "sort", "count", "translate", "convert", "quote", "cite",
-    # File-type nouns and reference qualifiers
-    "file", "files", "filename", "workbook", "workbooks", "spreadsheet", "spreadsheets", "sheet", "sheets",
-    "worksheet", "worksheets", "excel", "csv", "tsv", "attachment", "attachments", "document", "documents",
-    "doc", "docs", "table", "tables", "database", "databases", "catalog", "catalogue", "register",
-    "inventory", "attached", "linked", "indexed", "named", "called", "titled", "following", "above", "below",
-})
+_CLAUSE_SPLIT_RE = re.compile(r'(?:[:;,(\[\n?!"\u201c\u201d]|\.(?=\s))')
+_LEADING_DET_RE = re.compile(
+    r"^(?:the|this|that|our|my|your)\s+"
+    r"(?:(?:attached|linked|indexed)\s+)?"
+    r"(?:(?:excel|spreadsheet|workbook|file|sheet|worksheet|attachment|document)\s+)?",
+    re.I,
+)
+_DIRECT_WORKBOOK_CMD_RE = re.compile(
+    r"^(?:"
+    r"(?:and|or|vs\.?|versus|with|plus|&)\s+|"
+    r"(?:(?:please|pls|kindly)\s+)?"
+    r"(?:(?:can|could|would|will)\s+you\s+)?"
+    r"(?:(?:please|pls|kindly)\s+)?"
+    r"(?:"
+    r"summarize|summarise|describe|explain|review|analyze|analyse|inspect|examine|"
+    r"check|verify|audit|validate|read|open|view|compare|diff|contrast|"
+    r"print|dump|export|parse|use|using|see|consult|reference|load|cite|quote"
+    r")\s+"
+    r"(?:(?:in|from|on|of|about|for)\s+)?"
+    r")",
+    re.I,
+)
+_SEARCH_WORKBOOK_CMD_RE = re.compile(
+    r"^(?:(?:please|pls|kindly)\s+)?"
+    r"(?:(?:can|could|would|will)\s+you\s+)?"
+    r"(?:(?:please|pls|kindly)\s+)?"
+    r"(?:find|locate|look\s+up|lookup|search(?:\s+for)?|query|extract|list|show(?:\s+me)?|"
+    r"display|fetch|get|give\s+me|tell\s+me\s+about|scan)\s+",
+    re.I,
+)
+_SEARCH_PREPOSITION_RE = re.compile(r"(?<=\s)(?:in|into|inside|within|from)\s+", re.I)
+_INLINE_TARGET_INTRO_RE = re.compile(
+    r"(?:^|(?<=\s))(?:in|into|inside|within|from|of|about|for|via|per|using|on|"
+    r"does|do|did|is|are|was|were|have|has|had)\s+",
+    re.I,
+)
 _PROTOCOL_OR_RECIPE_CUE = re.compile(
     r"\b(?:protocols?|proto[\s-]?cols?|proto\s+ol|sops?|procedures?|workflows?|recipes?|methods?|"
     r"working\s+solutions?|stock\s+solutions?|reconstitut\w*|dissolv\w*|dilut\w*|aliquot\w*|"
@@ -648,36 +657,71 @@ def _chunk_workbook_id(chunk):
     return f"workbook:{url}|{title}" if (title or url) else ""
 
 
-def _mask_spans(text, spans):
+def _mask_spans(text, spans, *, fill="\n"):
     if not spans:
         return text
     chars = list(text)
     for start, end in spans:
         for pos in range(start, min(end, len(chars))):
-            chars[pos] = " "
+            chars[pos] = fill
     return "".join(chars)
 
 
-def _has_valid_bare_filename_boundary(masked_query, start):
-    """Ensure an unquoted filename match starts at a clean phrase/delimiter boundary.
+def _with_optional_determiner_stripped(candidate):
+    """Return exact target first, plus a variant without a leading determiner/container phrase if present."""
+    clean = candidate.strip()
+    if not clean:
+        return ()
+    out = [clean]
+    det = _LEADING_DET_RE.match(clean)
+    if det:
+        stripped = clean[det.end():].strip()
+        if stripped and stripped != clean:
+            out.append(stripped)
+    return tuple(out)
 
-    Prevents a shorter indexed filename (e.g. "Parts.xlsx") from silently matching the tail of a
-    missing multi-word filename (e.g. "Summarize Lost Parts.xlsx.").
+
+def _parse_bare_workbook_targets(segment, ext_start_in_segment):
+    """Parse the exact requested unquoted filename target(s) from a query segment before consulting the index.
+
+    For direct commands like `Summarize Annual Inventory Report.xlsx.` or `Compare Parts.xlsx and
+    Annual Inventory Report.xlsx.`, the entire target after the command/connector is parsed as a single
+    exact filename so interior words (e.g. `Inventory`) cannot split the name into a shorter suffix.
     """
-    prefix = masked_query[:start].rstrip()
-    if not prefix:
-        return True
-    if not prefix[-1].isalnum():
-        return True
-    prev_match = _PRECEDING_TOKEN_RE.search(prefix)
-    if not prev_match:
-        return True
-    prev_token = prev_match.group(1)
-    if prev_token.endswith(("'s", "\u2019s")):
-        return True
-    if _SPREADSHEET_FILE.search(prev_token):
-        return True
-    return prev_token in _WORKBOOK_PRECEDING_WORDS
+    prefix_before_ext = segment[:ext_start_in_segment]
+    last_delim = None
+    for m in _CLAUSE_SPLIT_RE.finditer(prefix_before_ext):
+        last_delim = m
+    clause = (segment[last_delim.end():] if last_delim else segment).strip()
+    if not clause:
+        return ()
+
+    # 1. Direct single-target / connector command: "Summarize <target>", "Compare <t1>", "and <t2>"
+    direct = _DIRECT_WORKBOOK_CMD_RE.match(clause)
+    if direct:
+        return _with_optional_determiner_stripped(clause[direct.end():])
+
+    # 2. Search/extraction command: "Find <item> in <target>" or "List <target>"
+    search_cmd = _SEARCH_WORKBOOK_CMD_RE.match(clause)
+    if search_cmd:
+        after = clause[search_cmd.end():].strip()
+        candidates = list(_with_optional_determiner_stripped(after))
+        prep_matches = list(_SEARCH_PREPOSITION_RE.finditer(after))
+        if prep_matches:
+            tail = after[prep_matches[-1].end():].strip()
+            for item in _with_optional_determiner_stripped(tail):
+                if item not in candidates:
+                    candidates.append(item)
+        return tuple(candidates)
+
+    # 3. Natural-language clause with preposition/auxiliary: "What is in <target>", "Does <target> ..."
+    intro_matches = list(_INLINE_TARGET_INTRO_RE.finditer(clause))
+    if intro_matches:
+        tail = clause[intro_matches[-1].end():].strip()
+        return _with_optional_determiner_stripped(tail)
+
+    # 4. Standalone filename with no framing command (e.g. "Annual Inventory Report.xlsx")
+    return _with_optional_determiner_stripped(clause)
 
 
 def _match_workbook_requests(query, chunks, *, inventory_only=False):
@@ -720,12 +764,21 @@ def _match_workbook_requests(query, chunks, *, inventory_only=False):
     if not downloads and not quoted_names and not workbook_ext_matches:
         return None
 
+    # Parse every unquoted workbook target BEFORE consulting the index so missing multi-word
+    # filenames (e.g. "Summarize Annual Inventory Report.xlsx.") never fall back to a shorter suffix.
+    bare_target_groups = []
+    prev_end = 0
+    for ext_m in workbook_ext_matches:
+        seg = masked_query[prev_end:ext_m.end()]
+        targets = _parse_bare_workbook_targets(seg, ext_m.start() - prev_end)
+        if not targets:
+            return set()
+        bare_target_groups.append(targets)
+        prev_end = ext_m.end()
+
     found_downloads = set()
     download_scopes = set()
-    found_quoted = set()
-    quoted_scopes = set()
-    ext_candidates = {idx: [] for idx in range(len(workbook_ext_matches))}
-    seen_bare = set()
+    filename_to_wbs = {}
 
     for chunk in chunks:
         if inventory_only and not chunk.get("inventory_scopes"):
@@ -733,49 +786,40 @@ def _match_workbook_requests(query, chunks, *, inventory_only=False):
         wb_id = _chunk_workbook_id(chunk)
         if not wb_id:
             continue
+        fname = _chunk_attachment_filename(chunk)
+        if not fname:
+            continue
         if downloads:
-            fname = _chunk_attachment_filename(chunk)
-            if fname:
-                chunk_host = urlsplit(chunk.get("url", "")).netloc.casefold()
-                parent_id = str(chunk.get("parent_id", ""))
-                for dl_key in downloads:
-                    dl_host, dl_page, dl_name = dl_key
-                    if dl_name != fname or dl_page != parent_id:
-                        continue
-                    if dl_host and chunk_host and dl_host != chunk_host:
-                        continue
-                    found_downloads.add(dl_key)
-                    download_scopes.add(wb_id)
-        if quoted_names and _is_spreadsheet_chunk(chunk):
-            fname = _chunk_attachment_filename(chunk)
-            if fname and fname in quoted_names:
-                found_quoted.add(fname)
-                quoted_scopes.add(wb_id)
-        if workbook_ext_matches and wb_id not in seen_bare and _is_spreadsheet_chunk(chunk):
-            seen_bare.add(wb_id)
-            fname = _chunk_attachment_filename(chunk)
-            if fname:
-                # Allow trailing sentence punctuation (e.g. "Parts.xlsx.") while still rejecting
-                # compound extensions (e.g. "Parts.xlsx.bak") or prefixed stems ("MyParts.xlsx").
-                pattern = rf"(?<![\w.-]){re.escape(fname)}(?![\w-])(?!\.\w)"
-                for m in re.finditer(pattern, masked_query):
-                    if not _has_valid_bare_filename_boundary(masked_query, m.start()):
-                        continue
-                    for ext_idx, ext_m in enumerate(workbook_ext_matches):
-                        if m.start() <= ext_m.start() and ext_m.end() <= m.end():
-                            ext_candidates[ext_idx].append((len(fname), wb_id))
+            chunk_host = urlsplit(chunk.get("url", "")).netloc.casefold()
+            parent_id = str(chunk.get("parent_id", ""))
+            for dl_key in downloads:
+                dl_host, dl_page, dl_name = dl_key
+                if dl_name != fname or dl_page != parent_id:
+                    continue
+                if dl_host and chunk_host and dl_host != chunk_host:
+                    continue
+                found_downloads.add(dl_key)
+                download_scopes.add(wb_id)
+        if (quoted_names or bare_target_groups) and _is_spreadsheet_chunk(chunk):
+            filename_to_wbs.setdefault(fname, set()).add(wb_id)
 
     if downloads and found_downloads != downloads:
         return set()
-    if quoted_names and found_quoted != quoted_names:
-        return set()
-    spreadsheet_scopes = set()
-    for ext_idx in range(len(workbook_ext_matches)):
-        candidates = ext_candidates[ext_idx]
-        if not candidates:
+
+    quoted_scopes = set()
+    for qname in quoted_names:
+        matched = filename_to_wbs.get(qname)
+        if not matched:
             return set()
-        best_len = max(length for length, _ in candidates)
-        spreadsheet_scopes.update(wb_id for length, wb_id in candidates if length == best_len)
+        quoted_scopes.update(matched)
+
+    spreadsheet_scopes = set()
+    for target_candidates in bare_target_groups:
+        matched = next((filename_to_wbs[c] for c in target_candidates if c in filename_to_wbs), None)
+        if not matched:
+            return set()
+        spreadsheet_scopes.update(matched)
+
     return download_scopes | quoted_scopes | spreadsheet_scopes
 
 
