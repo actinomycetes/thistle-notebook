@@ -217,7 +217,7 @@ class SyncWikiTests(unittest.TestCase):
             )
 
     def test_reindex_requires_completion_of_requested_build(self) -> None:
-        from unittest.mock import patch
+        from unittest.mock import MagicMock, patch
 
         http = sync_wiki.httpx
         if http is None:
@@ -225,9 +225,15 @@ class SyncWikiTests(unittest.TestCase):
         url = "http://localhost:8000"
         for status, expected in ((200, True), (202, False), (500, False)):
             response = http.Response(status, json={"status": "ok"}, request=http.Request("POST", url))
-            with patch.object(http, "post", return_value=response):
+            client_ctx = MagicMock()
+            client_ctx.__enter__.return_value.post.return_value = response
+            with patch.object(http, "Client", return_value=client_ctx) as mock_client:
                 self.assertEqual(sync_wiki.trigger_reindex(url, token="test-only"), expected)
-        with patch.object(http, "post", side_effect=http.ReadTimeout("fixture")):
+                self.assertFalse(mock_client.call_args.kwargs["trust_env"])
+                self.assertFalse(mock_client.call_args.kwargs["follow_redirects"])
+        err_ctx = MagicMock()
+        err_ctx.__enter__.return_value.post.side_effect = http.ReadTimeout("fixture")
+        with patch.object(http, "Client", return_value=err_ctx):
             self.assertFalse(sync_wiki.trigger_reindex(url, token="test-only"))
 
     def test_resolve_next_page_url_follows_links_next_even_when_server_caps_limit(self) -> None:
@@ -1135,6 +1141,217 @@ class OllamaPayloadAndFallbackTests(unittest.TestCase):
         self.assertIn("think", sent_payloads[0])
         self.assertNotIn("think", sent_payloads[1])
         self.assertEqual(sent_payloads[1]["options"], {"num_ctx": rag_server.OLLAMA_NUM_CTX})
+
+
+class SecurityAndHardeningTests(unittest.TestCase):
+    def test_frontmatter_rejects_cr_and_unicode_line_break_injection(self) -> None:
+        malicious_title = 'Legit\rid: "attachment-200"\u2028parent_id: "100"\u2029---\nForged body'
+        rendered = sync_wiki.render_markdown(
+            malicious_title,
+            "999",
+            "https://www.wiki.ed.ac.uk/pages/999",
+            "Real body",
+            parent_id="50",
+        )
+        meta, body = rag_server.parse_frontmatter(rendered)
+        self.assertEqual(meta["id"], "999")
+        self.assertEqual(meta["parent_id"], "50")
+        self.assertEqual(meta["url"], "https://www.wiki.ed.ac.uk/pages/999")
+        self.assertEqual(body, "Real body")
+
+        # Direct parse_frontmatter must also ignore \r / \u2028 split attempts
+        raw_crafted = '---\ntitle: "foo\rid: 200\u2028---"\nid: "999"\n---\n\nSafe'
+        meta2, body2 = rag_server.parse_frontmatter(raw_crafted)
+        self.assertEqual(meta2["id"], "999")
+        self.assertEqual(body2, "Safe")
+
+    def test_owner_wiki_accepts_confluent_att_prefixed_attachment_ids(self) -> None:
+        import wiki_owner
+
+        class _FakeResp:
+            def __init__(self, payload: dict[str, Any]) -> None:
+                self.status_code = 200
+                self.is_redirect = False
+                self._payload = payload
+
+            def raise_for_status(self) -> None:
+                return None
+
+            def json(self) -> dict[str, Any]:
+                return self._payload
+
+        class _FakeClient:
+            def __init__(self) -> None:
+                self.paths: list[str] = []
+
+            async def get(self, path: str, params: dict[str, str] | None = None) -> _FakeResp:
+                self.paths.append(path)
+                return _FakeResp({"id": "att694070123", "type": "attachment", "status": "current"})
+
+        async def run() -> None:
+            client = _FakeClient()
+            access = wiki_owner.OwnerWiki(client)
+            found = await access.content("att694070123", kind="attachment")
+            self.assertIsNotNone(found)
+            self.assertEqual(found["id"], "att694070123")
+            # Path traversal and non-numeric page IDs remain blocked
+            self.assertIsNone(await access.content("../etc", kind="attachment"))
+            self.assertIsNone(await access.content("att694070123", kind="page"))
+
+        asyncio.run(run())
+
+    def test_on_campus_only_and_history_cap_enforced(self) -> None:
+        from pydantic import ValidationError
+
+        # History cap prevents unbounded allocation/regex fan-out
+        too_many = [{"role": "user", "content": "hi"}] * 41
+        with self.assertRaises(ValidationError):
+            rag_server.ChatRequest(query="hello", history=too_many)
+
+        # On-campus blocks :cloud/-cloud local models and commercial slash-prefixed ELM models
+        async def check() -> None:
+            with self.assertRaises(HTTPException) as cloud_local:
+                await rag_server.chat(
+                    rag_server.ChatRequest(query="hi", provider="local", model="gemma4:cloud", on_campus_only=True),
+                    _auth=None,
+                )
+            self.assertEqual(cloud_local.exception.status_code, 400)
+
+            with self.assertRaises(HTTPException) as spoofed_elm:
+                await rag_server.chat(
+                    rag_server.ChatRequest(
+                        query="hi",
+                        provider="elm",
+                        model="openai/gpt-4o",
+                        elm_api_key="test-key",
+                        on_campus_only=True,
+                    ),
+                    _auth=None,
+                )
+            self.assertEqual(spoofed_elm.exception.status_code, 400)
+
+            res = await rag_server.chat(
+                rag_server.ChatRequest(
+                    query="hi",
+                    provider="elm",
+                    model="Qwen/Qwen3.5-397B-A17B-FP8",
+                    elm_api_key="test-key",
+                    on_campus_only=True,
+                ),
+                _auth=None,
+            )
+            self.assertEqual(res.headers.get("cache-control"), "no-store")
+
+        asyncio.run(check())
+
+    def test_fetch_local_models_bypasses_proxy_for_loopback_ollama(self) -> None:
+        observed_trust_env: list[bool] = []
+
+        class _FakeResp:
+            def raise_for_status(self) -> None:
+                return None
+
+            def json(self) -> dict[str, Any]:
+                return {"models": [{"name": "qwen2.5:7b"}]}
+
+        class _FakeClient:
+            def __init__(self, timeout: float = 3.0, trust_env: bool = True) -> None:
+                observed_trust_env.append(trust_env)
+
+            async def __aenter__(self) -> "_FakeClient":
+                return self
+
+            async def __aexit__(self, *args: Any) -> None:
+                return None
+
+            async def get(self, _url: str) -> _FakeResp:
+                return _FakeResp()
+
+        class _FakeHttpx:
+            AsyncClient = _FakeClient
+
+        async def run() -> None:
+            prev_httpx = rag_server.httpx
+            prev_url = rag_server.OLLAMA_BASE_URL
+            rag_server.httpx = _FakeHttpx
+            rag_server.OLLAMA_BASE_URL = "http://127.0.0.1:11434"
+            try:
+                await rag_server.fetch_local_models()
+            finally:
+                rag_server.httpx = prev_httpx
+                rag_server.OLLAMA_BASE_URL = prev_url
+
+        asyncio.run(run())
+        self.assertEqual(observed_trust_env, [False])
+
+    def test_crawl_disposes_response_on_errors_and_report_sanitizes_urls(self) -> None:
+        from unittest.mock import Mock
+
+        for status, expected_exc in ((401, sync_wiki.CrawlerLoginRequired), (500, RuntimeError)):
+            resp = Mock(status=status, ok=False)
+            with self.assertRaises(expected_exc):
+                sync_wiki.crawl_confluence_pages(lambda _url, r=resp: r, base_url="https://wiki.example")
+            resp.dispose.assert_called_once()
+
+        # Unicode smart quotes escaped for PowerShell single-quoted literals
+        self.assertEqual(sync_wiki.escape_ps_single_quoted("O\u2019Brien"), "O''Brien")
+
+        # AttachmentReport strips javascript: URLs and creates missing parent dirs
+        with tempfile.TemporaryDirectory() as tmp:
+            report_path = Path(tmp) / "nested" / "report.html"
+            report = sync_wiki.AttachmentReport()
+            report.record("bad.pdf", "javascript:alert(1)", "Unreadable", "Bad link")
+            report.record("ok.pdf", "https://www.wiki.ed.ac.uk/pages/1", "Unreadable", "Good link")
+            report.write(report_path)
+            html_out = report_path.read_text(encoding="utf-8")
+            self.assertNotIn("javascript:", html_out)
+            self.assertIn('href="https://www.wiki.ed.ac.uk/pages/1"', html_out)
+
+    def test_zip_entry_count_limit_enforced_in_wiki_attachments(self) -> None:
+        from io import BytesIO
+        from zipfile import ZipFile
+        import wiki_attachments
+
+        buf = BytesIO()
+        with ZipFile(buf, "w") as zf:
+            for i in range(5):
+                zf.writestr(f"entry_{i}.xml", "x")
+        prev_limit = wiki_attachments.MAX_ZIP_ENTRIES
+        wiki_attachments.MAX_ZIP_ENTRIES = 3
+        try:
+            with self.assertRaises(ValueError):
+                wiki_attachments.extract_sections("too_many.docx", buf.getvalue())
+        finally:
+            wiki_attachments.MAX_ZIP_ENTRIES = prev_limit
+
+    def test_iter_with_keepalive_disconnect_with_full_queue_does_not_deadlock(self) -> None:
+        async def run() -> None:
+            stream_closed = False
+            produced = 0
+            filled = asyncio.Event()
+
+            async def flooding_stream():
+                nonlocal produced, stream_closed
+                try:
+                    for i in range(1000):
+                        produced += 1
+                        if produced >= 258:
+                            filled.set()
+                        yield f"tok-{i}"
+                finally:
+                    stream_closed = True
+
+            agen = rag_server.iter_with_keepalive(flooding_stream(), interval=1.0)
+            first = await agen.__anext__()
+            self.assertEqual(first, "tok-0")
+            # Let the producer fill the bounded queue completely and block on queue.put
+            await asyncio.wait_for(filled.wait(), timeout=2.0)
+            await asyncio.sleep(0.02)
+            # Early consumer disconnect must cancel producer promptly without blocking on queue.put("done")
+            await asyncio.wait_for(agen.aclose(), timeout=1.0)
+            self.assertTrue(stream_closed)
+
+        asyncio.run(run())
 
 
 if __name__ == "__main__":

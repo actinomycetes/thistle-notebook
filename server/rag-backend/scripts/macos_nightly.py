@@ -67,30 +67,77 @@ def backend_env(config):
     return env
 
 
+def _venv_cache_key(config, requirements: Path) -> str:
+    py_ver = subprocess.check_output(
+        [config["python"], "-c", "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}')"],
+        text=True,
+    ).strip()
+    digest = hashlib.sha256(requirements.read_bytes()).hexdigest()
+    return f"py{py_ver}-{digest}"
+
+
+def prune_old_artifacts(root: Path, keep_releases: set[Path]) -> None:
+    """Remove stale releases and unreferenced venvs while preserving active + rollback releases."""
+    keep_resolved = {p.resolve() for p in keep_releases if p.exists()}
+    referenced_venvs: set[Path] = set()
+    for rel in keep_resolved:
+        py_marker = rel / ".python"
+        if py_marker.is_file():
+            py_path = Path(py_marker.read_text(encoding="utf-8").strip())
+            try:
+                referenced_venvs.add(py_path.parent.parent.resolve())
+                referenced_venvs.add(py_path.parent.parent)
+            except OSError:
+                pass
+    releases_dir = root / "releases"
+    if releases_dir.is_dir():
+        for entry in releases_dir.iterdir():
+            if entry.resolve() not in keep_resolved:
+                shutil.rmtree(entry, ignore_errors=True)
+    venvs_dir = root / "venvs"
+    if venvs_dir.is_dir():
+        for entry in venvs_dir.iterdir():
+            if entry.is_symlink():
+                target = entry.resolve()
+                if entry not in referenced_venvs and target not in referenced_venvs:
+                    entry.unlink(missing_ok=True)
+            elif entry.is_dir() and entry.resolve() not in referenced_venvs:
+                shutil.rmtree(entry, ignore_errors=True)
+
+
 def prepare_release(root, config, revision):
     release = Path(tempfile.mkdtemp(prefix=revision[:12] + "-", dir=root / "releases"))
-    archive = git(config, "archive", "--format=tar", revision)
-    with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as tar:
-        tar.extractall(release, filter="data")
-    requirements = release / BACKEND / "requirements.txt"
-    key = hashlib.sha256(requirements.read_bytes()).hexdigest()
-    env_link = root / "venvs" / key
-    if not env_link.exists():
-        venv = Path(tempfile.mkdtemp(prefix="python-", dir=root / "venvs"))
-        command([config["python"], "-m", "venv", str(venv)])
-        python = venv / "bin/python"
-        command([python, "-m", "pip", "--disable-pip-version-check", "install", "--no-cache-dir", "-r", requirements])
-        command([python, "-m", "pip", "check"])
-        env_link.symlink_to(venv, target_is_directory=True)
-    python = env_link / "bin/python"
-    env = backend_env(config)
-    env.pop("RAG_ENV_FILE", None)
-    env.update(LAB_ACCESS_TOKEN="", WIKI_EXPORT_DIR=str(release / "unused-export"),
-               RAG_INDEX_DIR=str(release / "unused-index"))
-    command([python, "-m", "unittest", "discover", "-s", "tests", "-q"], cwd=release / BACKEND, env=env)
-    (release / ".python").write_text(str(python) + "\n", encoding="utf-8")
-    (release / ".revision").write_text(revision + "\n", encoding="ascii")
-    return release
+    created_venv = None
+    try:
+        archive = git(config, "archive", "--format=tar", revision)
+        with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as tar:
+            tar.extractall(release, filter="data")
+        requirements = release / BACKEND / "requirements.txt"
+        key = _venv_cache_key(config, requirements)
+        env_link = root / "venvs" / key
+        if not env_link.exists():
+            venv = Path(tempfile.mkdtemp(prefix="python-", dir=root / "venvs"))
+            created_venv = venv
+            command([config["python"], "-m", "venv", str(venv)])
+            python = venv / "bin/python"
+            command([python, "-m", "pip", "--disable-pip-version-check", "install", "--no-cache-dir", "-r", requirements])
+            command([python, "-m", "pip", "check"])
+            env_link.symlink_to(venv, target_is_directory=True)
+            created_venv = None
+        python = env_link / "bin/python"
+        env = backend_env(config)
+        env.pop("RAG_ENV_FILE", None)
+        env.update(LAB_ACCESS_TOKEN="", WIKI_EXPORT_DIR=str(release / "unused-export"),
+                   RAG_INDEX_DIR=str(release / "unused-index"))
+        command([python, "-m", "unittest", "discover", "-s", "tests", "-q"], cwd=release / BACKEND, env=env)
+        (release / ".python").write_text(str(python) + "\n", encoding="utf-8")
+        (release / ".revision").write_text(revision + "\n", encoding="ascii")
+        return release
+    except Exception:
+        shutil.rmtree(release, ignore_errors=True)
+        if created_venv is not None:
+            shutil.rmtree(created_venv, ignore_errors=True)
+        raise
 
 
 def activate(root, release):
@@ -120,6 +167,7 @@ def nightly(root, config):
             return
 
         current = (root / "current").resolve(strict=True)
+        previous = current
         deployed = (current / ".revision").read_text().strip()
         try:
             command([GIT, "-C", config["repo"], "fetch", "origin", config["branch"]],
@@ -130,21 +178,39 @@ def nightly(root, config):
             candidate_head = deployed
             print("No verified fast-forward was fetched. Sync will use the current release.", flush=True)
         if candidate_head != deployed:
-            candidate = prepare_release(root, config, candidate_head)
-            if health(config)["reindexing"]:
-                print("Deployment deferred because an index build started during preparation.", flush=True)
-                return
-            activate(root, candidate)
             try:
-                restart(config)
-                wait_for_health(config, before["indexed_chunks"])
-            except (OSError, RuntimeError, subprocess.CalledProcessError):
-                activate(root, current)
-                restart(config)
-                wait_for_health(config, before["indexed_chunks"])
-                raise
-            current = candidate
-        if health(config)["reindexing"]:
+                candidate = prepare_release(root, config, candidate_head)
+            except (OSError, RuntimeError, subprocess.CalledProcessError) as exc:
+                print(f"Release preparation failed ({type(exc).__name__}); continuing sync on current release.", flush=True)
+                candidate = None
+            if candidate is not None:
+                try:
+                    pre_activate = health(config)
+                except (OSError, ValueError, RuntimeError):
+                    print("Deployment deferred because API health could not be verified after preparation.", flush=True)
+                    return
+                if pre_activate["reindexing"]:
+                    print("Deployment deferred because an index build started during preparation.", flush=True)
+                    return
+                activate(root, candidate)
+                try:
+                    restart(config)
+                    wait_for_health(config, before["indexed_chunks"])
+                except (OSError, RuntimeError, subprocess.CalledProcessError):
+                    activate(root, current)
+                    restart(config)
+                    wait_for_health(config, before["indexed_chunks"])
+                    shutil.rmtree(candidate, ignore_errors=True)
+                    raise
+                previous = current
+                current = candidate
+                prune_old_artifacts(root, {current, previous})
+        try:
+            pre_sync = health(config)
+        except (OSError, ValueError, RuntimeError):
+            print("Wiki sync deferred because API health is unknown.", flush=True)
+            return
+        if pre_sync["reindexing"]:
             print("Wiki sync deferred because another reindex is running.", flush=True)
             return
         python = (current / ".python").read_text().strip()

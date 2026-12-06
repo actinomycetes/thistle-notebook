@@ -39,6 +39,8 @@ MAX_SHEET_CHARS = _env_int("MAX_ATTACHMENT_SHEET_CHARS", 600_000, minimum=1000)
 MAX_SHEET_COLS_FULL = _env_int("MAX_ATTACHMENT_SHEET_COLS_FULL", 40)
 MAX_SHEET_WIDE_ROWS = _env_int("MAX_ATTACHMENT_SHEET_WIDE_ROWS", 100)
 MAX_EXTRACTED_CHARS = _env_int("MAX_ATTACHMENT_CHARS", 600_000, minimum=1000)
+MAX_OCR_PAGES = _env_int("MAX_ATTACHMENT_OCR_PAGES", 30)
+MAX_ZIP_ENTRIES = _env_int("MAX_ATTACHMENT_ZIP_ENTRIES", 10_000)
 
 
 def _row(values, headers=()):
@@ -73,15 +75,30 @@ def _word(data):
     text = "\n".join(lines)
     yield "Document", text
     if not text.strip() and shutil.which("tesseract"):
-        for index, part in enumerate(
-            (rel.target_part for rel in document.part.rels.values()
-             if rel.reltype == RELATIONSHIP_TYPE.IMAGE and not rel.is_external),
-            1,
-        ):
+        seen_parts = set()
+        ocr_used = 0
+        image_index = 0
+        for rel in document.part.rels.values():
+            if rel.reltype != RELATIONSHIP_TYPE.IMAGE or rel.is_external:
+                continue
+            part = rel.target_part
+            part_key = str(getattr(part, "partname", id(part)))
+            if part_key in seen_parts:
+                continue
+            seen_parts.add(part_key)
+            if ocr_used >= MAX_OCR_PAGES:
+                logging.getLogger(__name__).warning("Word OCR capped at %d image(s).", MAX_OCR_PAGES)
+                break
+            image_index += 1
             try:
-                for name, body in _image_pages(BytesIO(part.blob)):
-                    yield f"Embedded image {index} ({name.lower()})", body
-            except UnidentifiedImageError:
+                remaining = MAX_OCR_PAGES - ocr_used
+                for name, body in _image_pages(BytesIO(part.blob), max_frames=remaining):
+                    ocr_used += 1
+                    yield f"Embedded image {image_index} ({name.lower()})", body
+                    if ocr_used >= MAX_OCR_PAGES:
+                        break
+            except (UnidentifiedImageError, OSError, subprocess.SubprocessError) as exc:
+                logging.getLogger(__name__).warning("Skipping unreadable Word embedded image %d: %s", image_index, type(exc).__name__)
                 continue
 
 
@@ -278,21 +295,28 @@ def _ocr_image(image):
     return result.stdout.decode("utf-8", errors="replace")
 
 
-def _image_pages(data):
+def _image_pages(data, *, max_frames: int = MAX_OCR_PAGES):
     from PIL import Image, ImageSequence, UnidentifiedImageError
 
+    pixel_limit = Image.MAX_IMAGE_PIXELS or 89_478_485
     try:
         image = Image.open(data)
-    except UnidentifiedImageError:
-        from pillow_heif import is_supported, open_heif
+    except UnidentifiedImageError as img_err:
+        try:
+            from pillow_heif import is_supported, open_heif
+        except ImportError:
+            raise img_err from None
 
         data.seek(0)
         if not is_supported(data):
             raise
         data.seek(0)
         for i, frame in enumerate(open_heif(data), 1):
+            if i > max_frames:
+                logging.getLogger(__name__).warning("HEIF OCR capped at %d frame(s).", max_frames)
+                break
             width, height = frame.size
-            if width * height > 2 * Image.MAX_IMAGE_PIXELS:
+            if width * height > pixel_limit:
                 raise Image.DecompressionBombError("HEIF frame exceeds the decoder pixel limit")
             with frame.to_pillow() as image:
                 yield f"Image page {i}", _ocr_frame(image)
@@ -300,6 +324,9 @@ def _image_pages(data):
 
     with image:
         for i, frame in enumerate(ImageSequence.Iterator(image), 1):
+            if i > max_frames:
+                logging.getLogger(__name__).warning("Image OCR capped at %d frame(s).", max_frames)
+                break
             yield f"Image page {i}", _ocr_frame(frame)
 
 
@@ -317,10 +344,11 @@ def _pdf_pages(data):
 
     reader = PdfReader(data)
     renderer = None
+    ocr_pages = 0
     try:
         for i, page in enumerate(reader.pages):
             text = page.extract_text() or ""
-            if not text.strip() and shutil.which("tesseract"):
+            if not text.strip() and shutil.which("tesseract") and ocr_pages < MAX_OCR_PAGES:
                 import pypdfium2
 
                 if renderer is None:
@@ -333,6 +361,7 @@ def _pdf_pages(data):
                     try:
                         with bitmap.to_pil() as image:
                             text = _ocr_image(image)
+                            ocr_pages += 1
                     finally:
                         bitmap.close()
                 finally:
@@ -364,7 +393,10 @@ def extract_sections(filename, content, *, inventory=False):
     data = BytesIO(content)
     if suffix in {".docx", ".xlsx", ".xlsm", ".pptx"}:
         with ZipFile(data) as archive:
-            if sum(info.file_size for info in archive.infolist()) > MAX_EXPANDED:
+            infos = archive.infolist()
+            if len(infos) > MAX_ZIP_ENTRIES:
+                raise ValueError("Office attachment exceeds the ZIP entry limit")
+            if sum(info.file_size for info in infos) > MAX_EXPANDED:
                 raise ValueError("Office attachment exceeds the expanded size limit")
         data.seek(0)
     if suffix in TEXT_SUFFIXES:
@@ -385,13 +417,14 @@ def extract_sections(filename, content, *, inventory=False):
     else:
         tool = "antiword" if suffix == ".doc" else "catppt"
         executable = shutil.which(tool)
+        textutil_exe = shutil.which("textutil") if suffix == ".doc" else None
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / ("input" + suffix)
             path.write_bytes(content)
             if executable:
                 args = [executable, str(path)]
-            elif suffix == ".doc" and shutil.which("textutil"):
-                args = ["textutil", "-convert", "txt", "-stdout", "-format", "doc", str(path)]
+            elif textutil_exe:
+                args = [textutil_exe, "-convert", "txt", "-stdout", "-format", "doc", str(path)]
             else:
                 raise RuntimeError(f"{tool} is required to read {suffix} attachments")
             result = subprocess.run(args, capture_output=True, timeout=90, check=True)

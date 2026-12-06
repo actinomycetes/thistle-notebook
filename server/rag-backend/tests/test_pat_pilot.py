@@ -5,12 +5,16 @@ import sys
 import unittest
 from unittest.mock import patch
 
-import httpx
+try:
+    import httpx
+except ImportError:
+    httpx = None  # type: ignore[assignment]
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import pat_pilot
 
 
+@unittest.skipUnless(httpx is not None, "httpx not installed")
 class PatPilotTests(unittest.IsolatedAsyncioTestCase):
     async def test_only_a_verified_unexpired_session_can_use_assist(self):
         supplied = []

@@ -43,6 +43,10 @@ class CrawlerLoginTests(unittest.IsolatedAsyncioTestCase):
         configured = self.marker.with_name("session.json")
         with patch.dict("os.environ", AUTH_STATE_FILE=str(configured)):
             self.assertEqual(crawler_login_marker(Path("/unused")), self.marker)
+        with patch.dict("os.environ", AUTH_STATE_FILE=""):
+            self.assertEqual(crawler_login_marker(Path("/base")), Path("/base/auth_state.json.login-required"))
+        with patch.dict("os.environ", AUTH_STATE_FILE="auth_state.json"):
+            self.assertEqual(crawler_login_marker(Path("/base")), Path("/base/auth_state.json.login-required"))
 
     async def test_nightly_auth_failure_and_success_surface_in_health(self):
         with patch("sys.argv", ["sync_wiki.py"]), patch.object(sync_wiki, "sync_space") as sync:
