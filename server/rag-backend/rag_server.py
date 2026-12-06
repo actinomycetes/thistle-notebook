@@ -33,14 +33,17 @@ from wiki_inventory import (
     INVENTORY_SECTION,
     ITEM_ID,
     STORAGE_QUERY,
+    _chunk_workbook_id,
     boxes_for_query,
     build_retrieval_query,
+    has_explicit_workbook_request,
     in_inventory_scope,
     indexed_inventory_entities,
     inventory_hits,
     inventory_scope,
     matching_location_chunks,
     resolve_inventory_context,
+    workbook_scope,
 )
 from wiki_owner import WIKI_ORIGIN, open_owner_wiki, require_owner_enabled
 from wiki_protocols import (
@@ -1039,6 +1042,31 @@ class HybridIndex:
             sparse_order = [idx for idx in ranked[:pool] if bm25_scores[idx] > 0]
 
         resolved_scope = inventory_scope(query, state.chunks) if scope is None else scope
+        explicit_workbook_request = has_explicit_workbook_request(query)
+        if explicit_workbook_request:
+            wb_scope = workbook_scope(query, state.chunks)
+            if not wb_scope:
+                return []
+
+            def wb_belongs(index):
+                return _chunk_workbook_id(state.chunks[index]) in wb_scope
+
+            inventory = [
+                i for i in inventory_hits(query, state.chunks, bm25_scores, result_limit, scope=wb_scope)
+                if wb_belongs(i)
+            ]
+            dense_wb = [i for i in dense_order if wb_belongs(i)]
+            sparse_wb = [i for i in sparse_order if wb_belongs(i)]
+            fallback_wb = [i for i in range(n) if wb_belongs(i)]
+            general_wb = (
+                fuse_rrf_rankings(dense_wb, sparse_wb, top_k=result_limit)
+                if dense_wb or sparse_wb
+                else fallback_wb[:result_limit]
+            )
+            candidates = [*inventory, *general_wb, *(fallback_wb if exhaustive else ())]
+            top_indices = list(dict.fromkeys(candidates))[:result_limit]
+            return [state.chunks[i] for i in top_indices]
+
         proto_index = state.protocol_index or build_protocol_index(state.chunks)
         proto_ctx = (
             protocol_context
@@ -1083,7 +1111,6 @@ class HybridIndex:
             protocol_index=proto_index,
             context=proto_ctx,
         )
-
         if resolved_scope is not None:
             def belongs(index):
                 chunk = state.chunks[index]
