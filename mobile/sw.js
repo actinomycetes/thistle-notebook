@@ -3,7 +3,7 @@
 // never deletes sibling app caches and never intercepts or stores non-shell requests.
 
 const CACHE_PREFIX = 'thistle-wiki-assist-';
-const CACHE_NAME = `${CACHE_PREFIX}v0.2.1`;
+const CACHE_NAME = `${CACHE_PREFIX}v0.2.2`;
 const SHELL_ASSETS = [
   './',
   './index.html',
@@ -15,6 +15,9 @@ const SHELL_ASSETS = [
   './js/version.js',
   './manifest.webmanifest',
   './icons/icon.svg',
+  './icons/apple-touch-icon.png',
+  './icons/icon-192.png',
+  './icons/icon-512.png',
 ];
 
 function shellUrls() {
