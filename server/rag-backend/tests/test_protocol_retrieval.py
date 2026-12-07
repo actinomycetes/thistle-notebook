@@ -449,7 +449,7 @@ class ProtocolAndStockSolutionTests(unittest.TestCase):
                 pass
 
         class FakeApi:
-            def get(self, url, *, max_redirects=0):
+            def get(self, url, *, max_redirects=0, max_retries=0):
                 if "/rest/api/content?" in url:
                     return FakeResp({
                         "results": [
@@ -640,7 +640,7 @@ class ProtocolAndStockSolutionTests(unittest.TestCase):
         }
 
         class FakeApi:
-            def get(self, url, *, max_redirects=0):
+            def get(self, url, *, max_redirects=0, max_retries=0):
                 if "/rest/api/content?" in url:
                     return FakeResp({
                         "results": [

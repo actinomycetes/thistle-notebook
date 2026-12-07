@@ -36,7 +36,7 @@ class CrawlerLoginTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIs(type(caught.exception), error)
                 else:
                     sync_wiki.verify_crawler_session(api, "https://fixture.invalid")
-                api.get.assert_called_once_with("https://fixture.invalid/rest/api/user/current", max_redirects=0)
+                api.get.assert_called_once_with("https://fixture.invalid/rest/api/user/current", max_redirects=0, max_retries=2)
                 response.dispose.assert_called_once()
 
     def test_marker_follows_the_configured_session_path(self):

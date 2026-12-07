@@ -71,7 +71,7 @@ class Wiki:
         self.attachment_version = None
         self.download_query = ""
 
-    def get(self, url, *, max_redirects):
+    def get(self, url, *, max_redirects, max_retries):
         self.visited.append(url)
         parsed = urlparse(url)
         if parsed.path.endswith("/rest/api/content"):
