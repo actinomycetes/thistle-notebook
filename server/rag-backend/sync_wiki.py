@@ -331,8 +331,16 @@ class CrawlerLoginRequired(RuntimeError):
     """The crawler needs a fresh interactive wiki login."""
 
 
+def _wiki_get(api, url: str):
+    try:
+        return api.get(url, max_redirects=0, max_retries=2)
+    except Exception:
+        # Playwright includes request headers (including SSO cookies) in its exception.
+        raise OSError("Wiki GET failed. Check wiki connectivity.") from None
+
+
 def verify_crawler_session(api, base_url: str) -> None:
-    response = api.get(f"{base_url.rstrip('/')}/rest/api/user/current", max_redirects=0)
+    response = _wiki_get(api, f"{base_url.rstrip('/')}/rest/api/user/current")
     try:
         if response.status in (301, 302, 303, 307, 308, 401, 403):
             raise CrawlerLoginRequired("The saved wiki login was rejected.")
@@ -600,7 +608,7 @@ def _over_limit(size):
 
 def _download_attachment(api, url: str, base_url: str) -> tuple[bytes, str]:
     for _ in range(6):
-        response = api.get(url, max_redirects=0)
+        response = _wiki_get(api, url)
         try:
             if response.status in (301, 302, 303, 307, 308):
                 location = response.headers.get("location")
@@ -681,7 +689,7 @@ class AttachmentReport:
 
 def crawl_with_attachments(api, base_url: str, space_key: str, limit: int, report=None):
     def get_listing(url):
-        return api.get(url, max_redirects=0)
+        return _wiki_get(api, url)
 
     pages = crawl_confluence_pages(get_listing, base_url, space_key, limit)
     pages_by_id = {str(page["id"]): page for page in pages}
