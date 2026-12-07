@@ -4,6 +4,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import threading
 import traceback
 import unittest
+from unittest.mock import Mock
 
 try:
     from playwright.sync_api import sync_playwright
@@ -11,6 +12,20 @@ except ImportError:
     sync_playwright = None
 
 import sync_wiki
+
+
+class AttachmentTransportTests(unittest.TestCase):
+    def test_download_timeout_and_safe_failure_details(self):
+        for error, reason in (("Request timed out", "timeout"), ("socket hang up", "connection reset"),
+                              ("unknown", "transport error")):
+            with self.subTest(reason=reason):
+                api = Mock()
+                api.get.side_effect = Exception(error + "\nCookie: synthetic-session-marker")
+                with self.assertRaises(OSError) as caught:
+                    sync_wiki._download_attachment(api, "https://wiki.invalid/private", "https://wiki.invalid", "42")
+                self.assertEqual(str(caught.exception), f"Wiki attachment 42 download failed ({reason}).")
+                api.get.assert_called_once_with("https://wiki.invalid/private", max_redirects=0,
+                                                max_retries=2, timeout=120_000)
 
 
 @unittest.skipUnless(sync_playwright, "requires Playwright")
