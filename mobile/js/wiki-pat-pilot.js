@@ -1,4 +1,4 @@
-// Both opt-in modes keep credentials and chat in memory for the current page.
+// Hosted Wiki Assist uses personal access tokens kept in memory for the current page.
 const params = new URLSearchParams(globalThis.location?.search);
 const pilotRequested = params.get('wiki-pat-pilot') === '1';
 const ownerRequested = params.get('wiki-owner') === '1';
@@ -6,37 +6,40 @@ const ownerServer = 'https://lab-wiki-rag.tagawa-lab.org';
 const loopback = ['localhost', '127.0.0.1'].includes(globalThis.location?.hostname)
   && ['http:', 'https:'].includes(globalThis.location?.protocol);
 const pilot = pilotRequested && !ownerRequested && loopback;
-const owner = ownerRequested && !pilotRequested
-  && ['https://actinomycetes.github.io', ownerServer].includes(globalThis.location?.origin);
-export const WIKI_PAT_REQUESTED = ownerRequested || pilotRequested;
-export const WIKI_PAT_AVAILABLE = owner || pilot;
+const hosted = ['https://actinomycetes.github.io', ownerServer].includes(globalThis.location?.origin);
+const owner = hosted && ownerRequested && !pilotRequested;
+export const WIKI_MEMBER_PAT = hosted && !ownerRequested && !pilotRequested;
+export const WIKI_PAT_REQUESTED = hosted || ownerRequested || pilotRequested;
+export const WIKI_PAT_AVAILABLE = owner || WIKI_MEMBER_PAT || pilot;
 export const WIKI_PAT_INSTRUCTION = ownerRequested
   ? 'Open owner PAT access from the official Thistle Notebook site.'
   : 'Open the local PAT pilot at localhost or 127.0.0.1 on the machine running it.';
-export const wikiPatServer = ownerRequested ? ownerServer : globalThis.location?.origin;
+export const wikiPatServer = hosted ? ownerServer : globalThis.location?.origin;
 export const WIKI_STATUS_POLL_MS = 300_000;
 
 export function patRejectionMessage(status) {
-  if (status === 403) return 'This wiki account has not been granted owner access.';
-  return owner
+  if (status === 403 && owner) return 'This wiki account has not been granted owner access.';
+  return (owner || WIKI_MEMBER_PAT)
     ? 'Your wiki PAT was rejected. If it expired or was revoked, create a new PAT and verify it in Settings.'
     : 'Your pilot session ended. Verify your wiki PAT again in Settings.';
 }
 
 export function wikiApiUrl(server, endpoint) {
-  return owner ? `${ownerServer}/api/owner/${endpoint}` : `${server}/api/${endpoint}`;
+  if (owner) return `${ownerServer}/api/owner/${endpoint}`;
+  if (WIKI_MEMBER_PAT && endpoint !== 'chat') return `${ownerServer}/api/member/${endpoint}`;
+  return `${server}/api/${endpoint}`;
 }
 
 export function wikiPatRequest(token, model, topK) {
   if (!WIKI_PAT_AVAILABLE) return { ok: false, reason: WIKI_PAT_INSTRUCTION };
   if (!token) return { ok: false, reason: 'Verify your wiki PAT in Settings to unlock AI Assist.' };
   return { ok: true, url: wikiPatServer, token, provider: 'local',
-    model: owner ? model : 'synthetic-fixture', topK: owner ? (topK ?? 5) : 1 };
+    model: pilot ? 'synthetic-fixture' : model, topK: pilot ? 1 : (topK ?? 5) };
 }
 
 export function preparePatFields(input, remember, provider, submit, { onClear } = {}) {
   remember.closest('label').style.display = 'none';
-  provider.disabled = true;
+  provider.disabled = !WIKI_MEMBER_PAT;
   const label = input.labels[0];
   const note = document.createElement('p');
   if (!WIKI_PAT_AVAILABLE) {
@@ -52,8 +55,10 @@ export function preparePatFields(input, remember, provider, submit, { onClear } 
   }
   label.textContent = 'University wiki personal access token';
   note.textContent = owner
-    ? 'Owner access uses your current Wiki permissions. The PAT stays in memory until you close or reload this page.'
-    : 'PAT pilot. This connection searches synthetic examples only.';
+    ? 'Owner access can search the full synced index. The PAT stays in memory until you close or reload this page.'
+    : WIKI_MEMBER_PAT
+      ? 'AI Assist searches the pages and attachments your wiki account can read. The PAT stays in memory until you close or reload this page.'
+      : 'PAT pilot. This connection searches synthetic examples only.';
   const help = document.createElement('details');
   const summary = document.createElement('summary');
   summary.textContent = 'How to create a wiki PAT';
@@ -110,21 +115,33 @@ export function preparePatFields(input, remember, provider, submit, { onClear } 
   return { update, statusRow, clearBtn };
 }
 
+export async function fetchVerifiedPatHealth(token) {
+  const response = await fetch(wikiApiUrl(wikiPatServer, 'health'), {
+    cache: 'no-store', redirect: 'error',
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (response.status === 401 || response.status === 403) throw new Error(patRejectionMessage(response.status));
+  if (!response.ok) throw new Error(`Could not verify the PAT with the wiki (HTTP ${response.status}).`);
+  const health = await response.json();
+  if (health?.status !== 'ok') throw new Error('The Wiki backend did not confirm the PAT session.');
+  return health;
+}
+
+export function patAccountChanged(previousAccount, nextAccount, previousToken, nextToken) {
+  return previousAccount && nextAccount ? previousAccount !== nextAccount : previousToken !== nextToken;
+}
+
 export async function exchangeWikiPat(value) {
   if (!WIKI_PAT_AVAILABLE) throw new Error(WIKI_PAT_INSTRUCTION);
   const pat = value.trim();
   if (!/^[\x21-\x7e]{1,2048}$/.test(pat)) throw new Error('Enter the university wiki PAT by itself.');
-  if (owner) {
+  if (owner || WIKI_MEMBER_PAT) {
     const options = { cache: 'no-store', redirect: 'error' };
     const access = await fetch(wikiApiUrl(wikiPatServer, 'access'), options);
-    if (!access.ok || (await access.json().catch(() => null))?.mode !== 'wiki-owner-pat') {
-      throw new Error('Owner PAT access is unavailable on this server.');
+    if (!access.ok || (await access.json().catch(() => null))?.mode !== (owner ? 'wiki-owner-pat' : 'wiki-member-pat')) {
+      throw new Error('Wiki PAT access is unavailable on this server.');
     }
-    const verified = await fetch(wikiApiUrl(wikiPatServer, 'health'), {
-      ...options, headers: { Authorization: `Bearer ${pat}` },
-    });
-    if (verified.status === 401 || verified.status === 403) throw new Error(patRejectionMessage(verified.status));
-    if (!verified.ok) throw new Error('Could not verify owner access with the wiki.');
+    await fetchVerifiedPatHealth(pat);
     return pat;
   }
   const discovery = await fetch('/api/pat', { cache: 'no-store', redirect: 'error' });

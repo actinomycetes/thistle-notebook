@@ -1,4 +1,4 @@
-"""Request-local Confluence permissions for the opt-in owner PAT endpoints."""
+"""Request-local Confluence permissions for the member and owner PAT endpoints."""
 
 import asyncio
 from contextlib import asynccontextmanager
@@ -25,7 +25,7 @@ def require_owner_enabled(owner_key):
 
 def wiki_client(pat):
     if httpx is None:
-        raise HTTPException(503, "Owner PAT access requires httpx.")
+        raise HTTPException(503, "Wiki PAT access requires httpx.")
     return httpx.AsyncClient(
         base_url=WIKI_ORIGIN, timeout=10, follow_redirects=False, trust_env=False,
         headers={"Authorization": f"Bearer {pat}", "Accept": "application/json"},
@@ -33,8 +33,7 @@ def wiki_client(pat):
 
 
 @asynccontextmanager
-async def open_owner_wiki(authorization, owner_key):
-    require_owner_enabled(owner_key)
+async def open_wiki(authorization, *, owner_key=None):
     match = PAT_HEADER.fullmatch(authorization or "")
     if not match:
         raise HTTPException(401, "University wiki PAT required.")
@@ -45,8 +44,11 @@ async def open_owner_wiki(authorization, owner_key):
             if not user or user.get("type") not in ("known", "user"):
                 raise HTTPException(401, "The wiki did not accept this PAT.")
             actual_key = user.get("userKey")
-            if not isinstance(actual_key, str) or not hmac.compare_digest(actual_key, str(owner_key)):
+            if not isinstance(actual_key, str) or not actual_key:
+                raise HTTPException(401, "The wiki did not return a verified account identifier.")
+            if owner_key is not None and not hmac.compare_digest(actual_key.encode(), owner_key.encode()):
                 raise HTTPException(403, "Owner PAT access is not granted to this account.")
+            access.user_key = actual_key
             yield access
         finally:
             pending = [task for task in access.requests.values() if not task.done()]

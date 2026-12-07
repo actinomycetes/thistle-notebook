@@ -5,7 +5,7 @@ import {
   $, $$, h, toast, copyText, maskSecret, IS_COARSE_POINTER, formatRelativeDay, formatTimeShort,
 } from './util.js';
 import { renderMarkdown } from './md.js';
-import { WIKI_PAT_INSTRUCTION, WIKI_PAT_AVAILABLE, WIKI_PAT_REQUESTED, WIKI_STATUS_POLL_MS, exchangeWikiPat, patRejectionMessage, wikiPatRequest, preparePatFields, wikiApiUrl, wikiPatServer } from './wiki-pat-pilot.js';
+import { WIKI_MEMBER_PAT, WIKI_PAT_INSTRUCTION, WIKI_PAT_AVAILABLE, WIKI_PAT_REQUESTED, WIKI_STATUS_POLL_MS, exchangeWikiPat, fetchVerifiedPatHealth, patAccountChanged, patRejectionMessage, wikiPatRequest, preparePatFields, wikiApiUrl, wikiPatServer } from './wiki-pat-pilot.js';
 import {
   AUTO_MODEL_VALUE,
   CUSTOM_MODEL_VALUE,
@@ -94,6 +94,7 @@ let searchFilter = '';
 let userNearBottom = true;
 let patUi = null;
 let patEpoch = 0;
+let patAccount = '';
 
 // ---- DOM References ----
 const appShell = $('#appShell');
@@ -222,7 +223,7 @@ function pickDefaultOption(concrete) {
     || concrete[0];
 }
 
-function currentEffectiveModel(provider = cfg.provider, model = cfg.model, onCampus = !!cfg.onCampusOnly) {
+function currentEffectiveModel(provider = cfg.provider, model = cfg.model, onCampus = WIKI_MEMBER_PAT || !!cfg.onCampusOnly) {
   const prov = provider === 'elm' ? 'elm' : 'local';
   const desired = availableModelSelection(String(model || '').trim(), prov);
   // Always preserve explicit model selections so validateRagRequest() blocks disallowed models
@@ -382,9 +383,10 @@ async function refreshServerModels(url, headers, reqId) {
 }
 
 async function refreshElmModelsIfNeeded() {
-  if (cfg.provider === 'elm' && cfg.elmKey) {
-    const live = await fetchElmChatModels(cfg.elmKey, globalThis.fetch, serverModels.onCampusElmOrgs);
-    if (live.length) {
+  const key = cfg.elmKey;
+  if (cfg.provider === 'elm' && key && (!WIKI_MEMBER_PAT || key !== cfg.token)) {
+    const live = await fetchElmChatModels(key, globalThis.fetch, serverModels.onCampusElmOrgs);
+    if (live.length && cfg.provider === 'elm' && cfg.elmKey === key) {
       elmModels = live;
       renderModelPillAndHint();
       if (!settingsSheetOverlay.hidden) renderSettingsModelSelect();
@@ -393,7 +395,7 @@ async function refreshElmModelsIfNeeded() {
   }
 }
 
-async function checkHealth(quiet = false, poll = false) {
+async function checkHealth(quiet = false, poll = false, verifiedHealth = null) {
   clearTimeout(healthTimer);
   const reqId = ++healthRequest;
   const norm = WIKI_PAT_REQUESTED ? { ok: true, url: wikiPatServer } : normalizeServerUrl(cfg.serverUrl);
@@ -414,9 +416,9 @@ async function checkHealth(quiet = false, poll = false) {
   const t0 = performance.now();
   try {
     const headers = { Authorization: `Bearer ${cfg.token}` };
-    const res = await fetch(wikiApiUrl(norm.url, 'health'), { method: 'GET', headers, ...(WIKI_PAT_REQUESTED && { redirect: 'error', cache: 'no-store' }) });
+    const res = verifiedHealth ? null : await fetch(wikiApiUrl(norm.url, 'health'), { method: 'GET', headers, ...(WIKI_PAT_REQUESTED && { redirect: 'error', cache: 'no-store' }) });
     if (reqId !== healthRequest) return { ok: false, superseded: true, message: 'Superseded' };
-    if (!res.ok) {
+    if (res && !res.ok) {
       if (WIKI_PAT_REQUESTED && (res.status === 401 || res.status === 403)) {
         const message = patRejectionMessage(res.status);
         expirePatSession(message);
@@ -430,7 +432,7 @@ async function checkHealth(quiet = false, poll = false) {
       if (!quiet) toast(msg, true);
       return { ok: false, message: msg };
     }
-    const data = await res.json();
+    const data = verifiedHealth ?? await res.json();
     if (reqId !== healthRequest) return { ok: false, superseded: true, message: 'Superseded' };
     syncAlert.hidden = data?.wiki_sync_login_required !== true;
 
@@ -464,7 +466,7 @@ async function checkHealth(quiet = false, poll = false) {
     if (!poll) {
       await Promise.all([
         refreshServerModels(norm.url, headers, reqId),
-        WIKI_PAT_REQUESTED ? Promise.resolve() : refreshElmModelsIfNeeded(),
+        WIKI_PAT_REQUESTED && !WIKI_MEMBER_PAT ? Promise.resolve() : refreshElmModelsIfNeeded(),
       ]);
     }
     if (WIKI_PAT_REQUESTED && !cfg.token) return { ok: false, message: patAlert.textContent };
@@ -919,14 +921,15 @@ async function sendQuery(rawQuery) {
   if (!query || inFlight) return;
 
   const effectiveModel = currentEffectiveModel(cfg.provider, cfg.model);
-  const check = WIKI_PAT_REQUESTED ? wikiPatRequest(cfg.token, effectiveModel, cfg.topK) : validateRagRequest({
+  const check = WIKI_PAT_REQUESTED && (!WIKI_MEMBER_PAT || !cfg.token)
+    ? wikiPatRequest(cfg.token, effectiveModel, cfg.topK) : validateRagRequest({
     serverUrl: cfg.serverUrl,
     token: cfg.token,
     provider: cfg.provider,
     model: effectiveModel,
     elmKey: cfg.elmKey,
     topK: cfg.topK,
-    onCampusOnly: !!cfg.onCampusOnly,
+    onCampusOnly: WIKI_MEMBER_PAT || !!cfg.onCampusOnly,
     classifyModel: classifyElmModel,
     onCampusElmOrgs: serverModels.onCampusElmOrgs,
   });
@@ -979,7 +982,7 @@ async function sendQuery(rawQuery) {
     provider: check.provider,
     model: check.model,
     top_k: check.topK,
-    on_campus_only: !!cfg.onCampusOnly,
+    on_campus_only: WIKI_MEMBER_PAT || !!cfg.onCampusOnly,
   };
   if (check.provider === 'elm') payload.elm_api_key = cfg.elmKey.trim();
 
@@ -1131,7 +1134,7 @@ function renderModelSheet() {
     elmModels,
     defaultLocalModel: serverModels.defaultLocal,
     defaultElmModel: serverModels.defaultElm,
-    onCampusOnly: !!cfg.onCampusOnly,
+    onCampusOnly: WIKI_MEMBER_PAT || !!cfg.onCampusOnly,
     localAuto: serverModels.localAuto,
     classifyModel: classifyElmModel,
     onCampusElmOrgs: serverModels.onCampusElmOrgs,
@@ -1224,7 +1227,7 @@ function renderSettingsModelSelect(providerOverride = null, modelOverride = null
     elmModels,
     defaultLocalModel: serverModels.defaultLocal,
     defaultElmModel: serverModels.defaultElm,
-    onCampusOnly: !!cfgOnCampusOnly.checked,
+    onCampusOnly: WIKI_MEMBER_PAT || !!cfgOnCampusOnly.checked,
     localAuto: serverModels.localAuto || (!serverModels.healthChecked && desired === AUTO_MODEL_VALUE),
     classifyModel: classifyElmModel,
     onCampusElmOrgs: serverModels.onCampusElmOrgs,
@@ -1312,11 +1315,29 @@ function closeSettingsSheet() {
   settingsSheetOverlay.hidden = true;
 }
 
+function resetPatChats() {
+  if (inFlight) {
+    inFlight.abortCtrl.abort();
+    inFlight.ui = null;
+  }
+  store = loadSessions(null);
+  chatInputEl.value = '';
+  renderChatList();
+  renderActiveSession();
+}
+
 function expirePatSession(message = '') {
   patEpoch += 1;
   healthRequest += 1;
   clearTimeout(healthTimer);
+  if (cfg.token) resetPatChats();
   cfg.token = '';
+  patAccount = '';
+  if (WIKI_MEMBER_PAT) {
+    cfg.elmKey = '';
+    cfgElmKey.value = '';
+    elmModels = [];
+  }
   patUi?.update(false);
   if (WIKI_PAT_AVAILABLE) btnSaveSettings.disabled = false;
   patAlert.hidden = !message;
@@ -1332,12 +1353,26 @@ async function handlePatSettings() {
     ? cfgModelSelect.value
     : cfgCustomModel.value.trim();
   const chosenTopK = normalizeTopK(cfgTopK?.value, cfg.topK || 5);
+  const provider = WIKI_MEMBER_PAT && cfgProvider.value === 'elm' ? 'elm' : 'local';
+  const elmKey = WIKI_MEMBER_PAT ? cfgElmKey.value.trim() : '';
   const pat = cfgToken.value.trim();
+  if (elmKey && (elmKey === pat || elmKey === cfg.token)) {
+    showSettingsDiag('Use a separate University ELM API key.', 'err');
+    return;
+  }
+  if (provider === 'elm') {
+    const elmCheck = validateHeaderSecret(elmKey, 'ELM API key');
+    if (!elmCheck.ok) {
+      showSettingsDiag(elmCheck.error, 'err');
+      return;
+    }
+  }
   cfgToken.value = '';
   // If a verified PAT is already active and the token field was left blank, update model/topK
   // preferences without wiping the active session.
   if (!pat && cfg.token) {
-    cfg = { ...cfg, model: chosenModel, topK: chosenTopK };
+    cfg = { ...cfg, provider, elmKey, model: chosenModel, topK: chosenTopK };
+    refreshElmModelsIfNeeded();
     renderModelPillAndHint();
     closeSettingsSheet();
     toast('Settings updated');
@@ -1352,24 +1387,28 @@ async function handlePatSettings() {
   try {
     const verifiedToken = await exchangeWikiPat(pat);
     if (opEpoch !== patEpoch) return;
-    cfg.token = verifiedToken;
-    cfg = { ...cfg, model: chosenModel, topK: chosenTopK };
+    const health = await fetchVerifiedPatHealth(verifiedToken);
+    if (opEpoch !== patEpoch) return;
+    const changedAccount = patAccountChanged(patAccount, health.pat_account, prevToken, verifiedToken);
+    if (changedAccount) resetPatChats();
+    const reusePreviousKey = hadActiveToken && changedAccount && elmKey === cfg.elmKey && !!elmKey;
+    patAccount = health.pat_account || '';
+    cfg = {
+      ...cfg, token: verifiedToken, topK: chosenTopK,
+      ...(reusePreviousKey ? { provider: 'local', elmKey: '', model: '' } : { provider, elmKey, model: chosenModel }),
+    };
     patAlert.hidden = true;
     patAlert.textContent = '';
     patUi?.update(true);
-    const result = await checkHealth(true);
-    if (opEpoch !== patEpoch) return;
-    if (!result.ok && !result.superseded) throw new Error(result.message);
     syncSendButton();
     renderModelPillAndHint();
     if (!activeSession().messages.length) renderEmptyState();
     closeSettingsSheet();
     toast(hadActiveToken ? 'Wiki PAT replaced and verified' : 'Wiki PAT verified');
+    await checkHealth(true, false, health);
   } catch (err) {
     if (opEpoch !== patEpoch) return;
     if (hadActiveToken) {
-      cfg.token = prevToken;
-      patUi?.update(true);
       checkHealth(true);
       showSettingsDiag(`Replacement PAT failed: ${err.message} Previous PAT is still active.`, 'err');
     } else {
@@ -1424,7 +1463,7 @@ async function handleSaveSettings() {
     elmKey: cleanElmKey,
     rememberElmKey: !!cfgRememberElmKey.checked,
     topK: normalizeTopK(cfgTopK?.value),
-    onCampusOnly: !!cfgOnCampusOnly.checked,
+    onCampusOnly: WIKI_MEMBER_PAT || !!cfgOnCampusOnly.checked,
     model: chosenModel,
   };
   saveConfig(cfg);
@@ -1607,6 +1646,7 @@ function init() {
       },
     });
     cfgUrl.readOnly = true;
+    cfgRememberElmKey.closest('label').hidden = true;
     cfgUrl.parentElement.querySelector('.preset-row').hidden = true;
   }
   wireEvents();
@@ -1617,7 +1657,7 @@ function init() {
   renderActiveSession();
   syncSendButton();
   checkHealth(true);
-  if (!WIKI_PAT_REQUESTED) registerServiceWorker();
+  if (!WIKI_PAT_REQUESTED || WIKI_MEMBER_PAT) registerServiceWorker();
 }
 
 init();

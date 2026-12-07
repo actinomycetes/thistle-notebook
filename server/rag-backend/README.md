@@ -17,15 +17,15 @@ The **How to create a wiki PAT** help in both frontends opens Edinburgh's wiki a
 
 The pilot accepts PATs only on HTTP or HTTPS origins at `127.0.0.1` or `localhost`. Hosted copies show instructions for opening the local pilot. From the repository root, run `npm run test:wiki-pat-pilot` with Playwright and Chromium installed. Set `PAT_PILOT_TEST_PYTHON` to the interpreter with the backend dependencies if it differs from `python3`. The test starts a temporary service that verifies synthetic PATs.
 
-## Owner PAT access
+## Wiki Assist access
 
-Owner access is disabled by default. To enable it, set `WIKI_PAT_OWNER_USER_KEY` in the private backend environment to the stable `userKey` returned by the Edinburgh wiki's `GET /rest/api/user/current` for the owner's PAT. Set it from the approved host and keep the PAT out of environment files, commands, and logs. Run a wiki sync and reindex after upgrading so cached sources have page IDs and pinned attachment versions. Use loopback Ollama with local embedding and chat models and `OLLAMA_NO_CLOUD=1` in the Ollama service environment.
+On the [desktop](https://actinomycetes.github.io/thistle-notebook/) and [mobile](https://actinomycetes.github.io/thistle-notebook/mobile/) sites, each lab member verifies their own University Wiki PAT in AI Assist Settings. Each query checks the caller's access to the candidate pages and attachments before sending excerpts to inference or returning sources and inventory graphics. A page excerpt must match the current page rendered for that caller. An attachment must be readable, have a readable parent, and match the indexed version. Members reuse the shared index and include any item name or ID again in a follow-up.
 
-Open [desktop owner access](https://actinomycetes.github.io/thistle-notebook/?wiki-owner=1) or [mobile owner access](https://actinomycetes.github.io/thistle-notebook/mobile/?wiki-owner=1), then verify the PAT in AI Assist Settings. The owner uses their PAT alone and can search without signing into the wiki in that browser. The tab keeps its PAT and chat in memory. The existing lab-token endpoints continue to serve the shared interface and run indexing.
+The [desktop owner URL](https://actinomycetes.github.io/thistle-notebook/?wiki-owner=1) and [mobile owner URL](https://actinomycetes.github.io/thistle-notebook/mobile/?wiki-owner=1) grant full synced-index search after the backend verifies that a valid PAT belongs to the configured owner. This role can read indexed excerpts even when the Wiki currently denies the owner access to the source. To enable owner mode, set `WIKI_PAT_OWNER_USER_KEY` to the stable `userKey` returned by the Edinburgh Wiki's `GET /rest/api/user/current` for the owner account. Keep the PAT out of the environment file.
 
-Owner queries reuse the shared index. For each request the wiki verifies the owner's identity and the candidate sources. Page excerpts must match the owner's current rendered page. An attachment must be readable, have a readable parent, and match the indexed version. Sources and inventory graphics use only verified evidence. Each query starts with fresh evidence, so include any item name or ID again in a follow-up.
+Both paths support configured loopback Ollama models with cloud disabled. Members can also choose a University-hosted ELM model using their own ELM API key. The backend always applies the on-campus policy to Wiki evidence sent to ELM. The Wiki PAT authenticates only to the Wiki. The browser keeps the PAT and chat in memory. Clearing or losing the PAT clears its chat. A verified replacement for the same account keeps the chat, and a successful switch to another account clears it. If the Wiki rejects an expired or revoked PAT, verify a replacement in Settings. The deployment's lab token authenticates maintenance and health checks.
 
-If the wiki rejects a previously verified PAT, AI Assist locks and shows how to create and verify a replacement in Settings. When the wiki refuses owner access for that account, AI Assist displays an access message.
+After upgrading, sync and reindex to populate stable page IDs and pinned attachment versions for permission-filtered search.
 
 ## Nightly crawler sign-in alerts
 
@@ -36,7 +36,7 @@ The crawler operator runs `python sync_wiki.py --login` on the crawler host usin
 ## Architecture
 
 - **`sync_wiki.py`** — Exports Confluence wiki pages (via an authenticated browser session saved in `auth_state.json`), linearizes HTML tables into self-contained `- **Column**: Value | ...` records so plasmid/cell-line rows stay paired with their headers across chunks, writes Markdown with frontmatter under `wiki_export/`, and triggers `POST /api/reindex`.
-- **`rag_server.py`** — Serves hybrid dense (`bge-m3` via Ollama) + sparse (`BM25Okapi`) retrieval fused with Reciprocal Rank Fusion (RRF), streaming cited answers over SSE (`POST /api/chat`) using either a local Ollama model or the University ELM API (using the caller's ELM key forwarded over HTTPS).
+- **`rag_server.py`** — Serves hybrid dense (`bge-m3` via Ollama) + sparse (`BM25Okapi`) retrieval fused with Reciprocal Rank Fusion (RRF), streaming cited answers over SSE using local Ollama for both PAT routes and University-hosted ELM for the member route.
 
 ## Quick Start
 
@@ -65,8 +65,7 @@ python -c "import secrets; open('lab_token.txt', 'x').write(secrets.token_urlsaf
    python sync_wiki.py --login
    python sync_wiki.py
    ```
-4. **Connect from Thistle Notebook.** Click **📘 AI Assist** or press `Alt+W`. In **Settings**, enter the approved
-   backend URL (`http://localhost:8000` for a local setup) and the lab access token, then choose **Save & test connection**.
+4. **Connect from Thistle Notebook.** Verify a University Wiki PAT in AI Assist Settings on the official desktop or mobile site. For local browser testing, use the synthetic PAT pilot above.
 
 ## Auto model selection
 
@@ -150,7 +149,7 @@ The production Windows host deploys directly from `origin/main` using the tracke
 - **`scripts/run_server.ps1`** — Startup wrapper for `LabWikiRagServer`. Refreshes `PATH`/`ANTIWORDHOME`, auto-detects the Python venv (`RAG_VENV_DIR`, `C:\wiki-sync\venv`, or `server/rag-backend/.venv`), sets `RAG_ENV_FILE=<DataDir>\.env`, waits up to 20s for Ollama (`http://127.0.0.1:11434/api/tags`, launching `ollama serve` hidden if needed), and runs `uvicorn rag_server:app` logging to `<DataDir>\server.log`.
 - **`scripts/run_sync.ps1`** — Nightly **03:00 AM** runner for `LabWikiSync`. Refreshes Machine + User `PATH` and `ANTIWORDHOME` (so `git`, `tesseract`, `antiword`, and `catppt` resolve under Task Scheduler), acquires a PID- and stale-aware lockfile (`<DataDir>\sync.lock`, 4-hour expiry), and checks `GET /api/health` for `reindexing: true`. If a long indexing build is still in progress, it skips the repo update/server restart on that day, waits for the active indexing to finish, and then runs `sync_wiki.py` to reconcile and incrementally index newly added files. Otherwise it fast-forward pulls `origin/main`, and **when the checked-out revision differs from the last verified deployment** installs `requirements.txt`, restarts `LabWikiRagServer` (cleaning up any lingering `rag_server:app` processes), and polls `GET /api/health` with `<DataDir>\lab_token.txt` (stripping any UTF-8 BOM) until `status == "ok"` before recording the revision in `<DataDir>\deployed-revision.txt` and running `sync_wiki.py`. A missing marker causes a one-time verified deployment. If an active reindex cannot subsequently be confirmed idle, the runner defers sync. It logs to `<DataDir>\sync.log`.
 - **`scripts/register_windows_tasks.ps1`** — Idempotent Administrator installer that registers `LabWikiRagServer` (AtStartup, `S4U` logon) and `LabWikiSync` (Daily at `03:00`, `S4U` logon, 12-hour execution limit) pointing directly to the repository scripts.
-- **`scripts/benchmark_models.py`** — Multi-turn speed and answer-comparison harness for evaluating installed local Ollama models against a live Lab Wiki server via `POST /api/chat`.
+- **`scripts/benchmark_models.py`** — Multi-turn speed and answer-comparison harness for evaluating installed local Ollama models against a live Lab Wiki server using the owner PAT and `POST /api/owner/chat`.
 - **`benchmark/`** — Unified, privacy-safe cross-platform benchmark kit (`suite.json`, `run.py`, `compare.py`, `README.md`) for reproducible multi-model and cross-host comparisons (e.g., Mac Studio vs. Windows Geekom A8) against an isolated loopback backend without private wiki data.
 
 ### Contributor & Agent Guardrails

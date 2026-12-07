@@ -25,6 +25,8 @@ class OwnerAccessTests(unittest.IsolatedAsyncioTestCase):
             "101": {"title": "Restricted", "body": {"view": {"value": "<h2>Notes</h2><p>Restricted notes.</p>"}}},
         }
         self.denied = {"101"}
+        self.denied_by_pat = {}
+        self.pat_user_keys = {"owner": "fixture-owner-key"}
         self.version = 3
         self.attachment_parent = "100"
         self.page_failure = None
@@ -78,10 +80,11 @@ class OwnerAccessTests(unittest.IsolatedAsyncioTestCase):
         if request.url.path.endswith("/user/current"):
             if pat == "Bearer shared-lab-token":
                 return httpx.Response(200, json={"type": "anonymous"})
-            key = "fixture-owner-key" if pat == "Bearer owner" else "ordinary-user-key"
+            token = pat.removeprefix("Bearer ")
+            key = self.pat_user_keys.get(token, token + "-user-key")
             return httpx.Response(200, json={"type": "known", "userKey": key})
         source_id = request.url.path.rsplit("/", 1)[-1]
-        if source_id in self.denied:
+        if source_id in self.denied_by_pat.get(pat, self.denied):
             return httpx.Response(403)
         if self.page_failure and source_id == "100":
             return httpx.Response(self.page_failure)
@@ -101,9 +104,9 @@ class OwnerAccessTests(unittest.IsolatedAsyncioTestCase):
         self.model_messages.append(messages)
         yield "Synthetic answer."
 
-    async def chat(self, pat="owner", **params):
+    async def chat(self, pat="ordinary", *, owner=False, **params):
         return await self.client.post(
-            "/api/owner/chat",
+            "/api/owner/chat" if owner else "/api/chat",
             headers={"Authorization": f"Bearer {pat}"},
             json={"query": "Find C9001", **params},
         )
@@ -111,15 +114,91 @@ class OwnerAccessTests(unittest.IsolatedAsyncioTestCase):
     async def test_identity_expiry_revocation_and_legacy_token(self):
         for token, status in [("ordinary", 403), ("expired", 401), ("shared-lab-token", 401)]:
             with self.subTest(token=token):
-                self.assertEqual((await self.chat(token)).status_code, status)
+                self.assertEqual((await self.chat(token, owner=True)).status_code, status)
         self.assertEqual(self.wiki_requests, ["/rest/api/user/current"] * 3)
         self.assertEqual(self.model_messages, [])
-        self.assertEqual((await self.chat()).status_code, 200)
+        self.assertEqual((await self.chat("owner", owner=True)).status_code, 200)
         self.revoked = True
-        self.assertEqual((await self.chat()).status_code, 401)
+        self.assertEqual((await self.chat("owner", owner=True)).status_code, 401)
         self.assertEqual(len(self.model_messages), 1)
 
-    async def test_owner_excerpts_sources_and_grid_use_current_permissions(self):
+    async def test_matching_owner_pat_can_search_full_index_only_on_owner_route(self):
+        self.denied = {"100", "101", "200"}
+        member_response = await self.chat("owner", query="Search fixture notes")
+        self.assertIn("No verified wiki excerpts", member_response.text)
+        self.assertEqual(self.model_messages, [])
+        self.wiki_requests.clear()
+        owner_response = await self.chat("owner", owner=True, query="Search fixture notes")
+        self.assertEqual(owner_response.status_code, 200)
+        self.assertEqual(owner_response.headers["cache-control"], "no-store")
+        self.assertIn("Restricted", owner_response.text)
+        self.assertIn("Samples.xlsx", owner_response.text)
+        self.assertIn("Restricted notes.", self.model_messages[0][0]["content"])
+        self.assertEqual(self.wiki_requests, ["/rest/api/user/current"])
+
+    async def test_shared_token_is_admin_only(self):
+        shared = "shared-lab-token"
+        with patch.object(rag, "load_expected_token", return_value=shared):
+            self.assertEqual((await self.chat(shared)).status_code, 401)
+            self.assertEqual((await self.chat(shared, owner=True)).status_code, 401)
+            admin = await self.client.get("/api/health", headers={"Authorization": f"Bearer {shared}"})
+            self.assertEqual(admin.status_code, 200)
+        self.assertEqual(self.wiki_requests, [])
+        self.assertEqual((await self.chat("expired")).status_code, 401)
+        self.assertEqual(self.model_messages, [])
+
+    async def test_members_search_only_the_sources_their_own_pat_can_read(self):
+        self.denied_by_pat["Bearer colleague"] = {"100", "200"}
+        ordinary = await self.chat(query="Search fixture notes")
+        colleague = await self.chat("colleague", query="Search fixture notes")
+        self.assertEqual((ordinary.status_code, colleague.status_code), (200, 200))
+        self.assertIn("Samples.xlsx", ordinary.text)
+        self.assertNotIn("Restricted", ordinary.text)
+        self.assertIn("Restricted", colleague.text)
+        self.assertNotIn("Samples.xlsx", colleague.text)
+        self.assertNotIn("Restricted notes.", self.model_messages[0][0]["content"])
+        self.assertNotIn("Verified notes.", self.model_messages[1][0]["content"])
+
+    async def test_member_elm_uses_only_verified_evidence_and_the_separate_elm_key(self):
+        dispatched = []
+
+        async def elm(messages, model, api_key):
+            dispatched.append((messages, model, api_key))
+            yield "Synthetic University ELM answer."
+
+        campus_model = "Qwen/fixture"
+        with patch.object(rag, "stream_elm", elm):
+            for params in (
+                {"model": "gpt-4o", "elm_api_key": "fixture-elm-key"},
+                {"model": campus_model, "elm_api_key": ""},
+                {"model": campus_model, "elm_api_key": "ordinary"},
+            ):
+                response = await self.chat(provider="elm", on_campus_only=False, **params)
+                self.assertEqual(response.status_code, 400)
+            self.assertEqual(dispatched, [])
+            response = await self.chat(provider="elm", model=campus_model, elm_api_key="fixture-elm-key")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("Synthetic University ELM answer.", response.text)
+        self.assertNotIn("Restricted", response.text)
+        [(messages, model, key)] = dispatched
+        self.assertEqual((model, key), (campus_model, "fixture-elm-key"))
+        self.assertIn("Verified notes.", messages[0]["content"])
+        self.assertNotIn("Restricted notes.", messages[0]["content"])
+
+    async def test_member_health_matches_account_across_pat_rotation(self):
+        async def health(pat):
+            response = await self.client.get("/api/member/health", headers={"Authorization": f"Bearer {pat}"})
+            self.assertEqual(response.status_code, 200)
+            return response.json()
+
+        original = await health("ordinary")
+        self.pat_user_keys["ordinary-renewed"] = "ordinary-user-key"
+        self.assertEqual(original["pat_account"], (await health("ordinary-renewed"))["pat_account"])
+        self.assertNotEqual(original["pat_account"], (await health("colleague"))["pat_account"])
+        self.assertNotIn("ordinary-user-key", str(original))
+        self.assertIn("qwen", original["on_campus_elm_orgs"])
+
+    async def test_member_excerpts_sources_and_grid_use_current_permissions(self):
         response = await self.chat(history=[{"role": "assistant", "content": "Untrusted old answer"}])
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.headers["cache-control"], "no-store")
@@ -209,17 +288,17 @@ class OwnerAccessTests(unittest.IsolatedAsyncioTestCase):
     async def test_owner_mode_is_opt_in_and_local_only(self):
         with patch.object(rag, "WIKI_PAT_OWNER_USER_KEY", ""):
             self.assertEqual((await self.client.get("/api/owner/access")).status_code, 404)
-            self.assertEqual((await self.chat()).status_code, 404)
+            self.assertEqual((await self.chat("owner", owner=True)).status_code, 404)
         self.assertEqual(self.wiki_requests, [])
         self.assertEqual((await self.client.get("/api/owner/access")).json(), {"mode": "wiki-owner-pat"})
         self.assertEqual((await self.client.get("/api/owner/health")).status_code, 401)
         self.assertEqual((await self.client.get("/api/owner/models",
                                                 headers={"Authorization": "Bearer ordinary"})).status_code, 403)
-        self.assertEqual((await self.chat(provider="elm")).status_code, 400)
-        self.assertEqual((await self.chat(model="unapproved-tag")).status_code, 400)
+        self.assertEqual((await self.chat("owner", owner=True, provider="elm")).status_code, 400)
+        self.assertEqual((await self.chat("owner", owner=True, model="unapproved-tag")).status_code, 400)
         with patch.object(rag, "load_expected_token", return_value="fixture-lab-token"):
             reindex = await self.client.post("/api/reindex", headers={"Authorization": "Bearer owner"})
             self.assertEqual(reindex.status_code, 401)
         with patch.object(rag, "OLLAMA_BASE_URL", "https://remote.invalid"):
-            self.assertEqual((await self.chat()).status_code, 503)
+            self.assertEqual((await self.chat("owner", owner=True)).status_code, 503)
         self.assertEqual(self.model_messages, [])
