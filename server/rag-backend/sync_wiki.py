@@ -331,12 +331,25 @@ class CrawlerLoginRequired(RuntimeError):
     """The crawler needs a fresh interactive wiki login."""
 
 
-def _wiki_get(api, url: str):
+ATTACHMENT_DOWNLOAD_TIMEOUT_MS = 120_000
+
+
+def _wiki_get(api, url: str, *, attachment_id: str | None = None):
+    options = {"max_redirects": 0, "max_retries": 2}
+    if attachment_id is not None:
+        options["timeout"] = ATTACHMENT_DOWNLOAD_TIMEOUT_MS
     try:
-        return api.get(url, max_redirects=0, max_retries=2)
-    except Exception:
-        # Playwright includes request headers (including SSO cookies) in its exception.
-        raise OSError("Wiki GET failed. Check wiki connectivity.") from None
+        return api.get(url, **options)
+    except Exception as exc:
+        # Only emit fixed categories. Playwright exceptions can contain SSO cookies.
+        summary = str(exc).partition("\n")[0].lower()
+        reason = "transport error"
+        if "timeout" in summary or "timed out" in summary:
+            reason = "timeout"
+        elif "econnreset" in summary or "socket hang up" in summary:
+            reason = "connection reset"
+        operation = f"attachment {attachment_id} download" if attachment_id is not None else "GET"
+        raise OSError(f"Wiki {operation} failed ({reason}).") from None
 
 
 def verify_crawler_session(api, base_url: str) -> None:
@@ -606,9 +619,9 @@ def _over_limit(size):
         return False
 
 
-def _download_attachment(api, url: str, base_url: str) -> tuple[bytes, str]:
+def _download_attachment(api, url: str, base_url: str, attachment_id: str) -> tuple[bytes, str]:
     for _ in range(6):
-        response = _wiki_get(api, url)
+        response = _wiki_get(api, url, attachment_id=attachment_id)
         try:
             if response.status in (301, 302, 303, 307, 308):
                 location = response.headers.get("location")
@@ -726,7 +739,7 @@ def crawl_with_attachments(api, base_url: str, space_key: str, limit: int, repor
             try:
                 if _over_limit(size):
                     raise AttachmentTooLarge()
-                content, downloaded_url = _download_attachment(api, link, base_url)
+                content, downloaded_url = _download_attachment(api, link, base_url, attachment_id)
             except AttachmentTooLarge:
                 manifest.append(f"{entry} — above the import size limit")
                 logger.warning("Skipping oversized attachment %s (%s)", attachment_id, filename)
