@@ -15,6 +15,7 @@ export const WIKI_PAT_REQUESTED = hosted || ownerRequested || pilotRequested;
 export const WIKI_PAT_AVAILABLE = owner || WIKI_MEMBER_PAT || pilot;
 export const WIKI_PAT_PERSISTABLE = owner || WIKI_MEMBER_PAT;
 export const WIKI_PAT_STORAGE_KEY = owner ? 'tn.mobileWikiPat:owner' : 'tn.mobileWikiPat:member';
+export const WIKI_PAT_PREFS_KEY = owner ? 'tn.mobileWikiPatPrefs:owner' : 'tn.mobileWikiPatPrefs:member';
 const PAT_IDB_NAME = 'thistle-wiki-assist-auth';
 const PAT_IDB_STORE = 'kv';
 export const WIKI_PAT_INSTRUCTION = ownerRequested
@@ -27,22 +28,26 @@ function sanitizeRememberedPatPayload(raw) {
   if (!raw || typeof raw !== 'object') return null;
   const token = typeof raw.token === 'string' ? raw.token.trim() : '';
   const elmKey = WIKI_MEMBER_PAT && typeof raw.elmKey === 'string' ? raw.elmKey.trim() : '';
+  const account = typeof raw.account === 'string' ? raw.account.trim() : '';
   const rememberToken = !!raw.rememberToken && !!token;
   const rememberElmKey = WIKI_MEMBER_PAT && !!raw.rememberElmKey && !!elmKey;
   if (!rememberToken && !rememberElmKey) return null;
-  const provider = WIKI_MEMBER_PAT && raw.provider === 'elm' ? 'elm' : 'local';
-  const model = typeof raw.model === 'string' ? raw.model.trim() : '';
-  const topK = Number.isFinite(Number(raw.topK)) ? Math.max(1, Math.min(20, Math.round(Number(raw.topK)))) : null;
   return {
     token: rememberToken ? token : '',
     elmKey: rememberElmKey ? elmKey : '',
+    account,
     rememberToken,
     rememberElmKey,
-    provider,
-    model,
-    topK,
     savedAt: Number(raw.savedAt) || Date.now(),
   };
+}
+
+function sanitizePatPrefs(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const provider = WIKI_MEMBER_PAT && raw.provider === 'elm' ? 'elm' : 'local';
+  const model = typeof raw.model === 'string' ? raw.model.trim() : '';
+  const topK = Number.isFinite(Number(raw.topK)) ? Math.max(1, Math.min(20, Math.round(Number(raw.topK)))) : null;
+  return { provider, model, topK };
 }
 
 function openPatIdb(idb = globalThis.indexedDB) {
@@ -99,6 +104,27 @@ async function idbReadPat(key, idb = globalThis.indexedDB) {
   });
 }
 
+export function loadPatPrefsSync(local = globalThis.localStorage, key = WIKI_PAT_PREFS_KEY) {
+  if (!WIKI_PAT_PERSISTABLE || !local) return null;
+  try {
+    const text = local.getItem(key);
+    if (!text) return null;
+    return sanitizePatPrefs(JSON.parse(text));
+  } catch {
+    return null;
+  }
+}
+
+export function savePatPrefs(prefs, local = globalThis.localStorage, prefsKey = WIKI_PAT_PREFS_KEY, credKey = WIKI_PAT_STORAGE_KEY) {
+  if (!WIKI_PAT_PERSISTABLE || !local) return null;
+  // Never write or resurrect credentials; only persist preferences while a remembered credential record exists.
+  if (!loadRememberedPatStateSync(local, credKey)) return null;
+  const clean = sanitizePatPrefs(prefs);
+  if (!clean) return null;
+  try { local.setItem(prefsKey, JSON.stringify(clean)); } catch { /* ignore */ }
+  return clean;
+}
+
 export function loadRememberedPatStateSync(local = globalThis.localStorage, key = WIKI_PAT_STORAGE_KEY) {
   if (!WIKI_PAT_PERSISTABLE || !local) return null;
   try {
@@ -129,8 +155,10 @@ export async function clearRememberedPatState(
   local = globalThis.localStorage,
   idb = globalThis.indexedDB,
   key = WIKI_PAT_STORAGE_KEY,
+  prefsKey = WIKI_PAT_PREFS_KEY,
 ) {
   try { local?.removeItem(key); } catch { /* ignore */ }
+  try { local?.removeItem(prefsKey); } catch { /* ignore */ }
   await idbWritePat(key, null, idb);
 }
 
@@ -139,6 +167,7 @@ export async function saveRememberedPatState(
   local = globalThis.localStorage,
   idb = globalThis.indexedDB,
   key = WIKI_PAT_STORAGE_KEY,
+  prefsKey = WIKI_PAT_PREFS_KEY,
 ) {
   if (!WIKI_PAT_PERSISTABLE) return null;
   const payload = sanitizeRememberedPatPayload({
@@ -146,10 +175,14 @@ export async function saveRememberedPatState(
     savedAt: Date.now(),
   });
   if (!payload) {
-    await clearRememberedPatState(local, idb, key);
+    await clearRememberedPatState(local, idb, key, prefsKey);
     return null;
   }
   try { local?.setItem(key, JSON.stringify(payload)); } catch { /* ignore */ }
+  const prefs = sanitizePatPrefs(state);
+  if (prefs) {
+    try { local?.setItem(prefsKey, JSON.stringify(prefs)); } catch { /* ignore */ }
+  }
   await idbWritePat(key, payload, idb);
   try { globalThis.navigator?.storage?.persist?.().catch?.(() => {}); } catch { /* ignore */ }
   return payload;
@@ -186,7 +219,7 @@ export function preparePatFields(input, remember, provider, submit, { onClear, a
         span.textContent = '';
         span.append('Remember wiki PAT on this device ');
         const small = document.createElement('small');
-        small.textContent = '(recommended for personal iPhone/iPad Home Screen app; off = cleared when tab closes or reloads)';
+        small.textContent = '(personal devices only — stored in this browser origin; off = cleared when tab closes or reloads)';
         span.append(small);
       }
     }

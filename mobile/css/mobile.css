@@ -1802,7 +1802,8 @@ html.keyboard-open .empty-state {
   color: var(--danger);
 }
 
-.pat-status-row {
+.pat-status-row,
+.elm-status-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1815,12 +1816,19 @@ html.keyboard-open .empty-state {
   color: var(--muted);
 }
 
-.pat-status-row[data-pat-status="active"] {
+.pat-status-row[hidden],
+.elm-status-row[hidden] {
+  display: none;
+}
+
+.pat-status-row[data-pat-status="active"],
+.elm-status-row[data-elm-status="active"] {
   border-color: var(--ok, #16a34a);
   color: var(--ok, #16a34a);
 }
 
-.pat-clear-btn {
+.pat-clear-btn,
+.elm-clear-btn {
   padding: 5px 10px;
   border-radius: 8px;
   border: 1px solid var(--border);
@@ -1832,7 +1840,8 @@ html.keyboard-open .empty-state {
   flex-shrink: 0;
 }
 
-.pat-clear-btn:hover {
+.pat-clear-btn:hover,
+.elm-clear-btn:hover {
   border-color: var(--danger);
   color: var(--danger);
 }

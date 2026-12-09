@@ -813,10 +813,11 @@ test('remembered hosted PAT & ELM key storage mirrors to IndexedDB, restores on 
     assert.equal(localMap.size, 0);
     assert.equal(idbMap.size, 0);
 
-    // 2. Opt-in remember BOTH PAT and ELM key persists to both localStorage and IndexedDB
+    // 2. Opt-in remember BOTH PAT and ELM key persists to both localStorage and IndexedDB with account binding
     await mod.saveRememberedPatState({
       token: 'pat-secret',
       elmKey: 'elm-secret',
+      account: 'fixture-account-1',
       rememberToken: true,
       rememberElmKey: true,
       provider: 'elm',
@@ -824,12 +825,19 @@ test('remembered hosted PAT & ELM key storage mirrors to IndexedDB, restores on 
       topK: 12,
     }, local, fakeIdb);
     const synced = mod.loadRememberedPatStateSync(local);
+    const prefs = mod.loadPatPrefsSync(local);
     assert.equal(synced.token, 'pat-secret');
     assert.equal(synced.elmKey, 'elm-secret');
-    assert.equal(synced.provider, 'elm');
-    assert.equal(synced.model, 'Qwen/Qwen3.5-397B-A17B-FP8');
-    assert.equal(synced.topK, 12);
+    assert.equal(synced.account, 'fixture-account-1');
+    assert.equal(prefs.provider, 'elm');
+    assert.equal(prefs.model, 'Qwen/Qwen3.5-397B-A17B-FP8');
+    assert.equal(prefs.topK, 12);
     assert.equal(idbMap.size, 1);
+
+    // 2b. Preference-only writes update prefs without touching credentials, and do nothing after Clear
+    mod.savePatPrefs({ provider: 'local', model: 'qwen2.5:7b', topK: 8 }, local);
+    assert.equal(mod.loadPatPrefsSync(local)?.model, 'qwen2.5:7b');
+    assert.equal(mod.loadRememberedPatStateSync(local)?.token, 'pat-secret');
 
     // 3. Simulate Safari evicting localStorage: async loader restores from IndexedDB and rehydrates localStorage
     localMap.clear();
@@ -837,12 +845,15 @@ test('remembered hosted PAT & ELM key storage mirrors to IndexedDB, restores on 
     const restored = await mod.loadRememberedPatStateAsync(local, fakeIdb);
     assert.equal(restored.token, 'pat-secret');
     assert.equal(restored.elmKey, 'elm-secret');
+    assert.equal(restored.account, 'fixture-account-1');
     assert.equal(mod.loadRememberedPatStateSync(local)?.token, 'pat-secret');
 
-    // 4. Clear wipes both localStorage and IndexedDB
+    // 4. Clear wipes localStorage (credentials + prefs) and IndexedDB; subsequent pref writes cannot resurrect secrets
     await mod.clearRememberedPatState(local, fakeIdb);
     assert.equal(localMap.size, 0);
     assert.equal(idbMap.size, 0);
+    assert.equal(mod.savePatPrefs({ provider: 'local', model: 'qwen2.5:14b', topK: 8 }, local), null);
+    assert.equal(localMap.size, 0);
     assert.equal(await mod.loadRememberedPatStateAsync(local, fakeIdb), null);
   } finally {
     globalThis.location = prevLocation;

@@ -11,15 +11,18 @@ import {
   WIKI_PAT_INSTRUCTION,
   WIKI_PAT_PERSISTABLE,
   WIKI_PAT_REQUESTED,
+  WIKI_PAT_STORAGE_KEY,
   WIKI_STATUS_POLL_MS,
   clearRememberedPatState,
   exchangeWikiPat,
   fetchVerifiedPatHealth,
+  loadPatPrefsSync,
   loadRememberedPatStateAsync,
   loadRememberedPatStateSync,
   patAccountChanged,
   patRejectionMessage,
   preparePatFields,
+  savePatPrefs,
   saveRememberedPatState,
   wikiApiUrl,
   wikiPatRequest,
@@ -91,26 +94,28 @@ document.title = `${APP_NAME} v${APP_VERSION} (Beta)`;
 
 // ---- App State ----
 const initialRememberedPat = WIKI_PAT_PERSISTABLE ? loadRememberedPatStateSync() : null;
+const initialPatPrefs = initialRememberedPat ? loadPatPrefsSync() : null;
 let cfg = WIKI_PAT_REQUESTED
   ? {
     ...loadConfig(null, null),
     serverUrl: wikiPatServer,
-    topK: initialRememberedPat?.topK ?? 5,
+    topK: initialPatPrefs?.topK ?? 5,
     ...(initialRememberedPat ? {
       token: initialRememberedPat.token,
       elmKey: initialRememberedPat.elmKey,
       rememberToken: initialRememberedPat.rememberToken,
       rememberElmKey: initialRememberedPat.rememberElmKey,
-      provider: initialRememberedPat.provider,
-      model: initialRememberedPat.model,
+      provider: initialPatPrefs?.provider || (initialRememberedPat.elmKey ? 'elm' : 'local'),
+      model: initialPatPrefs?.model || '',
     } : {}),
   }
   : loadConfig();
 let store = WIKI_PAT_REQUESTED ? loadSessions(null) : loadSessions();
+// Separate preference writes from credential writes: model/topK updates never rewrite PAT or ELM secrets.
 const saveConfig = value => {
   if (WIKI_PAT_REQUESTED) {
     if (WIKI_PAT_PERSISTABLE && (value.rememberToken || value.rememberElmKey)) {
-      saveRememberedPatState(value);
+      savePatPrefs({ provider: value.provider, model: value.model, topK: value.topK });
     }
     return;
   }
@@ -134,7 +139,8 @@ let searchFilter = '';
 let userNearBottom = true;
 let patUi = null;
 let patEpoch = 0;
-let patAccount = '';
+let patAccount = initialRememberedPat?.account || '';
+let rememberedElmAccount = initialRememberedPat?.rememberElmKey ? (initialRememberedPat.account || '') : '';
 
 // ---- DOM References ----
 const appShell = $('#appShell');
@@ -187,6 +193,9 @@ const cfgElmKey = $('#cfgElmKey');
 const elmKeyHint = $('#elmKeyHint');
 const cfgRememberElmKey = $('#cfgRememberElmKey');
 const elmKeyField = $('#elmKeyField');
+const elmStatusRow = $('#elmStatusRow');
+const elmStatusText = $('#elmStatusText');
+const btnForgetElmKey = $('#btnForgetElmKey');
 const cfgModelSelect = $('#cfgModelSelect');
 const cfgModelHint = $('#cfgModelHint');
 const cfgCustomModel = $('#cfgCustomModel');
@@ -492,8 +501,9 @@ async function checkHealth(quiet = false, poll = false, verifiedHealth = null) {
   if (!poll) setConnectionStatus('Checking…', norm.url, '');
 
   const t0 = performance.now();
+  const checkedToken = cfg.token;
   try {
-    const headers = { Authorization: `Bearer ${cfg.token}` };
+    const headers = { Authorization: `Bearer ${checkedToken}` };
     const res = verifiedHealth ? null : await fetch(wikiApiUrl(norm.url, 'health'), { method: 'GET', headers, ...(WIKI_PAT_REQUESTED && { redirect: 'error', cache: 'no-store' }) });
     if (reqId !== healthRequest) return { ok: false, superseded: true, message: 'Superseded' };
     if (res && !res.ok) {
@@ -511,7 +521,18 @@ async function checkHealth(quiet = false, poll = false, verifiedHealth = null) {
       return { ok: false, message: msg };
     }
     const data = verifiedHealth ?? await res.json();
-    if (reqId !== healthRequest) return { ok: false, superseded: true, message: 'Superseded' };
+    if (reqId !== healthRequest || cfg.token !== checkedToken) return { ok: false, superseded: true, message: 'Superseded' };
+    if (WIKI_PAT_REQUESTED && typeof data?.pat_account === 'string' && data.pat_account.trim()) {
+      const verifiedAccount = data.pat_account.trim();
+      patAccount = verifiedAccount;
+      if (cfg.rememberElmKey) rememberedElmAccount = verifiedAccount;
+      if (WIKI_PAT_PERSISTABLE && (cfg.rememberToken || cfg.rememberElmKey)) {
+        const storedNow = loadRememberedPatStateSync();
+        if (storedNow && storedNow.account !== verifiedAccount) {
+          saveRememberedPatState({ ...cfg, account: verifiedAccount });
+        }
+      }
+    }
     syncAlert.hidden = data?.wiki_sync_login_required !== true;
 
     const latencyMs = Math.round(performance.now() - t0);
@@ -1374,7 +1395,41 @@ function updateElmKeyHint() {
 function syncSettingsProviderUi() {
   const isElm = cfgProvider.value === 'elm';
   elmKeyField.hidden = !isElm;
+  if (elmStatusRow) {
+    const hasRememberedElm = WIKI_MEMBER_PAT && !!cfg.rememberElmKey && !!cfg.elmKey;
+    elmStatusRow.hidden = !hasRememberedElm;
+    if (elmStatusText && hasRememberedElm) {
+      elmStatusText.textContent = cfg.token
+        ? 'ELM API key remembered on this device for this wiki account.'
+        : 'ELM API key remembered on this device (bound to your last verified wiki account).';
+    }
+  }
   if (isElm) updateElmKeyHint();
+}
+
+async function forgetRememberedElmKey() {
+  cfg = {
+    ...cfg,
+    elmKey: '',
+    rememberElmKey: false,
+    ...(cfg.provider === 'elm' ? { provider: 'local', model: '' } : {}),
+  };
+  rememberedElmAccount = '';
+  elmModels = [];
+  cfgElmKey.value = '';
+  cfgRememberElmKey.checked = false;
+  if (cfgProvider.value === 'elm') cfgProvider.value = 'local';
+  if (!cfg.rememberToken) {
+    if (!cfg.token) patAccount = '';
+    if (WIKI_PAT_PERSISTABLE) await clearRememberedPatState();
+  } else if (WIKI_PAT_PERSISTABLE) {
+    await saveRememberedPatState({ ...cfg, account: patAccount });
+  }
+  syncSettingsProviderUi();
+  renderSettingsModelSelect();
+  renderModelPillAndHint();
+  showSettingsDiag('Saved ELM API key forgotten from this device.');
+  toast('Saved ELM API key forgotten');
 }
 
 function resetSecretInputs() {
@@ -1426,18 +1481,27 @@ function expirePatSession(message = '', { clearStored = false } = {}) {
   const hadToken = !!cfg.token;
   if (hadToken) resetPatChats();
   cfg.token = '';
-  if (hadToken || clearStored) cfg.rememberToken = false;
-  patAccount = '';
+  if (hadToken || clearStored) {
+    cfg.rememberToken = false;
+    patAccount = '';
+  }
   if (WIKI_MEMBER_PAT && (hadToken || clearStored)) {
     cfg.elmKey = '';
     cfg.rememberElmKey = false;
+    rememberedElmAccount = '';
     cfgElmKey.value = '';
     elmModels = [];
+    if (cfg.provider === 'elm') {
+      cfg.provider = 'local';
+      cfg.model = '';
+    }
   }
   if (clearStored && WIKI_PAT_PERSISTABLE) {
     clearRememberedPatState();
   }
   patUi?.update(false);
+  syncSettingsProviderUi();
+  renderModelPillAndHint();
   if (WIKI_PAT_AVAILABLE) btnSaveSettings.disabled = false;
   patAlert.hidden = !message;
   patAlert.textContent = message;
@@ -1472,6 +1536,13 @@ async function handlePatSettings() {
   // If a verified PAT is already active and the token field was left blank, update model/topK
   // and remember preferences without wiping the active session.
   if (!pat && cfg.token) {
+    // Guard against stale tabs: if this tab was using a remembered PAT that another tab cleared,
+    // invalidate instead of re-saving the revoked/cleared credential.
+    if (WIKI_PAT_PERSISTABLE && cfg.rememberToken && !loadRememberedPatStateSync()) {
+      expirePatSession('Wiki PAT was cleared in another tab.', { clearStored: false });
+      showSettingsDiag('Wiki PAT was cleared in another tab. Paste a PAT to reconnect.', 'err');
+      return;
+    }
     cfg = {
       ...cfg,
       provider,
@@ -1481,8 +1552,10 @@ async function handlePatSettings() {
       rememberToken,
       rememberElmKey,
     };
-    if (WIKI_PAT_PERSISTABLE) saveRememberedPatState(cfg);
+    rememberedElmAccount = rememberElmKey && elmKey ? patAccount : '';
+    if (WIKI_PAT_PERSISTABLE) await saveRememberedPatState({ ...cfg, account: patAccount });
     patUi?.update(true, { remembered: !!cfg.rememberToken });
+    syncSettingsProviderUi();
     refreshElmModelsIfNeeded();
     renderModelPillAndHint();
     closeSettingsSheet();
@@ -1490,6 +1563,9 @@ async function handlePatSettings() {
     return;
   }
   const prevToken = cfg.token;
+  const prevAccount = patAccount;
+  const prevElmKey = cfg.elmKey;
+  const prevElmAccount = rememberedElmAccount || prevAccount;
   const hadActiveToken = !!prevToken;
   if (!hadActiveToken) expirePatSession();
   const opEpoch = ++patEpoch;
@@ -1500,28 +1576,47 @@ async function handlePatSettings() {
     if (opEpoch !== patEpoch) return;
     const health = await fetchVerifiedPatHealth(verifiedToken);
     if (opEpoch !== patEpoch) return;
-    const changedAccount = patAccountChanged(patAccount, health.pat_account, prevToken, verifiedToken);
+    const nextAccount = typeof health.pat_account === 'string' ? health.pat_account.trim() : '';
+    const changedAccount = hadActiveToken && patAccountChanged(prevAccount, nextAccount, prevToken, verifiedToken);
     if (changedAccount) resetPatChats();
-    const reusePreviousKey = hadActiveToken && changedAccount && elmKey === cfg.elmKey && !!elmKey;
-    const nextRememberElmKey = reusePreviousKey ? false : rememberElmKey;
-    patAccount = health.pat_account || '';
+    // Prevent a previously loaded/remembered ELM key from crossing Wiki accounts, including when
+    // only the ELM key was remembered and no prior PAT was active after reload.
+    const samePreFilledElm = !!prevElmKey && !!elmKey && elmKey === prevElmKey;
+    const elmAccountMismatch = samePreFilledElm && (
+      changedAccount
+      || !prevElmAccount
+      || !nextAccount
+      || prevElmAccount !== nextAccount
+    );
+    const nextRememberElmKey = elmAccountMismatch ? false : rememberElmKey;
+    patAccount = nextAccount;
+    rememberedElmAccount = nextRememberElmKey && elmKey ? nextAccount : '';
     cfg = {
       ...cfg,
       token: verifiedToken,
       topK: chosenTopK,
       rememberToken,
       rememberElmKey: nextRememberElmKey,
-      ...(reusePreviousKey ? { provider: 'local', elmKey: '', model: '' } : { provider, elmKey, model: chosenModel }),
+      ...(elmAccountMismatch ? { provider: 'local', elmKey: '', model: '' } : { provider, elmKey, model: chosenModel }),
     };
-    if (WIKI_PAT_PERSISTABLE) saveRememberedPatState(cfg);
+    if (elmAccountMismatch) {
+      elmModels = [];
+      cfgElmKey.value = '';
+    }
+    if (WIKI_PAT_PERSISTABLE) await saveRememberedPatState({ ...cfg, account: patAccount });
     patAlert.hidden = true;
     patAlert.textContent = '';
     patUi?.update(true, { remembered: !!cfg.rememberToken });
+    syncSettingsProviderUi();
     syncSendButton();
     renderModelPillAndHint();
     if (!activeSession().messages.length) renderEmptyState();
     closeSettingsSheet();
-    toast(hadActiveToken ? 'Wiki PAT replaced and verified' : (cfg.rememberToken ? 'Wiki PAT verified & saved on this device' : 'Wiki PAT verified'));
+    toast(
+      elmAccountMismatch
+        ? 'Wiki PAT verified for a different account — previous ELM key was cleared'
+        : (hadActiveToken ? 'Wiki PAT replaced and verified' : (cfg.rememberToken ? 'Wiki PAT verified & saved on this device' : 'Wiki PAT verified')),
+    );
     await checkHealth(true, false, health);
   } catch (err) {
     if (opEpoch !== patEpoch) return;
@@ -1529,7 +1624,7 @@ async function handlePatSettings() {
       checkHealth(true);
       showSettingsDiag(`Replacement PAT failed: ${err.message} Previous PAT is still active.`, 'err');
     } else {
-      expirePatSession(err.message, { clearStored: true });
+      expirePatSession(err.message, { clearStored: false });
       showSettingsDiag(err.message, 'err');
     }
   } finally {
@@ -1713,6 +1808,26 @@ function wireEvents() {
   });
 
   btnSaveSettings.addEventListener('click', handleSaveSettings);
+  btnForgetElmKey?.addEventListener('click', forgetRememberedElmKey);
+
+  if (WIKI_PAT_PERSISTABLE) {
+    window.addEventListener('storage', e => {
+      if (e.key !== null && e.key !== WIKI_PAT_STORAGE_KEY) return;
+      if (!e.newValue) {
+        if (cfg.rememberToken || cfg.rememberElmKey || cfg.token || cfg.elmKey) {
+          expirePatSession('Saved credentials were cleared in another tab.', { clearStored: false });
+          if (!activeSession().messages.length) renderEmptyState();
+        }
+        return;
+      }
+      const next = loadRememberedPatStateSync();
+      if (!next) return;
+      if (patAccount && next.account && next.account !== patAccount) {
+        expirePatSession('Wiki account changed in another tab. Verify or reload to switch.', { clearStored: false });
+        if (!activeSession().messages.length) renderEmptyState();
+      }
+    });
+  }
 
   btnClearAllChats.addEventListener('click', () => {
     if (inFlight) { toast('Wait for the current answer to finish', true); return; }
@@ -1752,21 +1867,25 @@ function registerServiceWorker() {
 
 // ---- Init ----
 async function restoreRememberedPatBackup() {
-  if (!WIKI_PAT_PERSISTABLE || cfg.token) return;
+  if (!WIKI_PAT_PERSISTABLE || cfg.token || cfg.elmKey) return;
   const bootEpoch = patEpoch;
   const backup = await loadRememberedPatStateAsync();
-  if (!backup || patEpoch !== bootEpoch || cfg.token) return;
+  if (!backup || patEpoch !== bootEpoch || cfg.token || cfg.elmKey) return;
+  const prefs = loadPatPrefsSync();
+  patAccount = backup.account || '';
+  rememberedElmAccount = backup.rememberElmKey ? (backup.account || '') : '';
   cfg = {
     ...cfg,
     token: backup.token,
     elmKey: backup.elmKey,
     rememberToken: backup.rememberToken,
     rememberElmKey: backup.rememberElmKey,
-    provider: backup.provider,
-    model: backup.model,
-    topK: backup.topK ?? cfg.topK,
+    provider: prefs?.provider || (backup.elmKey ? 'elm' : 'local'),
+    model: prefs?.model || '',
+    topK: prefs?.topK ?? cfg.topK,
   };
   patUi?.update(!!cfg.token, { remembered: !!cfg.rememberToken });
+  syncSettingsProviderUi();
   renderModelPillAndHint();
   if (!activeSession().messages.length) renderEmptyState();
   syncSendButton();
