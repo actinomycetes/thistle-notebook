@@ -24,11 +24,16 @@ export const WIKI_PAT_INSTRUCTION = ownerRequested
 export const wikiPatServer = hosted ? ownerServer : globalThis.location?.origin;
 export const WIKI_STATUS_POLL_MS = 300_000;
 
+function makeCredVersion() {
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
 function sanitizeRememberedPatPayload(raw) {
   if (!raw || typeof raw !== 'object') return null;
   const token = typeof raw.token === 'string' ? raw.token.trim() : '';
   const elmKey = WIKI_MEMBER_PAT && typeof raw.elmKey === 'string' ? raw.elmKey.trim() : '';
   const account = typeof raw.account === 'string' ? raw.account.trim() : '';
+  const version = typeof raw.version === 'string' ? raw.version.trim() : '';
   const rememberToken = !!raw.rememberToken && !!token;
   const rememberElmKey = WIKI_MEMBER_PAT && !!raw.rememberElmKey && !!elmKey;
   if (!rememberToken && !rememberElmKey) return null;
@@ -36,6 +41,7 @@ function sanitizeRememberedPatPayload(raw) {
     token: rememberToken ? token : '',
     elmKey: rememberElmKey ? elmKey : '',
     account,
+    version,
     rememberToken,
     rememberElmKey,
     savedAt: Number(raw.savedAt) || Date.now(),
@@ -168,15 +174,24 @@ export async function saveRememberedPatState(
   idb = globalThis.indexedDB,
   key = WIKI_PAT_STORAGE_KEY,
   prefsKey = WIKI_PAT_PREFS_KEY,
+  { expectedVersion = undefined } = {},
 ) {
   if (!WIKI_PAT_PERSISTABLE) return null;
+  if (expectedVersion !== undefined) {
+    const current = loadRememberedPatStateSync(local, key);
+    const currentVersion = current?.version || '';
+    if (currentVersion !== expectedVersion) {
+      return { ok: false, stale: true, current };
+    }
+  }
   const payload = sanitizeRememberedPatPayload({
     ...state,
+    version: makeCredVersion(),
     savedAt: Date.now(),
   });
   if (!payload) {
     await clearRememberedPatState(local, idb, key, prefsKey);
-    return null;
+    return expectedVersion !== undefined ? { ok: true, stale: false, record: null } : null;
   }
   try { local?.setItem(key, JSON.stringify(payload)); } catch { /* ignore */ }
   const prefs = sanitizePatPrefs(state);
@@ -185,7 +200,7 @@ export async function saveRememberedPatState(
   }
   await idbWritePat(key, payload, idb);
   try { globalThis.navigator?.storage?.persist?.().catch?.(() => {}); } catch { /* ignore */ }
-  return payload;
+  return expectedVersion !== undefined ? { ok: true, stale: false, record: payload } : payload;
 }
 
 export function patRejectionMessage(status) {

@@ -141,6 +141,7 @@ let patUi = null;
 let patEpoch = 0;
 let patAccount = initialRememberedPat?.account || '';
 let rememberedElmAccount = initialRememberedPat?.rememberElmKey ? (initialRememberedPat.account || '') : '';
+let persistedCredVersion = initialRememberedPat?.version || '';
 
 // ---- DOM References ----
 const appShell = $('#appShell');
@@ -528,8 +529,17 @@ async function checkHealth(quiet = false, poll = false, verifiedHealth = null) {
       if (cfg.rememberElmKey) rememberedElmAccount = verifiedAccount;
       if (WIKI_PAT_PERSISTABLE && (cfg.rememberToken || cfg.rememberElmKey)) {
         const storedNow = loadRememberedPatStateSync();
-        if (storedNow && storedNow.account !== verifiedAccount) {
-          saveRememberedPatState({ ...cfg, account: verifiedAccount });
+        if (storedNow && storedNow.version === persistedCredVersion && storedNow.account !== verifiedAccount) {
+          saveRememberedPatState(
+            { ...cfg, account: verifiedAccount },
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            { expectedVersion: persistedCredVersion },
+          ).then(res => {
+            if (res?.ok && res.record) persistedCredVersion = res.record.version || '';
+          });
         }
       }
     }
@@ -1407,7 +1417,85 @@ function syncSettingsProviderUi() {
   if (isElm) updateElmKeyHint();
 }
 
+function reconcileStoredCredentials({ notifyIfInvalidated = false } = {}) {
+  if (!WIKI_PAT_PERSISTABLE) return { changed: false, invalidated: false };
+  const next = loadRememberedPatStateSync();
+  const nextVersion = next?.version || '';
+  if (nextVersion === persistedCredVersion) return { changed: false, invalidated: false };
+
+  // Record was cleared in another tab
+  if (!next) {
+    persistedCredVersion = '';
+    if (cfg.rememberToken || cfg.rememberElmKey || cfg.token || cfg.elmKey) {
+      expirePatSession(notifyIfInvalidated ? 'Saved credentials were cleared in another tab.' : '', { clearStored: false });
+      if (!activeSession().messages.length) renderEmptyState();
+      return { changed: true, invalidated: true };
+    }
+    return { changed: true, invalidated: false };
+  }
+
+  // Account switched in another tab
+  if (patAccount && next.account && next.account !== patAccount) {
+    persistedCredVersion = '';
+    expirePatSession(
+      notifyIfInvalidated ? 'Wiki account changed in another tab. Verify or reload to switch.' : '',
+      { clearStored: false },
+    );
+    if (!activeSession().messages.length) renderEmptyState();
+    return { changed: true, invalidated: true };
+  }
+
+  // Same-account credential update (e.g., Forget ELM key, uncheck Remember, or same-account PAT rotation)
+  persistedCredVersion = nextVersion;
+  if (next.account) patAccount = next.account;
+
+  if (next.rememberToken && next.token) {
+    if (cfg.rememberToken || !cfg.token) {
+      cfg.token = next.token;
+      cfg.rememberToken = true;
+    }
+  } else if (cfg.rememberToken) {
+    cfg.rememberToken = false;
+  }
+
+  if (WIKI_MEMBER_PAT) {
+    if (!next.rememberElmKey || !next.elmKey) {
+      if (cfg.rememberElmKey) {
+        cfg.elmKey = '';
+        cfg.rememberElmKey = false;
+        rememberedElmAccount = '';
+        elmModels = [];
+        cfgElmKey.value = '';
+        cfgRememberElmKey.checked = false;
+        if (cfg.provider === 'elm') {
+          cfg.provider = 'local';
+          cfg.model = '';
+        }
+        if (cfgProvider.value === 'elm') cfgProvider.value = 'local';
+      }
+    } else if (cfg.rememberElmKey || !cfg.elmKey) {
+      cfg.elmKey = next.elmKey;
+      cfg.rememberElmKey = true;
+      rememberedElmAccount = next.account || patAccount;
+      cfgElmKey.value = next.elmKey;
+      cfgRememberElmKey.checked = true;
+    }
+  }
+
+  patUi?.update(!!cfg.token, { remembered: !!cfg.rememberToken });
+  syncSettingsProviderUi();
+  if (!settingsSheetOverlay.hidden) {
+    cfgRememberToken.checked = !!cfg.rememberToken;
+    cfgRememberElmKey.checked = !!cfg.rememberElmKey;
+    renderSettingsModelSelect();
+  }
+  renderModelPillAndHint();
+  syncSendButton();
+  return { changed: true, invalidated: false };
+}
+
 async function forgetRememberedElmKey() {
+  reconcileStoredCredentials();
   cfg = {
     ...cfg,
     elmKey: '',
@@ -1421,9 +1509,18 @@ async function forgetRememberedElmKey() {
   if (cfgProvider.value === 'elm') cfgProvider.value = 'local';
   if (!cfg.rememberToken) {
     if (!cfg.token) patAccount = '';
+    persistedCredVersion = '';
     if (WIKI_PAT_PERSISTABLE) await clearRememberedPatState();
   } else if (WIKI_PAT_PERSISTABLE) {
-    await saveRememberedPatState({ ...cfg, account: patAccount });
+    const res = await saveRememberedPatState(
+      { ...cfg, account: patAccount },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { expectedVersion: persistedCredVersion },
+    );
+    if (res?.ok) persistedCredVersion = res.record?.version || '';
   }
   syncSettingsProviderUi();
   renderSettingsModelSelect();
@@ -1442,6 +1539,7 @@ function resetSecretInputs() {
 
 function openSettingsSheet() {
   closeMobileSidebar();
+  if (WIKI_PAT_PERSISTABLE) reconcileStoredCredentials();
   resetSecretInputs();
   cfgUrl.value = cfg.serverUrl;
   cfgToken.value = WIKI_PAT_REQUESTED ? '' : cfg.token;
@@ -1497,6 +1595,7 @@ function expirePatSession(message = '', { clearStored = false } = {}) {
     }
   }
   if (clearStored && WIKI_PAT_PERSISTABLE) {
+    persistedCredVersion = '';
     clearRememberedPatState();
   }
   patUi?.update(false);
@@ -1536,14 +1635,20 @@ async function handlePatSettings() {
   // If a verified PAT is already active and the token field was left blank, update model/topK
   // and remember preferences without wiping the active session.
   if (!pat && cfg.token) {
-    // Guard against stale tabs: if this tab was using a remembered PAT that another tab cleared,
-    // invalidate instead of re-saving the revoked/cleared credential.
-    if (WIKI_PAT_PERSISTABLE && cfg.rememberToken && !loadRememberedPatStateSync()) {
-      expirePatSession('Wiki PAT was cleared in another tab.', { clearStored: false });
-      showSettingsDiag('Wiki PAT was cleared in another tab. Paste a PAT to reconnect.', 'err');
-      return;
+    // Guard against stale tabs: if credentials were cleared, rotated, or had ELM forgotten in
+    // another tab since this tab loaded/saved, reconcile instead of overwriting newer state.
+    if (WIKI_PAT_PERSISTABLE && (cfg.rememberToken || cfg.rememberElmKey || persistedCredVersion)) {
+      const { changed, invalidated } = reconcileStoredCredentials({ notifyIfInvalidated: true });
+      if (invalidated) {
+        showSettingsDiag('Saved credentials changed in another tab. Paste a PAT to reconnect.', 'err');
+        return;
+      }
+      if (changed) {
+        showSettingsDiag('Saved credentials were updated in another tab. Settings refreshed — review and save again.');
+        return;
+      }
     }
-    cfg = {
+    const nextCfg = {
       ...cfg,
       provider,
       elmKey,
@@ -1552,8 +1657,24 @@ async function handlePatSettings() {
       rememberToken,
       rememberElmKey,
     };
+    if (WIKI_PAT_PERSISTABLE) {
+      const saveRes = await saveRememberedPatState(
+        { ...nextCfg, account: patAccount },
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        { expectedVersion: persistedCredVersion },
+      );
+      if (saveRes?.stale) {
+        reconcileStoredCredentials({ notifyIfInvalidated: true });
+        showSettingsDiag('Saved credentials were updated in another tab. Settings refreshed — review and save again.');
+        return;
+      }
+      persistedCredVersion = saveRes?.record?.version || '';
+    }
+    cfg = nextCfg;
     rememberedElmAccount = rememberElmKey && elmKey ? patAccount : '';
-    if (WIKI_PAT_PERSISTABLE) await saveRememberedPatState({ ...cfg, account: patAccount });
     patUi?.update(true, { remembered: !!cfg.rememberToken });
     syncSettingsProviderUi();
     refreshElmModelsIfNeeded();
@@ -1603,7 +1724,10 @@ async function handlePatSettings() {
       elmModels = [];
       cfgElmKey.value = '';
     }
-    if (WIKI_PAT_PERSISTABLE) await saveRememberedPatState({ ...cfg, account: patAccount });
+    if (WIKI_PAT_PERSISTABLE) {
+      const saved = await saveRememberedPatState({ ...cfg, account: patAccount });
+      persistedCredVersion = saved?.version || '';
+    }
     patAlert.hidden = true;
     patAlert.textContent = '';
     patUi?.update(true, { remembered: !!cfg.rememberToken });
@@ -1813,19 +1937,7 @@ function wireEvents() {
   if (WIKI_PAT_PERSISTABLE) {
     window.addEventListener('storage', e => {
       if (e.key !== null && e.key !== WIKI_PAT_STORAGE_KEY) return;
-      if (!e.newValue) {
-        if (cfg.rememberToken || cfg.rememberElmKey || cfg.token || cfg.elmKey) {
-          expirePatSession('Saved credentials were cleared in another tab.', { clearStored: false });
-          if (!activeSession().messages.length) renderEmptyState();
-        }
-        return;
-      }
-      const next = loadRememberedPatStateSync();
-      if (!next) return;
-      if (patAccount && next.account && next.account !== patAccount) {
-        expirePatSession('Wiki account changed in another tab. Verify or reload to switch.', { clearStored: false });
-        if (!activeSession().messages.length) renderEmptyState();
-      }
+      reconcileStoredCredentials({ notifyIfInvalidated: true });
     });
   }
 
@@ -1874,6 +1986,7 @@ async function restoreRememberedPatBackup() {
   const prefs = loadPatPrefsSync();
   patAccount = backup.account || '';
   rememberedElmAccount = backup.rememberElmKey ? (backup.account || '') : '';
+  persistedCredVersion = backup.version || '';
   cfg = {
     ...cfg,
     token: backup.token,

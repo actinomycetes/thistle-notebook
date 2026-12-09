@@ -494,6 +494,68 @@ async function checkMobileRememberedCredentials(browser, origin) {
     assert.equal(chatRequests.at(-1).provider, 'elm');
     assert.equal(chatRequests.at(-1).elmKey, 'synthetic-elm-key');
 
+    // 2a. Two-tab same-account reconciliation: Forget ELM key and PAT rotation in Tab A
+    //     cannot be undone by an ordinary blank-PAT Settings save in Tab B.
+    const tabSameAcct = await context.newPage();
+    const tabSameAcctReady = tabSameAcct.waitForResponse(r => new URL(r.url()).pathname === '/api/member/models' && r.ok());
+    await tabSameAcct.goto(`${hosted}/thistle-notebook/mobile/`);
+    await tabSameAcctReady;
+    await tabSameAcct.waitForFunction(() => !document.querySelector('#chatInput').disabled);
+    // Forget ELM key in Tab A
+    await page.click('#btnTopSettings');
+    await page.click('#btnForgetElmKey');
+    await page.waitForTimeout(80);
+    const afterForgetStored = await page.evaluate(() => JSON.parse(localStorage.getItem('tn.mobileWikiPat:member') || 'null'));
+    assert.equal(afterForgetStored?.rememberElmKey, false);
+    assert.equal(afterForgetStored?.elmKey, '');
+    await page.click('#btnCloseSettings');
+    // Open Settings in Tab B and press Save without entering a key: must NOT resurrect forgotten ELM key
+    await tabSameAcct.click('#btnTopSettings');
+    await tabSameAcct.click('#btnSaveSettings');
+    await tabSameAcct.waitForTimeout(80);
+    // Reload Tab A: PAT must still work and forgotten ELM key must stay absent
+    const tabAReloaded = page.waitForResponse(r => new URL(r.url()).pathname === '/api/member/models' && r.ok());
+    await page.reload();
+    await tabAReloaded;
+    await page.waitForFunction(() => !document.querySelector('#chatInput').disabled);
+    const storedAfterTabBSave = await page.evaluate(() => JSON.parse(localStorage.getItem('tn.mobileWikiPat:member') || 'null'));
+    assert.equal(storedAfterTabBSave?.rememberElmKey, false);
+    assert.equal(storedAfterTabBSave?.elmKey, '');
+    await page.fill('#chatInput', 'Verify PAT works without forgotten ELM key');
+    await page.click('#btnSend');
+    await page.waitForFunction(() => document.querySelectorAll('.msg.assistant').length === 1);
+    assert.equal(chatRequests.at(-1).token, 'synthetic-member-pat-rotated');
+    assert.equal(chatRequests.at(-1).provider, 'local');
+    assert.equal(chatRequests.at(-1).elmKey, '');
+    // Same-account PAT rotation in Tab A cannot be overwritten by an ordinary Settings save in Tab B
+    await page.click('#btnTopSettings');
+    await page.fill('#cfgToken', 'synthetic-member-pat');
+    const rotatedBack = page.waitForResponse(r => new URL(r.url()).pathname === '/api/member/models' && r.ok());
+    await page.click('#btnSaveSettings');
+    await rotatedBack;
+    await tabSameAcct.click('#btnTopSettings');
+    await tabSameAcct.selectOption('#cfgTopK', '12');
+    await tabSameAcct.click('#btnSaveSettings');
+    await tabSameAcct.waitForTimeout(80);
+    const tabAReloadedRot = page.waitForResponse(r => new URL(r.url()).pathname === '/api/member/models' && r.ok());
+    await page.reload();
+    await tabAReloadedRot;
+    await page.waitForFunction(() => !document.querySelector('#chatInput').disabled);
+    await page.fill('#chatInput', 'Verify rotated PAT survives Tab B Settings save');
+    await page.click('#btnSend');
+    await page.waitForFunction(() => document.querySelectorAll('.msg.assistant').length === 1);
+    assert.equal(chatRequests.at(-1).token, 'synthetic-member-pat');
+    await tabSameAcct.close();
+
+    // Re-save ELM key before testing different-account PAT switch cleanup
+    await page.click('#btnTopSettings');
+    await page.selectOption('#cfgProvider', 'elm');
+    await page.fill('#cfgElmKey', 'synthetic-elm-key');
+    await page.check('#cfgRememberElmKey');
+    await page.selectOption('#cfgModelSelect', campusModel);
+    await page.click('#btnSaveSettings');
+    await page.waitForTimeout(80);
+
     // 2b. Different-account PAT switch after restore clears chat AND clears previous account's ELM key
     await page.click('#btnTopSettings');
     await page.fill('#cfgToken', 'synthetic-other-member-pat');

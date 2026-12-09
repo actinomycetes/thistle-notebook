@@ -839,14 +839,44 @@ test('remembered hosted PAT & ELM key storage mirrors to IndexedDB, restores on 
     assert.equal(mod.loadPatPrefsSync(local)?.model, 'qwen2.5:7b');
     assert.equal(mod.loadRememberedPatStateSync(local)?.token, 'pat-secret');
 
+    // 2c. Optimistic concurrency guard rejects writes carrying a stale credential version
+    const v1 = synced.version;
+    assert.ok(v1);
+    const v2Res = await mod.saveRememberedPatState({
+      token: 'pat-rotated',
+      elmKey: '',
+      account: 'fixture-account-1',
+      rememberToken: true,
+      rememberElmKey: false,
+      provider: 'local',
+      model: 'qwen2.5:7b',
+      topK: 12,
+    }, local, fakeIdb, undefined, undefined, { expectedVersion: v1 });
+    assert.equal(v2Res.ok, true);
+    assert.notEqual(v2Res.record.version, v1);
+    const staleRes = await mod.saveRememberedPatState({
+      token: 'pat-secret',
+      elmKey: 'elm-secret',
+      account: 'fixture-account-1',
+      rememberToken: true,
+      rememberElmKey: true,
+      provider: 'elm',
+      model: 'Qwen/Qwen3.5-397B-A17B-FP8',
+      topK: 12,
+    }, local, fakeIdb, undefined, undefined, { expectedVersion: v1 });
+    assert.equal(staleRes.ok, false);
+    assert.equal(staleRes.stale, true);
+    assert.equal(mod.loadRememberedPatStateSync(local)?.token, 'pat-rotated');
+    assert.equal(mod.loadRememberedPatStateSync(local)?.rememberElmKey, false);
+
     // 3. Simulate Safari evicting localStorage: async loader restores from IndexedDB and rehydrates localStorage
     localMap.clear();
     assert.equal(mod.loadRememberedPatStateSync(local), null);
     const restored = await mod.loadRememberedPatStateAsync(local, fakeIdb);
-    assert.equal(restored.token, 'pat-secret');
-    assert.equal(restored.elmKey, 'elm-secret');
+    assert.equal(restored.token, 'pat-rotated');
+    assert.equal(restored.elmKey, '');
     assert.equal(restored.account, 'fixture-account-1');
-    assert.equal(mod.loadRememberedPatStateSync(local)?.token, 'pat-secret');
+    assert.equal(mod.loadRememberedPatStateSync(local)?.token, 'pat-rotated');
 
     // 4. Clear wipes localStorage (credentials + prefs) and IndexedDB; subsequent pref writes cannot resurrect secrets
     await mod.clearRememberedPatState(local, fakeIdb);
