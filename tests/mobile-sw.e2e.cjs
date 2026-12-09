@@ -323,6 +323,90 @@ function startLoopbackServer() {
       'declared shell assets remain available offline from the app-owned cache');
     ok(offlineCheck.nonShellFailed,
       'non-shell GET fails normally when offline instead of hitting cache');
+
+    // 5. Verify iOS standalone PWA topbar glass clearance, theme-color sync, and keyboard visualViewport lock
+    await ctx.setOffline(false);
+    const iosCtx = await browser.newContext({
+      viewport: { width: 393, height: 852 },
+      hasTouch: true,
+      isMobile: true,
+      userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148',
+    });
+    try {
+      await iosCtx.addInitScript(() => {
+        Object.defineProperty(navigator, 'standalone', { value: true, configurable: true });
+      });
+      const iosPage = await iosCtx.newPage();
+      await iosPage.goto(`${origin}${PREFIX}index.html`);
+      await iosPage.waitForSelector('.topbar');
+
+      const standaloneLayout = await iosPage.evaluate(() => {
+        const root = document.documentElement;
+        const topbar = document.querySelector('.topbar');
+        const shell = document.querySelector('.app-shell');
+        const themeMeta = document.getElementById('themeColorMeta')?.getAttribute('content');
+        return {
+          isIosStandalone: root.classList.contains('ios-standalone'),
+          topbarPadTop: parseFloat(getComputedStyle(topbar).paddingTop),
+          shellPosition: getComputedStyle(shell).position,
+          themeMeta,
+        };
+      });
+      ok(standaloneLayout.isIosStandalone, 'iOS standalone PWA sets html.ios-standalone class');
+      ok(standaloneLayout.topbarPadTop >= 22, `iOS standalone topbar adds extra clearance below Liquid Glass blur (${standaloneLayout.topbarPadTop}px)`);
+      ok(standaloneLayout.shellPosition === 'fixed', 'app-shell uses position: fixed anchored to visualViewport');
+      ok(standaloneLayout.themeMeta === '#1e293b', `dark theme-color matches opaque topbar panel (${standaloneLayout.themeMeta})`);
+
+      // Clicking + New Chat on touch phone keeps welcome view at top, keeps composer visible, and does not hijack keyboard
+      await iosPage.click('#btnTopNew');
+      await iosPage.waitForTimeout(60);
+      const newChatState = await iosPage.evaluate(() => {
+        const composerRect = document.querySelector('.composer-shell').getBoundingClientRect();
+        const messagesEl = document.getElementById('chatMessages');
+        return {
+          activeTag: document.activeElement?.id || '',
+          scrollTop: messagesEl.scrollTop,
+          composerVisible: composerRect.top >= 0 && composerRect.bottom <= window.innerHeight + 1,
+        };
+      });
+      ok(newChatState.activeTag !== 'chatInput', 'New Chat on touch phone does not force keyboard focus');
+      ok(newChatState.scrollTop === 0, 'New Chat keeps empty welcome screen scrolled to top');
+      ok(newChatState.composerVisible, 'New Chat keeps composer form visible inside viewport');
+
+      // Simulate iOS keyboard opening with visualViewport shrink + offsetTop shift
+      const keyboardLayout = await iosPage.evaluate(() => {
+        const fakeVv = {
+          height: 500,
+          offsetTop: 310,
+          width: 393,
+          addEventListener() {},
+        };
+        Object.defineProperty(window, 'visualViewport', { value: fakeVv, configurable: true });
+        window.dispatchEvent(new Event('resize'));
+        const root = document.documentElement;
+        const shellRect = document.querySelector('.app-shell').getBoundingClientRect();
+        const topbarRect = document.querySelector('.topbar').getBoundingClientRect();
+        const composerRect = document.querySelector('.composer-shell').getBoundingClientRect();
+        return {
+          keyboardOpen: root.classList.contains('keyboard-open'),
+          appHeight: root.style.getPropertyValue('--app-height'),
+          appOffsetTop: root.style.getPropertyValue('--app-offset-top'),
+          shellTop: Math.round(shellRect.top),
+          shellHeight: Math.round(shellRect.height),
+          topbarInsideVv: topbarRect.top >= 309 && topbarRect.bottom <= 811,
+          composerInsideVv: composerRect.top >= 309 && composerRect.bottom <= 811,
+        };
+      });
+      ok(keyboardLayout.keyboardOpen, 'keyboard shrink toggles html.keyboard-open');
+      ok(keyboardLayout.appHeight === '500px' && keyboardLayout.appOffsetTop === '310px',
+        'visualViewport height and offsetTop sync to CSS variables');
+      ok(keyboardLayout.shellTop === 310 && keyboardLayout.shellHeight === 500,
+        'app-shell tracks visualViewport offsetTop and height pixel-for-pixel');
+      ok(keyboardLayout.topbarInsideVv && keyboardLayout.composerInsideVv,
+        'both topbar and chat composer remain visible inside the shifted iOS visual viewport');
+    } finally {
+      await iosCtx.close();
+    }
   } finally {
     await browser.close();
     server.close();

@@ -1,4 +1,6 @@
-// Hosted Wiki Assist uses personal access tokens kept in memory for the current page.
+// Hosted Wiki Assist uses personal access tokens kept in memory by default,
+// with optional client-side device persistence (localStorage + IndexedDB, never cookies)
+// on personal devices when explicitly enabled in Settings.
 const params = new URLSearchParams(globalThis.location?.search);
 const pilotRequested = params.get('wiki-pat-pilot') === '1';
 const ownerRequested = params.get('wiki-owner') === '1';
@@ -11,11 +13,147 @@ const owner = hosted && ownerRequested && !pilotRequested;
 export const WIKI_MEMBER_PAT = hosted && !ownerRequested && !pilotRequested;
 export const WIKI_PAT_REQUESTED = hosted || ownerRequested || pilotRequested;
 export const WIKI_PAT_AVAILABLE = owner || WIKI_MEMBER_PAT || pilot;
+export const WIKI_PAT_PERSISTABLE = owner || WIKI_MEMBER_PAT;
+export const WIKI_PAT_STORAGE_KEY = owner ? 'tn.mobileWikiPat:owner' : 'tn.mobileWikiPat:member';
+const PAT_IDB_NAME = 'thistle-wiki-assist-auth';
+const PAT_IDB_STORE = 'kv';
 export const WIKI_PAT_INSTRUCTION = ownerRequested
   ? 'Open owner PAT access from the official Thistle Notebook site.'
   : 'Open the local PAT pilot at localhost or 127.0.0.1 on the machine running it.';
 export const wikiPatServer = hosted ? ownerServer : globalThis.location?.origin;
 export const WIKI_STATUS_POLL_MS = 300_000;
+
+function sanitizeRememberedPatPayload(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const token = typeof raw.token === 'string' ? raw.token.trim() : '';
+  const elmKey = WIKI_MEMBER_PAT && typeof raw.elmKey === 'string' ? raw.elmKey.trim() : '';
+  const rememberToken = !!raw.rememberToken && !!token;
+  const rememberElmKey = WIKI_MEMBER_PAT && !!raw.rememberElmKey && !!elmKey;
+  if (!rememberToken && !rememberElmKey) return null;
+  const provider = WIKI_MEMBER_PAT && raw.provider === 'elm' ? 'elm' : 'local';
+  const model = typeof raw.model === 'string' ? raw.model.trim() : '';
+  const topK = Number.isFinite(Number(raw.topK)) ? Math.max(1, Math.min(20, Math.round(Number(raw.topK)))) : null;
+  return {
+    token: rememberToken ? token : '',
+    elmKey: rememberElmKey ? elmKey : '',
+    rememberToken,
+    rememberElmKey,
+    provider,
+    model,
+    topK,
+    savedAt: Number(raw.savedAt) || Date.now(),
+  };
+}
+
+function openPatIdb(idb = globalThis.indexedDB) {
+  if (!idb || typeof idb.open !== 'function') return Promise.resolve(null);
+  return new Promise(resolve => {
+    try {
+      const req = idb.open(PAT_IDB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(PAT_IDB_STORE)) {
+          db.createObjectStore(PAT_IDB_STORE);
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+      req.onblocked = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function idbWritePat(key, value, idb = globalThis.indexedDB) {
+  const db = await openPatIdb(idb);
+  if (!db) return;
+  await new Promise(resolve => {
+    try {
+      const tx = db.transaction(PAT_IDB_STORE, 'readwrite');
+      if (value == null) tx.objectStore(PAT_IDB_STORE).delete(key);
+      else tx.objectStore(PAT_IDB_STORE).put(value, key);
+      tx.oncomplete = () => { db.close(); resolve(); };
+      tx.onerror = () => { db.close(); resolve(); };
+      tx.onabort = () => { db.close(); resolve(); };
+    } catch {
+      try { db.close(); } catch { /* ignore */ }
+      resolve();
+    }
+  });
+}
+
+async function idbReadPat(key, idb = globalThis.indexedDB) {
+  const db = await openPatIdb(idb);
+  if (!db) return null;
+  return new Promise(resolve => {
+    try {
+      const tx = db.transaction(PAT_IDB_STORE, 'readonly');
+      const req = tx.objectStore(PAT_IDB_STORE).get(key);
+      req.onsuccess = () => { db.close(); resolve(req.result ?? null); };
+      req.onerror = () => { db.close(); resolve(null); };
+    } catch {
+      try { db.close(); } catch { /* ignore */ }
+      resolve(null);
+    }
+  });
+}
+
+export function loadRememberedPatStateSync(local = globalThis.localStorage, key = WIKI_PAT_STORAGE_KEY) {
+  if (!WIKI_PAT_PERSISTABLE || !local) return null;
+  try {
+    const text = local.getItem(key);
+    if (!text) return null;
+    return sanitizeRememberedPatPayload(JSON.parse(text));
+  } catch {
+    return null;
+  }
+}
+
+export async function loadRememberedPatStateAsync(
+  local = globalThis.localStorage,
+  idb = globalThis.indexedDB,
+  key = WIKI_PAT_STORAGE_KEY,
+) {
+  if (!WIKI_PAT_PERSISTABLE) return null;
+  const fromLocal = loadRememberedPatStateSync(local, key);
+  if (fromLocal) return fromLocal;
+  const fromIdb = sanitizeRememberedPatPayload(await idbReadPat(key, idb));
+  if (fromIdb && local) {
+    try { local.setItem(key, JSON.stringify(fromIdb)); } catch { /* ignore */ }
+  }
+  return fromIdb;
+}
+
+export async function clearRememberedPatState(
+  local = globalThis.localStorage,
+  idb = globalThis.indexedDB,
+  key = WIKI_PAT_STORAGE_KEY,
+) {
+  try { local?.removeItem(key); } catch { /* ignore */ }
+  await idbWritePat(key, null, idb);
+}
+
+export async function saveRememberedPatState(
+  state,
+  local = globalThis.localStorage,
+  idb = globalThis.indexedDB,
+  key = WIKI_PAT_STORAGE_KEY,
+) {
+  if (!WIKI_PAT_PERSISTABLE) return null;
+  const payload = sanitizeRememberedPatPayload({
+    ...state,
+    savedAt: Date.now(),
+  });
+  if (!payload) {
+    await clearRememberedPatState(local, idb, key);
+    return null;
+  }
+  try { local?.setItem(key, JSON.stringify(payload)); } catch { /* ignore */ }
+  await idbWritePat(key, payload, idb);
+  try { globalThis.navigator?.storage?.persist?.().catch?.(() => {}); } catch { /* ignore */ }
+  return payload;
+}
 
 export function patRejectionMessage(status) {
   if (status === 403 && owner) return 'This wiki account has not been granted owner access.';
@@ -37,8 +175,22 @@ export function wikiPatRequest(token, model, topK) {
     model: pilot ? 'synthetic-fixture' : model, topK: pilot ? 1 : (topK ?? 5) };
 }
 
-export function preparePatFields(input, remember, provider, submit, { onClear } = {}) {
-  remember.closest('label').style.display = 'none';
+export function preparePatFields(input, remember, provider, submit, { onClear, allowRemember = false } = {}) {
+  const canRemember = !!allowRemember && WIKI_PAT_PERSISTABLE;
+  const rememberLabel = remember.closest('label');
+  if (rememberLabel) {
+    rememberLabel.style.display = canRemember ? '' : 'none';
+    if (canRemember) {
+      const span = rememberLabel.querySelector?.('span');
+      if (span) {
+        span.textContent = '';
+        span.append('Remember wiki PAT on this device ');
+        const small = document.createElement('small');
+        small.textContent = '(recommended for personal iPhone/iPad Home Screen app; off = cleared when tab closes or reloads)';
+        span.append(small);
+      }
+    }
+  }
   provider.disabled = !WIKI_MEMBER_PAT;
   const label = input.labels[0];
   const note = document.createElement('p');
@@ -55,9 +207,13 @@ export function preparePatFields(input, remember, provider, submit, { onClear } 
   }
   label.textContent = 'University wiki personal access token';
   note.textContent = owner
-    ? 'Owner access can search the full synced index. The PAT stays in memory until you close or reload this page.'
+    ? (canRemember
+      ? 'Owner access can search the full synced index. By default, the PAT stays in memory until this page closes or reloads; enable Remember below on a personal device.'
+      : 'Owner access can search the full synced index. The PAT stays in memory until you close or reload this page.')
     : WIKI_MEMBER_PAT
-      ? 'AI Assist searches the pages and attachments your wiki account can read. The PAT stays in memory until you close or reload this page.'
+      ? (canRemember
+        ? 'AI Assist searches the pages and attachments your wiki account can read. By default, your PAT stays in memory until this page closes or reloads; enable Remember below on a personal device.'
+        : 'AI Assist searches the pages and attachments your wiki account can read. The PAT stays in memory until you close or reload this page.')
       : 'PAT pilot. This connection searches synthetic examples only.';
   const help = document.createElement('details');
   const summary = document.createElement('summary');
@@ -99,11 +255,13 @@ export function preparePatFields(input, remember, provider, submit, { onClear } 
 
   label.before(note, help, statusRow);
 
-  const update = active => {
+  const update = (active, { remembered = false } = {}) => {
     const isActive = !!active;
     statusRow.dataset.patStatus = isActive ? 'active' : 'inactive';
     statusText.textContent = isActive
-      ? 'Wiki PAT verified (active in memory for this tab).'
+      ? (remembered && canRemember
+        ? 'Wiki PAT verified (remembered on this device).'
+        : 'Wiki PAT verified (active in memory for this tab).')
       : 'No wiki PAT verified yet.';
     clearBtn.hidden = !isActive;
     input.placeholder = isActive

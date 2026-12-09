@@ -381,6 +381,133 @@ async function checkProductionFrontend(browser, origin, mobile, owner = true) {
   }
 }
 
+async function checkMobileRememberedCredentials(browser, origin) {
+  const hosted = 'https://actinomycetes.github.io';
+  const api = 'https://lab-wiki-rag.tagawa-lab.org';
+  const campusModel = 'Qwen/Qwen3.5-397B-A17B-FP8';
+  const context = await browser.newContext({ ...devices['iPhone 13'], serviceWorkers: 'block' });
+  try {
+    let revoke = false;
+    await context.route(`${hosted}/**`, async route => {
+      const headers = route.request().headers();
+      assert.equal(headers.authorization, undefined);
+      assert.equal(headers.cookie, undefined);
+      const url = new URL(route.request().url());
+      const localPath = url.pathname.replace(/^\/thistle-notebook/, '');
+      await route.fulfill({ response: await route.fetch({ url: origin + localPath + url.search }) });
+    });
+    await context.route('https://elm.edina.ac.uk/api/v1/**', async route => {
+      const request = route.request();
+      const headers = { 'Access-Control-Allow-Origin': hosted, 'Access-Control-Allow-Headers': 'Authorization' };
+      if (request.method() === 'OPTIONS') return route.fulfill({ status: 204, headers });
+      assert.equal(request.headers().authorization, 'Bearer synthetic-elm-key');
+      await route.fulfill({ headers, json: { data: [{ id: campusModel }] } });
+    });
+    await context.route(`${api}/**`, async route => {
+      const request = route.request();
+      const endpoint = new URL(request.url()).pathname;
+      const headers = { 'Access-Control-Allow-Origin': hosted, 'Access-Control-Allow-Headers': 'Authorization, Content-Type' };
+      if (request.method() === 'OPTIONS') return route.fulfill({ status: 204, headers });
+      if (endpoint === '/api/member/access') {
+        return route.fulfill({ headers, json: { mode: 'wiki-member-pat' } });
+      }
+      const auth = request.headers().authorization;
+      if (revoke || auth !== 'Bearer synthetic-member-pat') {
+        return route.fulfill({ status: 401, headers, json: { detail: 'Invalid PAT' } });
+      }
+      if (endpoint === '/api/member/health') {
+        return route.fulfill({
+          headers,
+          json: {
+            status: 'ok',
+            default_local_model: 'fixture-local',
+            pat_account: 'fixture-member-1',
+            default_elm_model: campusModel,
+            on_campus_elm_orgs: ['qwen'],
+          },
+        });
+      }
+      if (endpoint === '/api/member/models') {
+        return route.fulfill({ headers, json: { local_models: ['fixture-local'] } });
+      }
+      const body = request.postDataJSON();
+      assert.equal(body.provider, 'elm');
+      assert.equal(body.elm_api_key, 'synthetic-elm-key');
+      assert.equal(body.model, campusModel);
+      return route.fulfill({
+        headers,
+        contentType: 'text/event-stream',
+        body: 'data: {"type":"token","content":"Persisted member answer"}\n\ndata: {"type":"done"}\n\n',
+      });
+    });
+
+    const page = await context.newPage();
+    await page.goto(`${hosted}/thistle-notebook/mobile/`);
+    await page.click('#btnTopSettings');
+    assert.equal(await page.locator('#cfgRememberToken').isVisible(), true);
+    assert.equal(await page.locator('#cfgRememberToken').isChecked(), false);
+    await page.fill('#cfgToken', 'synthetic-member-pat');
+    await page.check('#cfgRememberToken');
+    await page.selectOption('#cfgProvider', 'elm');
+    assert.equal(await page.locator('#cfgRememberElmKey').isVisible(), true);
+    await page.fill('#cfgElmKey', 'synthetic-elm-key');
+    await page.check('#cfgRememberElmKey');
+    await page.selectOption('#cfgModelSelect', campusModel);
+    const verified = page.waitForResponse(r => new URL(r.url()).pathname === '/api/member/models' && r.ok());
+    await page.click('#btnSaveSettings');
+    await verified;
+    await page.waitForFunction(() => !document.querySelector('#chatInput').disabled);
+    assert.equal(await page.evaluate(() => document.cookie), '');
+
+    // 1. Reload preserves PAT, ELM key, provider, and model automatically (no re-entry, no cookies, no chat persisted)
+    const afterReload = page.waitForResponse(r => new URL(r.url()).pathname === '/api/member/models' && r.ok());
+    await page.reload();
+    await afterReload;
+    await page.waitForFunction(() => !document.querySelector('#chatInput').disabled);
+    await page.fill('#chatInput', 'Ask after reload');
+    await page.click('#btnSend');
+    await page.getByText('Persisted member answer', { exact: true }).waitFor();
+    const storedAfterChat = await page.evaluate(() => JSON.stringify({ local: { ...localStorage }, cookie: document.cookie }));
+    assert.equal(await page.evaluate(() => document.cookie), '');
+    assert.ok(!storedAfterChat.includes('Persisted member answer'));
+
+    // 2. Evicting localStorage alone still restores from IndexedDB backup on reload
+    await page.evaluate(() => localStorage.clear());
+    const afterIdbRestore = page.waitForResponse(r => new URL(r.url()).pathname === '/api/member/models' && r.ok());
+    await page.reload();
+    await afterIdbRestore;
+    await page.waitForFunction(() => !document.querySelector('#chatInput').disabled);
+
+    // 3. Clear PAT wipes both localStorage and IndexedDB so reload locks chat
+    await page.click('#btnTopSettings');
+    await page.locator('.pat-status-row').getByText(/remembered on this device/).waitFor();
+    await page.click('.pat-clear-btn');
+    await page.waitForTimeout(80);
+    await page.reload();
+    await page.waitForTimeout(120);
+    assert.equal(await page.locator('#chatInput').isDisabled(), true);
+
+    // 4. Re-save remembered PAT, then verify server 401 revocation wipes storage too
+    await page.click('#btnTopSettings');
+    await page.fill('#cfgToken', 'synthetic-member-pat');
+    await page.check('#cfgRememberToken');
+    const reVerified = page.waitForResponse(r => new URL(r.url()).pathname === '/api/member/models' && r.ok());
+    await page.click('#btnSaveSettings');
+    await reVerified;
+    revoke = true;
+    await page.reload();
+    await page.locator('#patAlert').waitFor({ state: 'visible' });
+    await page.waitForTimeout(80);
+    revoke = false;
+    await page.reload();
+    await page.waitForTimeout(120);
+    assert.equal(await page.locator('#chatInput').isDisabled(), true);
+    console.log('PASS mobile opt-in remembered PAT + ELM key (localStorage + IndexedDB backup, zero cookies, Clear/401 wipe)');
+  } finally {
+    await context.close();
+  }
+}
+
 async function main() {
   const server = spawn(process.env.PAT_PILOT_TEST_PYTHON || 'python3', ['-c', serverCode], { cwd: backend });
   let browser;
@@ -408,6 +535,7 @@ async function main() {
     await checkProductionFrontend(browser, origin, true);
     await checkProductionFrontend(browser, origin, false, false);
     await checkProductionFrontend(browser, origin, true, false);
+    await checkMobileRememberedCredentials(browser, origin);
   } finally {
     clearTimeout(startupTimer);
     await browser?.close();
