@@ -642,7 +642,9 @@ async function checkMobileRememberedCredentials(browser, origin) {
     assert.equal(chatRequests.at(-1).provider, 'local');
     assert.equal(chatRequests.at(-1).elmKey, '');
 
-    // 4c. Remember ONLY ELM key again, reload, and click Forget ELM key with NO active PAT
+    // 4c. Two-tab ELM-only Forget: remember ONLY ELM key, reload two tabs (no active PAT in either),
+    //     open Settings in Tab B, click Forget ELM key in Tab A, then sign into the same account in Tab B
+    //     with ONLY a PAT -> forgotten ELM key must stay absent in memory, storage, and after reload.
     await page.click('#btnTopSettings');
     await page.selectOption('#cfgProvider', 'elm');
     await page.fill('#cfgElmKey', 'synthetic-elm-key');
@@ -651,16 +653,45 @@ async function checkMobileRememberedCredentials(browser, origin) {
     await page.click('#btnSaveSettings');
     await page.reload();
     await page.waitForTimeout(100);
+    const tabElmOnlyB = await context.newPage();
+    await tabElmOnlyB.goto(`${hosted}/thistle-notebook/mobile/`);
+    await tabElmOnlyB.waitForTimeout(100);
+    assert.equal(await page.locator('#chatInput').isDisabled(), true);
+    assert.equal(await tabElmOnlyB.locator('#chatInput').isDisabled(), true);
+    // Open Settings in Tab B first (while ELM key is still remembered)
+    await tabElmOnlyB.click('#btnTopSettings');
+    assert.equal(await tabElmOnlyB.locator('#cfgRememberElmKey').isChecked(), true);
+    assert.equal(await tabElmOnlyB.locator('#btnForgetElmKey').isVisible(), true);
+    // Forget ELM key in Tab A
     await page.click('#btnTopSettings');
     assert.equal(await page.locator('#btnForgetElmKey').isVisible(), true);
     await page.click('#btnForgetElmKey');
-    await page.waitForTimeout(80);
+    await page.waitForTimeout(100);
     assert.equal(await page.locator('#btnForgetElmKey').isVisible(), false);
+    assert.equal(await page.evaluate(() => localStorage.getItem('tn.mobileWikiPat:member')), null);
+    // Tab B must clear its cached ELM key, input, and checkbox live even with no active PAT
+    assert.equal(await tabElmOnlyB.locator('#cfgRememberElmKey').isChecked(), false);
+    assert.equal(await tabElmOnlyB.locator('#cfgElmKey').inputValue(), '');
+    assert.equal(await tabElmOnlyB.locator('#btnForgetElmKey').isVisible(), false);
+    // Sign into the SAME Wiki account in Tab B with ONLY a PAT (unchecked Remember PAT)
+    await tabElmOnlyB.fill('#cfgToken', 'synthetic-other-member-pat');
+    const tabBSignIn = tabElmOnlyB.waitForResponse(r => new URL(r.url()).pathname === '/api/member/models' && r.ok());
+    await tabElmOnlyB.click('#btnSaveSettings');
+    await tabBSignIn;
+    await tabElmOnlyB.fill('#chatInput', 'Chat after two-tab ELM-only forget');
+    await tabElmOnlyB.click('#btnSend');
+    await tabElmOnlyB.waitForFunction(() => document.querySelectorAll('.msg.assistant').length === 1);
+    assert.equal(chatRequests.at(-1).provider, 'local');
+    assert.equal(chatRequests.at(-1).elmKey, '');
+    assert.equal(await tabElmOnlyB.evaluate(() => localStorage.getItem('tn.mobileWikiPat:member')), null);
+    await tabElmOnlyB.close();
+    // Reload Tab A and confirm record stays completely absent
     await page.reload();
     await page.waitForTimeout(100);
     await page.click('#btnTopSettings');
     assert.equal(await page.locator('#btnForgetElmKey').isVisible(), false);
     assert.equal(await page.locator('#cfgElmKey').inputValue(), '');
+    assert.equal(await page.evaluate(() => localStorage.getItem('tn.mobileWikiPat:member')), null);
 
     // 5. Evicting localStorage alone still restores from IndexedDB backup on reload, and 401 revocation wipes storage
     await page.fill('#cfgToken', 'synthetic-member-pat');

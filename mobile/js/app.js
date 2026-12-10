@@ -1427,7 +1427,10 @@ function reconcileStoredCredentials({ notifyIfInvalidated = false } = {}) {
   if (!next) {
     persistedCredVersion = '';
     if (cfg.rememberToken || cfg.rememberElmKey || cfg.token || cfg.elmKey) {
-      expirePatSession(notifyIfInvalidated ? 'Saved credentials were cleared in another tab.' : '', { clearStored: false });
+      expirePatSession(
+        notifyIfInvalidated ? 'Saved credentials were cleared in another tab.' : '',
+        { clearStored: false, clearMemorySecrets: true },
+      );
       if (!activeSession().messages.length) renderEmptyState();
       return { changed: true, invalidated: true };
     }
@@ -1439,7 +1442,7 @@ function reconcileStoredCredentials({ notifyIfInvalidated = false } = {}) {
     persistedCredVersion = '';
     expirePatSession(
       notifyIfInvalidated ? 'Wiki account changed in another tab. Verify or reload to switch.' : '',
-      { clearStored: false },
+      { clearStored: false, clearMemorySecrets: true },
     );
     if (!activeSession().messages.length) renderEmptyState();
     return { changed: true, invalidated: true };
@@ -1572,27 +1575,31 @@ function resetPatChats() {
   renderActiveSession();
 }
 
-function expirePatSession(message = '', { clearStored = false } = {}) {
+function expirePatSession(message = '', { clearStored = false, clearMemorySecrets = false } = {}) {
   patEpoch += 1;
   healthRequest += 1;
   clearTimeout(healthTimer);
   const hadToken = !!cfg.token;
+  const wipeSecrets = hadToken || clearStored || clearMemorySecrets;
   if (hadToken) resetPatChats();
   cfg.token = '';
-  if (hadToken || clearStored) {
+  if (wipeSecrets) {
     cfg.rememberToken = false;
+    cfgRememberToken.checked = false;
     patAccount = '';
   }
-  if (WIKI_MEMBER_PAT && (hadToken || clearStored)) {
+  if (WIKI_MEMBER_PAT && wipeSecrets) {
     cfg.elmKey = '';
     cfg.rememberElmKey = false;
     rememberedElmAccount = '';
     cfgElmKey.value = '';
+    cfgRememberElmKey.checked = false;
     elmModels = [];
     if (cfg.provider === 'elm') {
       cfg.provider = 'local';
       cfg.model = '';
     }
+    if (cfgProvider.value === 'elm') cfgProvider.value = 'local';
   }
   if (clearStored && WIKI_PAT_PERSISTABLE) {
     persistedCredVersion = '';
@@ -1600,6 +1607,9 @@ function expirePatSession(message = '', { clearStored = false } = {}) {
   }
   patUi?.update(false);
   syncSettingsProviderUi();
+  if (wipeSecrets && !settingsSheetOverlay.hidden) {
+    renderSettingsModelSelect();
+  }
   renderModelPillAndHint();
   if (WIKI_PAT_AVAILABLE) btnSaveSettings.disabled = false;
   patAlert.hidden = !message;
@@ -1611,6 +1621,9 @@ function expirePatSession(message = '', { clearStored = false } = {}) {
 
 async function handlePatSettings() {
   if (!WIKI_PAT_AVAILABLE) return;
+  if (WIKI_PAT_PERSISTABLE && !cfg.token && persistedCredVersion) {
+    reconcileStoredCredentials({ notifyIfInvalidated: true });
+  }
   const chosenModel = cfgModelSelect.value !== CUSTOM_MODEL_VALUE
     ? cfgModelSelect.value
     : cfgCustomModel.value.trim();
