@@ -437,16 +437,20 @@ function renderModelPillAndHint() {
 }
 
 // ---- Health & Model Discovery ----
-async function refreshServerModels(url, headers, reqId) {
+function isCurrentHealthRequest(reqId, token) {
+  return reqId === healthRequest && token === cfg.token;
+}
+
+async function refreshServerModels(url, headers, reqId, checkedToken) {
   try {
     const res = await fetch(wikiApiUrl(url, 'models'), { method: 'GET', headers, ...(WIKI_PAT_REQUESTED && { redirect: 'error', cache: 'no-store' }) });
-    if (reqId !== healthRequest) return;
+    if (!isCurrentHealthRequest(reqId, checkedToken)) return;
     if (WIKI_PAT_REQUESTED && (res.status === 401 || res.status === 403)) {
-      rejectActivePat(patRejectionMessage(res.status));
+      rejectActivePat(checkedToken, patRejectionMessage(res.status));
     }
     if (!res.ok) return;
     const data = await res.json();
-    if (reqId !== healthRequest) return;
+    if (!isCurrentHealthRequest(reqId, checkedToken)) return;
     if (typeof data?.default_local_model === 'string' && data.default_local_model.trim()) {
       serverModels.defaultLocal = data.default_local_model.trim();
     }
@@ -511,11 +515,11 @@ async function checkHealth(quiet = false, poll = false, verifiedHealth = null) {
   try {
     const headers = { Authorization: `Bearer ${checkedToken}` };
     const res = verifiedHealth ? null : await fetch(wikiApiUrl(norm.url, 'health'), { method: 'GET', headers, ...(WIKI_PAT_REQUESTED && { redirect: 'error', cache: 'no-store' }) });
-    if (reqId !== healthRequest) return { ok: false, superseded: true, message: 'Superseded' };
+    if (!isCurrentHealthRequest(reqId, checkedToken)) return { ok: false, superseded: true, message: 'Superseded' };
     if (res && !res.ok) {
       if (WIKI_PAT_REQUESTED && (res.status === 401 || res.status === 403)) {
         const message = patRejectionMessage(res.status);
-        rejectActivePat(message);
+        rejectActivePat(checkedToken, message);
         return { ok: false, message };
       }
       const label = res.status === 401 ? 'Unauthorised' : `HTTP ${res.status}`;
@@ -527,7 +531,7 @@ async function checkHealth(quiet = false, poll = false, verifiedHealth = null) {
       return { ok: false, message: msg };
     }
     const data = verifiedHealth ?? await res.json();
-    if (reqId !== healthRequest || cfg.token !== checkedToken) return { ok: false, superseded: true, message: 'Superseded' };
+    if (!isCurrentHealthRequest(reqId, checkedToken)) return { ok: false, superseded: true, message: 'Superseded' };
     if (WIKI_PAT_REQUESTED && typeof data?.pat_account === 'string' && data.pat_account.trim()) {
       const verifiedAccount = data.pat_account.trim();
       patAccount = verifiedAccount;
@@ -579,14 +583,14 @@ async function checkHealth(quiet = false, poll = false, verifiedHealth = null) {
     }
     if (!poll) {
       await Promise.all([
-        refreshServerModels(norm.url, headers, reqId),
+        refreshServerModels(norm.url, headers, reqId, checkedToken),
         WIKI_PAT_REQUESTED && !WIKI_MEMBER_PAT ? Promise.resolve() : refreshElmModelsIfNeeded(),
       ]);
     }
     if (WIKI_PAT_REQUESTED && !cfg.token) return { ok: false, message: patAlert.textContent };
     return { ok: true, message: `Connected (${chunkText}${reindexing ? ', reindexing in progress' : ''}, ${latencyMs} ms).` };
   } catch {
-    if (reqId !== healthRequest) return { ok: false, superseded: true, message: 'Superseded' };
+    if (!isCurrentHealthRequest(reqId, checkedToken)) return { ok: false, superseded: true, message: 'Superseded' };
     setConnectionStatus('Offline', 'Could not reach server — check network', 'err');
     const msg = 'Could not reach the Lab Wiki RAG server. Check the URL, VPN/network, and CORS.';
     if (!quiet) toast(msg, true);
@@ -1199,7 +1203,7 @@ async function sendQuery(rawQuery) {
 
     if (!res.ok) {
       if (WIKI_PAT_REQUESTED && check.token === cfg.token && (res.status === 401 || res.status === 403)) {
-        rejectActivePat(patRejectionMessage(res.status));
+        rejectActivePat(check.token, patRejectionMessage(res.status));
       }
       let detail = `HTTP ${res.status}`;
       try {
@@ -1454,6 +1458,7 @@ function reconcileStoredCredentials({ notifyIfInvalidated = false } = {}) {
   }
 
   // Same-account credential update (e.g., Forget ELM key, uncheck Remember, or same-account PAT rotation)
+  const previousToken = cfg.token;
   persistedCredVersion = nextVersion;
   if (next.account) patAccount = next.account;
 
@@ -1499,6 +1504,11 @@ function reconcileStoredCredentials({ notifyIfInvalidated = false } = {}) {
   }
   renderModelPillAndHint();
   syncSendButton();
+  if (cfg.token && cfg.token !== previousToken) {
+    patAlert.hidden = true;
+    patAlert.textContent = '';
+    checkHealth(true);
+  }
   return { changed: true, invalidated: false };
 }
 
@@ -1585,15 +1595,24 @@ function setStatusForMissingPat() {
     WIKI_PAT_AVAILABLE ? 'Verify your PAT in Settings' : WIKI_PAT_INSTRUCTION, 'warn');
 }
 
-function rejectActivePat(message) {
+function rejectActivePat(token, message) {
+  if (!token || token !== cfg.token || pendingPatReplacement?.committing) return;
+  if (WIKI_PAT_PERSISTABLE) {
+    reconcileStoredCredentials({ notifyIfInvalidated: true });
+    if (token !== cfg.token) return;
+  }
+
   const replacement = pendingPatReplacement;
-  if (replacement?.committing) return;
   if (replacement) replacement.revokedPrevious = true;
-  expirePatSession(message, { clearStored: true, keepReplacement: !!replacement });
+  const version = persistedCredVersion;
+  const account = patAccount;
+  const matchStored = record => record.token === token
+    || (!record.token && !!version && record.version === version && record.account === account);
+  expirePatSession(message, { clearStored: true, keepReplacement: !!replacement, matchStored });
 }
 
 function expirePatSession(message = '', {
-  clearStored = false, clearMemorySecrets = false, keepReplacement = false,
+  clearStored = false, clearMemorySecrets = false, keepReplacement = false, matchStored,
 } = {}) {
   if (!keepReplacement) {
     patEpoch += 1;
@@ -1625,7 +1644,8 @@ function expirePatSession(message = '', {
   }
   if (clearStored && WIKI_PAT_PERSISTABLE) {
     persistedCredVersion = '';
-    pendingCredentialClear = Promise.all([pendingCredentialClear, clearRememberedPatState()]).then(() => {});
+    const clear = clearRememberedPatState(undefined, undefined, undefined, undefined, { match: matchStored });
+    pendingCredentialClear = Promise.all([pendingCredentialClear, clear]).then(() => {});
     if (keepReplacement) pendingPatReplacement.expectedVersion = '';
   }
   patUi?.update(false);

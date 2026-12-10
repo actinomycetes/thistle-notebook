@@ -784,7 +784,10 @@ test('remembered hosted PAT & ELM key storage mirrors to IndexedDB, restores on 
                   delete(k) { idbMap.delete(k); queueMicrotask(() => tx.oncomplete?.()); },
                   get(k) {
                     const getReq = { result: idbMap.get(k) };
-                    queueMicrotask(() => getReq.onsuccess?.());
+                    queueMicrotask(() => {
+                      getReq.onsuccess?.();
+                      queueMicrotask(() => tx.oncomplete?.());
+                    });
                     return getReq;
                   },
                 };
@@ -869,8 +872,13 @@ test('remembered hosted PAT & ELM key storage mirrors to IndexedDB, restores on 
     assert.equal(mod.loadRememberedPatStateSync(local)?.token, 'pat-rotated');
     assert.equal(mod.loadRememberedPatStateSync(local)?.rememberElmKey, false);
 
+    const rejectedOldPat = { match: record => record.token === 'pat-secret' };
+    await mod.clearRememberedPatState(local, fakeIdb, undefined, undefined, rejectedOldPat);
+    assert.equal(mod.loadRememberedPatStateSync(local)?.token, 'pat-rotated');
+
     // 3. Simulate Safari evicting localStorage: async loader restores from IndexedDB and rehydrates localStorage
     localMap.clear();
+    await mod.clearRememberedPatState(local, fakeIdb, undefined, undefined, rejectedOldPat);
     assert.equal(mod.loadRememberedPatStateSync(local), null);
     const restored = await mod.loadRememberedPatStateAsync(local, fakeIdb);
     assert.equal(restored.token, 'pat-rotated');
