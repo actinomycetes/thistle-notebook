@@ -33,6 +33,7 @@
   --scrim: rgba(2, 6, 23, 0.62);
   --shadow: 0 12px 36px rgba(0, 0, 0, 0.48);
   --app-height: 100dvh;
+  --app-offset-top: 0px;
   --safe-top: env(safe-area-inset-top, 0px);
   --safe-bottom: env(safe-area-inset-bottom, 0px);
   --safe-left: env(safe-area-inset-left, 0px);
@@ -86,12 +87,21 @@ html, body {
   margin: 0;
   padding: 0;
   width: 100%;
-  height: var(--app-height);
+  height: 100%;
   overflow: hidden;
+  overscroll-behavior: none;
   background: var(--bg);
   color: var(--text);
   font-size: 15px;
   line-height: 1.5;
+}
+
+/* iOS 26 standalone PWAs overlay a Liquid Glass progressive blur below the status bar
+ * extending ~16-22px past safe-area-inset-top. Keep the status-bar backing opaque and
+ * push interactive topbar controls clear of the blur feather. */
+html.ios-standalone,
+html.ios-standalone body {
+  background: var(--panel);
 }
 
 a {
@@ -223,10 +233,13 @@ input[type="checkbox"] {
 
 /* ---- App Shell ---- */
 .app-shell {
+  position: fixed;
+  top: var(--app-offset-top, 0px);
+  left: 0;
+  right: 0;
   display: flex;
   width: 100%;
   height: var(--app-height);
-  position: relative;
   overflow: hidden;
 }
 
@@ -246,8 +259,8 @@ input[type="checkbox"] {
 /* ---- Sidebar (Drawer on phone, Split pane on iPad) ---- */
 .sidebar {
   position: fixed;
-  top: 0;
-  bottom: 0;
+  top: var(--app-offset-top, 0px);
+  height: var(--app-height);
   left: 0;
   z-index: 40;
   width: min(var(--sidebar-w), 86vw);
@@ -261,6 +274,10 @@ input[type="checkbox"] {
   transform: translateX(-104%);
   transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1);
   box-shadow: var(--shadow);
+}
+
+html.ios-standalone .sidebar {
+  padding-top: calc(var(--safe-top) + 18px);
 }
 
 .sidebar.open {
@@ -525,6 +542,8 @@ input[type="checkbox"] {
 
 /* ---- Top Bar ---- */
 .topbar {
+  position: relative;
+  z-index: 20;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -534,6 +553,11 @@ input[type="checkbox"] {
   border-bottom: 1px solid var(--border);
   flex-shrink: 0;
   min-height: calc(56px + var(--safe-top));
+}
+
+html.ios-standalone .topbar {
+  padding-top: calc(var(--safe-top) + 22px);
+  min-height: calc(72px + var(--safe-top));
 }
 
 .topbar-left {
@@ -1491,10 +1515,26 @@ details.think summary {
   color: var(--muted);
 }
 
+html.keyboard-open .composer-shell {
+  padding-bottom: 8px;
+}
+
+html.keyboard-open .composer-footnote {
+  display: none;
+}
+
+html.keyboard-open .empty-state {
+  margin: 0 auto;
+  padding-top: 10px;
+}
+
 /* ---- Sheets / Modals (Bottom sheet on phone, Modal on iPad) ---- */
 .sheet-overlay {
   position: fixed;
-  inset: 0;
+  top: var(--app-offset-top, 0px);
+  left: 0;
+  right: 0;
+  height: var(--app-height);
   z-index: 60;
   background: var(--scrim);
   backdrop-filter: blur(3px);
@@ -1762,7 +1802,8 @@ details.think summary {
   color: var(--danger);
 }
 
-.pat-status-row {
+.pat-status-row,
+.elm-status-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1775,12 +1816,19 @@ details.think summary {
   color: var(--muted);
 }
 
-.pat-status-row[data-pat-status="active"] {
+.pat-status-row[hidden],
+.elm-status-row[hidden] {
+  display: none;
+}
+
+.pat-status-row[data-pat-status="active"],
+.elm-status-row[data-elm-status="active"] {
   border-color: var(--ok, #16a34a);
   color: var(--ok, #16a34a);
 }
 
-.pat-clear-btn {
+.pat-clear-btn,
+.elm-clear-btn {
   padding: 5px 10px;
   border-radius: 8px;
   border: 1px solid var(--border);
@@ -1792,7 +1840,8 @@ details.think summary {
   flex-shrink: 0;
 }
 
-.pat-clear-btn:hover {
+.pat-clear-btn:hover,
+.elm-clear-btn:hover {
   border-color: var(--danger);
   color: var(--danger);
 }
@@ -1878,6 +1927,11 @@ details.think summary {
   color: var(--danger);
 }
 
+html.keyboard-open #toast {
+  top: calc(var(--app-offset-top, 0px) + 74px);
+  bottom: auto;
+}
+
 /* ---- Tablet / iPad Split-View Layout (>= 820px) ---- */
 @media (min-width: 820px) {
   .mobile-only {
@@ -1886,6 +1940,8 @@ details.think summary {
 
   .sidebar {
     position: relative;
+    top: auto;
+    height: auto;
     transform: none;
     box-shadow: none;
     width: var(--sidebar-w);

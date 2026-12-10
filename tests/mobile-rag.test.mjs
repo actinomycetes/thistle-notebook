@@ -752,3 +752,141 @@ test('Clear PAT takes precedence over both succeeding and failing in-flight PAT 
     stdio: 'pipe',
   });
 });
+
+test('remembered hosted PAT & ELM key storage mirrors to IndexedDB, restores on localStorage eviction, and clears cleanly', async () => {
+  const prevLocation = globalThis.location;
+  const prevDocument = globalThis.document;
+  try {
+    globalThis.location = new URL('https://actinomycetes.github.io/thistle-notebook/mobile/');
+    const mod = await import(`../mobile/js/wiki-pat-pilot.js?persist=${Date.now()}`);
+    assert.equal(mod.WIKI_PAT_PERSISTABLE, true);
+    assert.equal(mod.WIKI_MEMBER_PAT, true);
+
+    const localMap = new Map();
+    const local = {
+      getItem: k => (localMap.has(k) ? localMap.get(k) : null),
+      setItem: (k, v) => localMap.set(k, String(v)),
+      removeItem: k => localMap.delete(k),
+    };
+    const idbMap = new Map();
+    const fakeIdb = {
+      open() {
+        const req = {};
+        const db = {
+          objectStoreNames: { contains: () => true },
+          createObjectStore() {},
+          transaction() {
+            const tx = {};
+            return {
+              objectStore() {
+                return {
+                  put(val, k) { idbMap.set(k, val); queueMicrotask(() => tx.oncomplete?.()); },
+                  delete(k) { idbMap.delete(k); queueMicrotask(() => tx.oncomplete?.()); },
+                  get(k) {
+                    const getReq = { result: idbMap.get(k) };
+                    queueMicrotask(() => getReq.onsuccess?.());
+                    return getReq;
+                  },
+                };
+              },
+              set oncomplete(fn) { tx.oncomplete = fn; },
+              set onerror(fn) { tx.onerror = fn; },
+              set onabort(fn) { tx.onabort = fn; },
+            };
+          },
+          close() {},
+        };
+        queueMicrotask(() => { req.result = db; req.onsuccess?.(); });
+        return req;
+      },
+    };
+
+    // 1. Default unchecked: nothing stored
+    await mod.saveRememberedPatState({
+      token: 'pat-secret',
+      elmKey: 'elm-secret',
+      rememberToken: false,
+      rememberElmKey: false,
+      provider: 'elm',
+      model: 'Qwen/Qwen3.5-397B-A17B-FP8',
+    }, local, fakeIdb);
+    assert.equal(localMap.size, 0);
+    assert.equal(idbMap.size, 0);
+
+    // 2. Opt-in remember BOTH PAT and ELM key persists to both localStorage and IndexedDB with account binding
+    await mod.saveRememberedPatState({
+      token: 'pat-secret',
+      elmKey: 'elm-secret',
+      account: 'fixture-account-1',
+      rememberToken: true,
+      rememberElmKey: true,
+      provider: 'elm',
+      model: 'Qwen/Qwen3.5-397B-A17B-FP8',
+      topK: 12,
+    }, local, fakeIdb);
+    const synced = mod.loadRememberedPatStateSync(local);
+    const prefs = mod.loadPatPrefsSync(local);
+    assert.equal(synced.token, 'pat-secret');
+    assert.equal(synced.elmKey, 'elm-secret');
+    assert.equal(synced.account, 'fixture-account-1');
+    assert.equal(prefs.provider, 'elm');
+    assert.equal(prefs.model, 'Qwen/Qwen3.5-397B-A17B-FP8');
+    assert.equal(prefs.topK, 12);
+    assert.equal(idbMap.size, 1);
+
+    // 2b. Preference-only writes update prefs without touching credentials, and do nothing after Clear
+    mod.savePatPrefs({ provider: 'local', model: 'qwen2.5:7b', topK: 8 }, local);
+    assert.equal(mod.loadPatPrefsSync(local)?.model, 'qwen2.5:7b');
+    assert.equal(mod.loadRememberedPatStateSync(local)?.token, 'pat-secret');
+
+    // 2c. Optimistic concurrency guard rejects writes carrying a stale credential version
+    const v1 = synced.version;
+    assert.ok(v1);
+    const v2Res = await mod.saveRememberedPatState({
+      token: 'pat-rotated',
+      elmKey: '',
+      account: 'fixture-account-1',
+      rememberToken: true,
+      rememberElmKey: false,
+      provider: 'local',
+      model: 'qwen2.5:7b',
+      topK: 12,
+    }, local, fakeIdb, undefined, undefined, { expectedVersion: v1 });
+    assert.equal(v2Res.ok, true);
+    assert.notEqual(v2Res.record.version, v1);
+    const staleRes = await mod.saveRememberedPatState({
+      token: 'pat-secret',
+      elmKey: 'elm-secret',
+      account: 'fixture-account-1',
+      rememberToken: true,
+      rememberElmKey: true,
+      provider: 'elm',
+      model: 'Qwen/Qwen3.5-397B-A17B-FP8',
+      topK: 12,
+    }, local, fakeIdb, undefined, undefined, { expectedVersion: v1 });
+    assert.equal(staleRes.ok, false);
+    assert.equal(staleRes.stale, true);
+    assert.equal(mod.loadRememberedPatStateSync(local)?.token, 'pat-rotated');
+    assert.equal(mod.loadRememberedPatStateSync(local)?.rememberElmKey, false);
+
+    // 3. Simulate Safari evicting localStorage: async loader restores from IndexedDB and rehydrates localStorage
+    localMap.clear();
+    assert.equal(mod.loadRememberedPatStateSync(local), null);
+    const restored = await mod.loadRememberedPatStateAsync(local, fakeIdb);
+    assert.equal(restored.token, 'pat-rotated');
+    assert.equal(restored.elmKey, '');
+    assert.equal(restored.account, 'fixture-account-1');
+    assert.equal(mod.loadRememberedPatStateSync(local)?.token, 'pat-rotated');
+
+    // 4. Clear wipes localStorage (credentials + prefs) and IndexedDB; subsequent pref writes cannot resurrect secrets
+    await mod.clearRememberedPatState(local, fakeIdb);
+    assert.equal(localMap.size, 0);
+    assert.equal(idbMap.size, 0);
+    assert.equal(mod.savePatPrefs({ provider: 'local', model: 'qwen2.5:14b', topK: 8 }, local), null);
+    assert.equal(localMap.size, 0);
+    assert.equal(await mod.loadRememberedPatStateAsync(local, fakeIdb), null);
+  } finally {
+    globalThis.location = prevLocation;
+    globalThis.document = prevDocument;
+  }
+});

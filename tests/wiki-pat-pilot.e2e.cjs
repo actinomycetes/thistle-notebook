@@ -381,6 +381,343 @@ async function checkProductionFrontend(browser, origin, mobile, owner = true) {
   }
 }
 
+async function checkMobileRememberedCredentials(browser, origin) {
+  const hosted = 'https://actinomycetes.github.io';
+  const api = 'https://lab-wiki-rag.tagawa-lab.org';
+  const campusModel = 'Qwen/Qwen3.5-397B-A17B-FP8';
+  const context = await browser.newContext({ ...devices['iPhone 13'], serviceWorkers: 'block' });
+  try {
+    let revoke = false;
+    const validPats = new Map([
+      ['synthetic-member-pat', 'fixture-member-1'],
+      ['synthetic-member-pat-rotated', 'fixture-member-1'],
+      ['synthetic-other-member-pat', 'fixture-member-2'],
+    ]);
+    const chatRequests = [];
+    await context.route(`${hosted}/**`, async route => {
+      const headers = route.request().headers();
+      assert.equal(headers.authorization, undefined);
+      assert.equal(headers.cookie, undefined);
+      const url = new URL(route.request().url());
+      const localPath = url.pathname.replace(/^\/thistle-notebook/, '');
+      await route.fulfill({ response: await route.fetch({ url: origin + localPath + url.search }) });
+    });
+    await context.route('https://elm.edina.ac.uk/api/v1/**', async route => {
+      const request = route.request();
+      const headers = { 'Access-Control-Allow-Origin': hosted, 'Access-Control-Allow-Headers': 'Authorization' };
+      if (request.method() === 'OPTIONS') return route.fulfill({ status: 204, headers });
+      assert.equal(request.headers().authorization, 'Bearer synthetic-elm-key');
+      await route.fulfill({ headers, json: { data: [{ id: campusModel }] } });
+    });
+    await context.route(`${api}/**`, async route => {
+      const request = route.request();
+      const endpoint = new URL(request.url()).pathname;
+      const headers = { 'Access-Control-Allow-Origin': hosted, 'Access-Control-Allow-Headers': 'Authorization, Content-Type' };
+      if (request.method() === 'OPTIONS') return route.fulfill({ status: 204, headers });
+      if (endpoint === '/api/member/access') {
+        return route.fulfill({ headers, json: { mode: 'wiki-member-pat' } });
+      }
+      const auth = request.headers().authorization || '';
+      const token = auth.startsWith('Bearer ') ? auth.slice(7) : '';
+      const account = validPats.get(token);
+      if (revoke || !account) {
+        return route.fulfill({ status: 401, headers, json: { detail: 'Invalid PAT' } });
+      }
+      if (endpoint === '/api/member/health') {
+        return route.fulfill({
+          headers,
+          json: {
+            status: 'ok',
+            default_local_model: 'fixture-local',
+            pat_account: account,
+            default_elm_model: campusModel,
+            on_campus_elm_orgs: ['qwen'],
+          },
+        });
+      }
+      if (endpoint === '/api/member/models') {
+        return route.fulfill({ headers, json: { local_models: ['fixture-local', 'fixture-alt'] } });
+      }
+      const body = request.postDataJSON();
+      chatRequests.push({ token, account, provider: body.provider, elmKey: body.elm_api_key || '', model: body.model });
+      return route.fulfill({
+        headers,
+        contentType: 'text/event-stream',
+        body: 'data: {"type":"token","content":"Persisted member answer"}\n\ndata: {"type":"done"}\n\n',
+      });
+    });
+
+    const page = await context.newPage();
+    await page.goto(`${hosted}/thistle-notebook/mobile/`);
+    await page.click('#btnTopSettings');
+    assert.equal(await page.locator('#cfgRememberToken').isVisible(), true);
+    assert.equal(await page.locator('#cfgRememberToken').isChecked(), false);
+    await page.fill('#cfgToken', 'synthetic-member-pat');
+    await page.check('#cfgRememberToken');
+    await page.selectOption('#cfgProvider', 'elm');
+    assert.equal(await page.locator('#cfgRememberElmKey').isVisible(), true);
+    await page.fill('#cfgElmKey', 'synthetic-elm-key');
+    await page.check('#cfgRememberElmKey');
+    await page.selectOption('#cfgModelSelect', campusModel);
+    const verified = page.waitForResponse(r => new URL(r.url()).pathname === '/api/member/models' && r.ok());
+    await page.click('#btnSaveSettings');
+    await verified;
+    await page.waitForFunction(() => !document.querySelector('#chatInput').disabled);
+    assert.equal(await page.evaluate(() => document.cookie), '');
+
+    // 1. Reload preserves PAT, ELM key, provider, and model automatically (no re-entry, no cookies, no chat persisted)
+    const afterReload = page.waitForResponse(r => new URL(r.url()).pathname === '/api/member/models' && r.ok());
+    await page.reload();
+    await afterReload;
+    await page.waitForFunction(() => !document.querySelector('#chatInput').disabled);
+    await page.fill('#chatInput', 'Ask after reload');
+    await page.click('#btnSend');
+    await page.getByText('Persisted member answer', { exact: true }).waitFor();
+    assert.equal(chatRequests.at(-1).provider, 'elm');
+    assert.equal(chatRequests.at(-1).elmKey, 'synthetic-elm-key');
+    const storedAfterChat = await page.evaluate(() => JSON.stringify({ local: { ...localStorage }, cookie: document.cookie }));
+    assert.equal(await page.evaluate(() => document.cookie), '');
+    assert.ok(!storedAfterChat.includes('Persisted member answer'));
+
+    // 2. Same-account PAT rotation after restore preserves existing chat AND ELM key
+    await page.click('#btnTopSettings');
+    await page.fill('#cfgToken', 'synthetic-member-pat-rotated');
+    const rotated = page.waitForResponse(r => new URL(r.url()).pathname === '/api/member/models' && r.ok());
+    await page.click('#btnSaveSettings');
+    await rotated;
+    await page.waitForFunction(() => document.querySelector('#settingsSheetOverlay').hidden);
+    assert.equal(await page.getByText('Persisted member answer', { exact: true }).count(), 1);
+    await page.fill('#chatInput', 'Follow-up after same-account rotation');
+    await page.click('#btnSend');
+    await page.waitForFunction(() => document.querySelectorAll('.msg.assistant').length === 2);
+    assert.equal(chatRequests.at(-1).token, 'synthetic-member-pat-rotated');
+    assert.equal(chatRequests.at(-1).provider, 'elm');
+    assert.equal(chatRequests.at(-1).elmKey, 'synthetic-elm-key');
+
+    // 2a. Two-tab same-account reconciliation: Forget ELM key and PAT rotation in Tab A
+    //     cannot be undone by an ordinary blank-PAT Settings save in Tab B.
+    const tabSameAcct = await context.newPage();
+    const tabSameAcctReady = tabSameAcct.waitForResponse(r => new URL(r.url()).pathname === '/api/member/models' && r.ok());
+    await tabSameAcct.goto(`${hosted}/thistle-notebook/mobile/`);
+    await tabSameAcctReady;
+    await tabSameAcct.waitForFunction(() => !document.querySelector('#chatInput').disabled);
+    // Forget ELM key in Tab A
+    await page.click('#btnTopSettings');
+    await page.click('#btnForgetElmKey');
+    await page.waitForTimeout(80);
+    const afterForgetStored = await page.evaluate(() => JSON.parse(localStorage.getItem('tn.mobileWikiPat:member') || 'null'));
+    assert.equal(afterForgetStored?.rememberElmKey, false);
+    assert.equal(afterForgetStored?.elmKey, '');
+    await page.click('#btnCloseSettings');
+    // Open Settings in Tab B and press Save without entering a key: must NOT resurrect forgotten ELM key
+    await tabSameAcct.click('#btnTopSettings');
+    await tabSameAcct.click('#btnSaveSettings');
+    await tabSameAcct.waitForTimeout(80);
+    // Reload Tab A: PAT must still work and forgotten ELM key must stay absent
+    const tabAReloaded = page.waitForResponse(r => new URL(r.url()).pathname === '/api/member/models' && r.ok());
+    await page.reload();
+    await tabAReloaded;
+    await page.waitForFunction(() => !document.querySelector('#chatInput').disabled);
+    const storedAfterTabBSave = await page.evaluate(() => JSON.parse(localStorage.getItem('tn.mobileWikiPat:member') || 'null'));
+    assert.equal(storedAfterTabBSave?.rememberElmKey, false);
+    assert.equal(storedAfterTabBSave?.elmKey, '');
+    await page.fill('#chatInput', 'Verify PAT works without forgotten ELM key');
+    await page.click('#btnSend');
+    await page.waitForFunction(() => document.querySelectorAll('.msg.assistant').length === 1);
+    assert.equal(chatRequests.at(-1).token, 'synthetic-member-pat-rotated');
+    assert.equal(chatRequests.at(-1).provider, 'local');
+    assert.equal(chatRequests.at(-1).elmKey, '');
+    // Same-account PAT rotation in Tab A cannot be overwritten by an ordinary Settings save in Tab B
+    await page.click('#btnTopSettings');
+    await page.fill('#cfgToken', 'synthetic-member-pat');
+    const rotatedBack = page.waitForResponse(r => new URL(r.url()).pathname === '/api/member/models' && r.ok());
+    await page.click('#btnSaveSettings');
+    await rotatedBack;
+    await tabSameAcct.click('#btnTopSettings');
+    await tabSameAcct.selectOption('#cfgTopK', '12');
+    await tabSameAcct.click('#btnSaveSettings');
+    await tabSameAcct.waitForTimeout(80);
+    const tabAReloadedRot = page.waitForResponse(r => new URL(r.url()).pathname === '/api/member/models' && r.ok());
+    await page.reload();
+    await tabAReloadedRot;
+    await page.waitForFunction(() => !document.querySelector('#chatInput').disabled);
+    await page.fill('#chatInput', 'Verify rotated PAT survives Tab B Settings save');
+    await page.click('#btnSend');
+    await page.waitForFunction(() => document.querySelectorAll('.msg.assistant').length === 1);
+    assert.equal(chatRequests.at(-1).token, 'synthetic-member-pat');
+    await tabSameAcct.close();
+
+    // Re-save ELM key before testing different-account PAT switch cleanup
+    await page.click('#btnTopSettings');
+    await page.selectOption('#cfgProvider', 'elm');
+    await page.fill('#cfgElmKey', 'synthetic-elm-key');
+    await page.check('#cfgRememberElmKey');
+    await page.selectOption('#cfgModelSelect', campusModel);
+    await page.click('#btnSaveSettings');
+    await page.waitForTimeout(80);
+
+    // 2b. Different-account PAT switch after restore clears chat AND clears previous account's ELM key
+    await page.click('#btnTopSettings');
+    await page.fill('#cfgToken', 'synthetic-other-member-pat');
+    const switched = page.waitForResponse(r => new URL(r.url()).pathname === '/api/member/models' && r.ok());
+    await page.click('#btnSaveSettings');
+    await switched;
+    await page.waitForFunction(() => document.querySelector('#settingsSheetOverlay').hidden);
+    assert.equal(await page.getByText('Persisted member answer', { exact: true }).count(), 0);
+    await page.fill('#chatInput', 'Query from account 2');
+    await page.click('#btnSend');
+    await page.waitForFunction(() => document.querySelectorAll('.msg.assistant').length === 1);
+    assert.equal(chatRequests.at(-1).token, 'synthetic-other-member-pat');
+    assert.equal(chatRequests.at(-1).provider, 'local');
+    assert.equal(chatRequests.at(-1).elmKey, '');
+
+    // 3. Cross-tab Clear PAT cannot be undone by a model preference edit in another open tab
+    const tabB = await context.newPage();
+    const tabBLoaded = tabB.waitForResponse(r => new URL(r.url()).pathname === '/api/member/models' && r.ok());
+    await tabB.goto(`${hosted}/thistle-notebook/mobile/`);
+    await tabBLoaded;
+    await tabB.waitForFunction(() => !document.querySelector('#chatInput').disabled);
+    // Open model picker in Tab B before clearing in Tab A
+    await tabB.click('#btnModelPicker');
+    await tabB.waitForSelector('#modelOptionList .model-opt');
+    // Clear PAT in Tab A
+    await page.click('#btnTopSettings');
+    await page.click('.pat-clear-btn');
+    await page.waitForTimeout(100);
+    // Tab B should be invalidated by storage event; selecting a model option must NOT resurrect stored PAT
+    await tabB.locator('#modelOptionList .model-opt').nth(1).click();
+    await tabB.waitForTimeout(100);
+    assert.equal(await tabB.locator('#chatInput').isDisabled(), true);
+    const freshTab = await context.newPage();
+    await freshTab.goto(`${hosted}/thistle-notebook/mobile/`);
+    await freshTab.waitForTimeout(150);
+    assert.equal(await freshTab.locator('#chatInput').isDisabled(), true);
+    await tabB.close();
+    await freshTab.close();
+
+    // 4. Remember ONLY ELM key (not PAT): same-account sign-in keeps it, different-account sign-in discards it,
+    //    and Forget ELM key works even with no active PAT.
+    await page.reload();
+    await page.click('#btnTopSettings');
+    await page.fill('#cfgToken', 'synthetic-member-pat');
+    await page.uncheck('#cfgRememberToken');
+    await page.selectOption('#cfgProvider', 'elm');
+    await page.fill('#cfgElmKey', 'synthetic-elm-key');
+    await page.check('#cfgRememberElmKey');
+    await page.selectOption('#cfgModelSelect', campusModel);
+    const elmOnlyVerified = page.waitForResponse(r => new URL(r.url()).pathname === '/api/member/models' && r.ok());
+    await page.click('#btnSaveSettings');
+    await elmOnlyVerified;
+
+    // Reload: no active PAT, ELM key remembered -> Forget ELM key button is visible even without active PAT
+    await page.reload();
+    await page.waitForTimeout(100);
+    assert.equal(await page.locator('#chatInput').isDisabled(), true);
+    await page.click('#btnTopSettings');
+    assert.equal(await page.locator('#btnForgetElmKey').isVisible(), true);
+    // 4a. Same-account PAT sign-in preserves the remembered ELM key
+    await page.fill('#cfgToken', 'synthetic-member-pat-rotated');
+    const sameAcctReady = page.waitForResponse(r => new URL(r.url()).pathname === '/api/member/models' && r.ok());
+    await page.click('#btnSaveSettings');
+    await sameAcctReady;
+    await page.fill('#chatInput', 'Same account after ELM-only reload');
+    await page.click('#btnSend');
+    await page.waitForFunction(() => document.querySelectorAll('.msg.assistant').length === 1);
+    assert.equal(chatRequests.at(-1).account, 'fixture-member-1');
+    assert.equal(chatRequests.at(-1).provider, 'elm');
+    assert.equal(chatRequests.at(-1).elmKey, 'synthetic-elm-key');
+
+    // 4b. Reload again (still only Account 1's ELM key remembered), then sign in as Account 2 -> Account 1's ELM key is discarded
+    await page.reload();
+    await page.waitForTimeout(100);
+    await page.click('#btnTopSettings');
+    await page.fill('#cfgToken', 'synthetic-other-member-pat');
+    const diffAcctReady = page.waitForResponse(r => new URL(r.url()).pathname === '/api/member/models' && r.ok());
+    await page.click('#btnSaveSettings');
+    await diffAcctReady;
+    await page.fill('#chatInput', 'Different account after ELM-only reload');
+    await page.click('#btnSend');
+    await page.waitForFunction(() => document.querySelectorAll('.msg.assistant').length === 1);
+    assert.equal(chatRequests.at(-1).account, 'fixture-member-2');
+    assert.equal(chatRequests.at(-1).provider, 'local');
+    assert.equal(chatRequests.at(-1).elmKey, '');
+
+    // 4c. Two-tab ELM-only Forget: remember ONLY ELM key, reload two tabs (no active PAT in either),
+    //     open Settings in Tab B, click Forget ELM key in Tab A, then sign into the same account in Tab B
+    //     with ONLY a PAT -> forgotten ELM key must stay absent in memory, storage, and after reload.
+    await page.click('#btnTopSettings');
+    await page.selectOption('#cfgProvider', 'elm');
+    await page.fill('#cfgElmKey', 'synthetic-elm-key');
+    await page.check('#cfgRememberElmKey');
+    await page.selectOption('#cfgModelSelect', campusModel);
+    await page.click('#btnSaveSettings');
+    await page.reload();
+    await page.waitForTimeout(100);
+    const tabElmOnlyB = await context.newPage();
+    await tabElmOnlyB.goto(`${hosted}/thistle-notebook/mobile/`);
+    await tabElmOnlyB.waitForTimeout(100);
+    assert.equal(await page.locator('#chatInput').isDisabled(), true);
+    assert.equal(await tabElmOnlyB.locator('#chatInput').isDisabled(), true);
+    // Open Settings in Tab B first (while ELM key is still remembered)
+    await tabElmOnlyB.click('#btnTopSettings');
+    assert.equal(await tabElmOnlyB.locator('#cfgRememberElmKey').isChecked(), true);
+    assert.equal(await tabElmOnlyB.locator('#btnForgetElmKey').isVisible(), true);
+    // Forget ELM key in Tab A
+    await page.click('#btnTopSettings');
+    assert.equal(await page.locator('#btnForgetElmKey').isVisible(), true);
+    await page.click('#btnForgetElmKey');
+    await page.waitForTimeout(100);
+    assert.equal(await page.locator('#btnForgetElmKey').isVisible(), false);
+    assert.equal(await page.evaluate(() => localStorage.getItem('tn.mobileWikiPat:member')), null);
+    // Tab B must clear its cached ELM key, input, and checkbox live even with no active PAT
+    assert.equal(await tabElmOnlyB.locator('#cfgRememberElmKey').isChecked(), false);
+    assert.equal(await tabElmOnlyB.locator('#cfgElmKey').inputValue(), '');
+    assert.equal(await tabElmOnlyB.locator('#btnForgetElmKey').isVisible(), false);
+    // Sign into the SAME Wiki account in Tab B with ONLY a PAT (unchecked Remember PAT)
+    await tabElmOnlyB.fill('#cfgToken', 'synthetic-other-member-pat');
+    const tabBSignIn = tabElmOnlyB.waitForResponse(r => new URL(r.url()).pathname === '/api/member/models' && r.ok());
+    await tabElmOnlyB.click('#btnSaveSettings');
+    await tabBSignIn;
+    await tabElmOnlyB.fill('#chatInput', 'Chat after two-tab ELM-only forget');
+    await tabElmOnlyB.click('#btnSend');
+    await tabElmOnlyB.waitForFunction(() => document.querySelectorAll('.msg.assistant').length === 1);
+    assert.equal(chatRequests.at(-1).provider, 'local');
+    assert.equal(chatRequests.at(-1).elmKey, '');
+    assert.equal(await tabElmOnlyB.evaluate(() => localStorage.getItem('tn.mobileWikiPat:member')), null);
+    await tabElmOnlyB.close();
+    // Reload Tab A and confirm record stays completely absent
+    await page.reload();
+    await page.waitForTimeout(100);
+    await page.click('#btnTopSettings');
+    assert.equal(await page.locator('#btnForgetElmKey').isVisible(), false);
+    assert.equal(await page.locator('#cfgElmKey').inputValue(), '');
+    assert.equal(await page.evaluate(() => localStorage.getItem('tn.mobileWikiPat:member')), null);
+
+    // 5. Evicting localStorage alone still restores from IndexedDB backup on reload, and 401 revocation wipes storage
+    await page.fill('#cfgToken', 'synthetic-member-pat');
+    await page.check('#cfgRememberToken');
+    const reVerified = page.waitForResponse(r => new URL(r.url()).pathname === '/api/member/models' && r.ok());
+    await page.click('#btnSaveSettings');
+    await reVerified;
+    await page.evaluate(() => localStorage.clear());
+    const afterIdbRestore = page.waitForResponse(r => new URL(r.url()).pathname === '/api/member/models' && r.ok());
+    await page.reload();
+    await afterIdbRestore;
+    await page.waitForFunction(() => !document.querySelector('#chatInput').disabled);
+    revoke = true;
+    await page.reload();
+    await page.locator('#patAlert').waitFor({ state: 'visible' });
+    await page.waitForTimeout(80);
+    revoke = false;
+    await page.reload();
+    await page.waitForTimeout(120);
+    assert.equal(await page.locator('#chatInput').isDisabled(), true);
+    console.log('PASS mobile opt-in remembered PAT + ELM key (cross-tab clear, account binding, rotation, Forget ELM, IDB/401)');
+  } finally {
+    await context.close();
+  }
+}
+
 async function main() {
   const server = spawn(process.env.PAT_PILOT_TEST_PYTHON || 'python3', ['-c', serverCode], { cwd: backend });
   let browser;
@@ -408,6 +745,7 @@ async function main() {
     await checkProductionFrontend(browser, origin, true);
     await checkProductionFrontend(browser, origin, false, false);
     await checkProductionFrontend(browser, origin, true, false);
+    await checkMobileRememberedCredentials(browser, origin);
   } finally {
     clearTimeout(startupTimer);
     await browser?.close();

@@ -5,7 +5,29 @@ import {
   $, $$, h, toast, copyText, maskSecret, IS_COARSE_POINTER, formatRelativeDay, formatTimeShort,
 } from './util.js';
 import { renderMarkdown } from './md.js';
-import { WIKI_MEMBER_PAT, WIKI_PAT_INSTRUCTION, WIKI_PAT_AVAILABLE, WIKI_PAT_REQUESTED, WIKI_STATUS_POLL_MS, exchangeWikiPat, fetchVerifiedPatHealth, patAccountChanged, patRejectionMessage, wikiPatRequest, preparePatFields, wikiApiUrl, wikiPatServer } from './wiki-pat-pilot.js';
+import {
+  WIKI_MEMBER_PAT,
+  WIKI_PAT_AVAILABLE,
+  WIKI_PAT_INSTRUCTION,
+  WIKI_PAT_PERSISTABLE,
+  WIKI_PAT_REQUESTED,
+  WIKI_PAT_STORAGE_KEY,
+  WIKI_STATUS_POLL_MS,
+  clearRememberedPatState,
+  exchangeWikiPat,
+  fetchVerifiedPatHealth,
+  loadPatPrefsSync,
+  loadRememberedPatStateAsync,
+  loadRememberedPatStateSync,
+  patAccountChanged,
+  patRejectionMessage,
+  preparePatFields,
+  savePatPrefs,
+  saveRememberedPatState,
+  wikiApiUrl,
+  wikiPatRequest,
+  wikiPatServer,
+} from './wiki-pat-pilot.js';
 import {
   AUTO_MODEL_VALUE,
   CUSTOM_MODEL_VALUE,
@@ -71,11 +93,34 @@ const STARTER_PROMPTS = [
 document.title = `${APP_NAME} v${APP_VERSION} (Beta)`;
 
 // ---- App State ----
+const initialRememberedPat = WIKI_PAT_PERSISTABLE ? loadRememberedPatStateSync() : null;
+const initialPatPrefs = initialRememberedPat ? loadPatPrefsSync() : null;
 let cfg = WIKI_PAT_REQUESTED
-  ? { ...loadConfig(null, null), serverUrl: wikiPatServer, topK: 5 }
+  ? {
+    ...loadConfig(null, null),
+    serverUrl: wikiPatServer,
+    topK: initialPatPrefs?.topK ?? 5,
+    ...(initialRememberedPat ? {
+      token: initialRememberedPat.token,
+      elmKey: initialRememberedPat.elmKey,
+      rememberToken: initialRememberedPat.rememberToken,
+      rememberElmKey: initialRememberedPat.rememberElmKey,
+      provider: initialPatPrefs?.provider || (initialRememberedPat.elmKey ? 'elm' : 'local'),
+      model: initialPatPrefs?.model || '',
+    } : {}),
+  }
   : loadConfig();
 let store = WIKI_PAT_REQUESTED ? loadSessions(null) : loadSessions();
-const saveConfig = value => { if (!WIKI_PAT_REQUESTED) storeConfig(value); };
+// Separate preference writes from credential writes: model/topK updates never rewrite PAT or ELM secrets.
+const saveConfig = value => {
+  if (WIKI_PAT_REQUESTED) {
+    if (WIKI_PAT_PERSISTABLE && (value.rememberToken || value.rememberElmKey)) {
+      savePatPrefs({ provider: value.provider, model: value.model, topK: value.topK });
+    }
+    return;
+  }
+  storeConfig(value);
+};
 const saveSessions = value => { if (!WIKI_PAT_REQUESTED) storeSessions(value); };
 let elmModels = [];
 let serverModels = {
@@ -94,7 +139,9 @@ let searchFilter = '';
 let userNearBottom = true;
 let patUi = null;
 let patEpoch = 0;
-let patAccount = '';
+let patAccount = initialRememberedPat?.account || '';
+let rememberedElmAccount = initialRememberedPat?.rememberElmKey ? (initialRememberedPat.account || '') : '';
+let persistedCredVersion = initialRememberedPat?.version || '';
 
 // ---- DOM References ----
 const appShell = $('#appShell');
@@ -147,6 +194,9 @@ const cfgElmKey = $('#cfgElmKey');
 const elmKeyHint = $('#elmKeyHint');
 const cfgRememberElmKey = $('#cfgRememberElmKey');
 const elmKeyField = $('#elmKeyField');
+const elmStatusRow = $('#elmStatusRow');
+const elmStatusText = $('#elmStatusText');
+const btnForgetElmKey = $('#btnForgetElmKey');
 const cfgModelSelect = $('#cfgModelSelect');
 const cfgModelHint = $('#cfgModelHint');
 const cfgCustomModel = $('#cfgCustomModel');
@@ -154,12 +204,25 @@ const cfgTopK = $('#cfgTopK');
 const cfgOnCampusOnly = $('#cfgOnCampusOnly');
 const settingsDiag = $('#settingsDiag');
 
-// ---- Theme ----
+// ---- Theme & Standalone PWA Detection ----
+function isIosStandalonePwa() {
+  const navStandalone = window.navigator?.standalone === true;
+  const mqStandalone = window.matchMedia?.('(display-mode: standalone)').matches === true;
+  const ua = navigator.userAgent || '';
+  const isIos = /iPhone|iPad|iPod/i.test(ua)
+    || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  return navStandalone || (mqStandalone && isIos);
+}
+
+function initStandaloneMode() {
+  document.documentElement.classList.toggle('ios-standalone', isIosStandalonePwa());
+}
+
 function applyTheme(theme) {
   const t = theme === 'light' ? 'light' : 'dark';
   document.documentElement.dataset.theme = t;
   const meta = $('#themeColorMeta');
-  if (meta) meta.setAttribute('content', t === 'light' ? '#ffffff' : '#0f172a');
+  if (meta) meta.setAttribute('content', t === 'light' ? '#ffffff' : '#1e293b');
   btnTheme.textContent = t === 'dark' ? '🌙 Dark' : '☀️ Light';
   try { localStorage.setItem(THEME_KEY, t); } catch { /* ignore */ }
 }
@@ -170,14 +233,39 @@ function initTheme() {
   applyTheme(saved || 'dark');
 }
 
-// ---- Viewport Height Sync (iOS Keyboard Smooth Resize) ----
+// ---- Viewport Height & Offset Sync (iOS Keyboard Smooth Resize) ----
+let viewportSyncTimers = [];
+
 function syncViewportHeight() {
   const vv = window.visualViewport;
   const height = vv ? Math.round(vv.height) : window.innerHeight;
+  const offsetTop = vv ? Math.max(0, Math.round(vv.offsetTop)) : 0;
+  const keyboardOpen = !!vv && (window.innerHeight - vv.height > 120);
   document.documentElement.style.setProperty('--app-height', `${height}px`);
+  document.documentElement.style.setProperty('--app-offset-top', `${offsetTop}px`);
+  document.documentElement.classList.toggle('keyboard-open', keyboardOpen);
+  if (window.scrollY !== 0) {
+    window.scrollTo(0, 0);
+  }
   syncSidebarInert();
-  if (userNearBottom) {
+  const hasMessages = activeSession().messages.length > 0;
+  if (hasMessages && userNearBottom) {
     requestAnimationFrame(() => scrollToBottom(false));
+  } else if (!hasMessages) {
+    chatMessagesEl.scrollTop = 0;
+  }
+}
+
+function scheduleViewportResync(delays = [0, 80, 240, 400]) {
+  for (const id of viewportSyncTimers) clearTimeout(id);
+  viewportSyncTimers = delays.map(ms => setTimeout(syncViewportHeight, ms));
+}
+
+function focusComposerSafely() {
+  try {
+    chatInputEl.focus({ preventScroll: true });
+  } catch {
+    chatInputEl.focus();
   }
 }
 
@@ -186,7 +274,7 @@ function initViewportSync() {
   window.visualViewport?.addEventListener('resize', syncViewportHeight);
   window.visualViewport?.addEventListener('scroll', syncViewportHeight);
   window.addEventListener('resize', syncViewportHeight);
-  window.addEventListener('orientationchange', () => setTimeout(syncViewportHeight, 120));
+  window.addEventListener('orientationchange', () => scheduleViewportResync([60, 180, 360]));
 }
 
 // ---- Helpers ----
@@ -352,7 +440,7 @@ async function refreshServerModels(url, headers, reqId) {
     const res = await fetch(wikiApiUrl(url, 'models'), { method: 'GET', headers, ...(WIKI_PAT_REQUESTED && { redirect: 'error', cache: 'no-store' }) });
     if (reqId !== healthRequest) return;
     if (WIKI_PAT_REQUESTED && (res.status === 401 || res.status === 403)) {
-      expirePatSession(patRejectionMessage(res.status));
+      expirePatSession(patRejectionMessage(res.status), { clearStored: true });
     }
     if (!res.ok) return;
     const data = await res.json();
@@ -414,14 +502,15 @@ async function checkHealth(quiet = false, poll = false, verifiedHealth = null) {
   if (!poll) setConnectionStatus('Checking…', norm.url, '');
 
   const t0 = performance.now();
+  const checkedToken = cfg.token;
   try {
-    const headers = { Authorization: `Bearer ${cfg.token}` };
+    const headers = { Authorization: `Bearer ${checkedToken}` };
     const res = verifiedHealth ? null : await fetch(wikiApiUrl(norm.url, 'health'), { method: 'GET', headers, ...(WIKI_PAT_REQUESTED && { redirect: 'error', cache: 'no-store' }) });
     if (reqId !== healthRequest) return { ok: false, superseded: true, message: 'Superseded' };
     if (res && !res.ok) {
       if (WIKI_PAT_REQUESTED && (res.status === 401 || res.status === 403)) {
         const message = patRejectionMessage(res.status);
-        expirePatSession(message);
+        expirePatSession(message, { clearStored: true });
         return { ok: false, message };
       }
       const label = res.status === 401 ? 'Unauthorised' : `HTTP ${res.status}`;
@@ -433,7 +522,27 @@ async function checkHealth(quiet = false, poll = false, verifiedHealth = null) {
       return { ok: false, message: msg };
     }
     const data = verifiedHealth ?? await res.json();
-    if (reqId !== healthRequest) return { ok: false, superseded: true, message: 'Superseded' };
+    if (reqId !== healthRequest || cfg.token !== checkedToken) return { ok: false, superseded: true, message: 'Superseded' };
+    if (WIKI_PAT_REQUESTED && typeof data?.pat_account === 'string' && data.pat_account.trim()) {
+      const verifiedAccount = data.pat_account.trim();
+      patAccount = verifiedAccount;
+      if (cfg.rememberElmKey) rememberedElmAccount = verifiedAccount;
+      if (WIKI_PAT_PERSISTABLE && (cfg.rememberToken || cfg.rememberElmKey)) {
+        const storedNow = loadRememberedPatStateSync();
+        if (storedNow && storedNow.version === persistedCredVersion && storedNow.account !== verifiedAccount) {
+          saveRememberedPatState(
+            { ...cfg, account: verifiedAccount },
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            { expectedVersion: persistedCredVersion },
+          ).then(res => {
+            if (res?.ok && res.record) persistedCredVersion = res.record.version || '';
+          });
+        }
+      }
+    }
     syncAlert.hidden = data?.wiki_sync_login_required !== true;
 
     const latencyMs = Math.round(performance.now() - t0);
@@ -560,7 +669,14 @@ function startNewChat() {
   const cur = activeSession();
   if (!cur.messages.length) {
     closeMobileSidebar();
-    chatInputEl.focus();
+    chatMessagesEl.scrollTop = 0;
+    if (window.scrollY !== 0) window.scrollTo(0, 0);
+    if (IS_COARSE_POINTER()) {
+      if (document.activeElement === chatInputEl) chatInputEl.blur();
+    } else {
+      focusComposerSafely();
+    }
+    scheduleViewportResync([0, 120]);
     return;
   }
   const fresh = createEmptySession();
@@ -570,7 +686,14 @@ function startNewChat() {
   renderChatList();
   renderActiveSession();
   closeMobileSidebar();
-  chatInputEl.focus();
+  chatMessagesEl.scrollTop = 0;
+  if (window.scrollY !== 0) window.scrollTo(0, 0);
+  if (IS_COARSE_POINTER()) {
+    if (document.activeElement === chatInputEl) chatInputEl.blur();
+  } else {
+    focusComposerSafely();
+  }
+  scheduleViewportResync([0, 120]);
 }
 
 // ---- Message Rendering ----
@@ -598,8 +721,9 @@ function renderEmptyState() {
       onclick: () => {
         chatInputEl.value = item.draft;
         autoResizeInput();
-        chatInputEl.focus();
+        focusComposerSafely();
         chatInputEl.setSelectionRange(item.draft.length, item.draft.length);
+        scheduleViewportResync([0, 80, 240, 400]);
       },
     },
       h('span', { class: 'starter-emoji', 'aria-hidden': 'true' }, item.emoji),
@@ -1070,7 +1194,7 @@ async function sendQuery(rawQuery) {
 
     if (!res.ok) {
       if (WIKI_PAT_REQUESTED && check.token === cfg.token && (res.status === 401 || res.status === 403)) {
-        expirePatSession(patRejectionMessage(res.status));
+        expirePatSession(patRejectionMessage(res.status), { clearStored: true });
       }
       let detail = `HTTP ${res.status}`;
       try {
@@ -1281,7 +1405,131 @@ function updateElmKeyHint() {
 function syncSettingsProviderUi() {
   const isElm = cfgProvider.value === 'elm';
   elmKeyField.hidden = !isElm;
+  if (elmStatusRow) {
+    const hasRememberedElm = WIKI_MEMBER_PAT && !!cfg.rememberElmKey && !!cfg.elmKey;
+    elmStatusRow.hidden = !hasRememberedElm;
+    if (elmStatusText && hasRememberedElm) {
+      elmStatusText.textContent = cfg.token
+        ? 'ELM API key remembered on this device for this wiki account.'
+        : 'ELM API key remembered on this device (bound to your last verified wiki account).';
+    }
+  }
   if (isElm) updateElmKeyHint();
+}
+
+function reconcileStoredCredentials({ notifyIfInvalidated = false } = {}) {
+  if (!WIKI_PAT_PERSISTABLE) return { changed: false, invalidated: false };
+  const next = loadRememberedPatStateSync();
+  const nextVersion = next?.version || '';
+  if (nextVersion === persistedCredVersion) return { changed: false, invalidated: false };
+
+  // Record was cleared in another tab
+  if (!next) {
+    persistedCredVersion = '';
+    if (cfg.rememberToken || cfg.rememberElmKey || cfg.token || cfg.elmKey) {
+      expirePatSession(
+        notifyIfInvalidated ? 'Saved credentials were cleared in another tab.' : '',
+        { clearStored: false, clearMemorySecrets: true },
+      );
+      if (!activeSession().messages.length) renderEmptyState();
+      return { changed: true, invalidated: true };
+    }
+    return { changed: true, invalidated: false };
+  }
+
+  // Account switched in another tab
+  if (patAccount && next.account && next.account !== patAccount) {
+    persistedCredVersion = '';
+    expirePatSession(
+      notifyIfInvalidated ? 'Wiki account changed in another tab. Verify or reload to switch.' : '',
+      { clearStored: false, clearMemorySecrets: true },
+    );
+    if (!activeSession().messages.length) renderEmptyState();
+    return { changed: true, invalidated: true };
+  }
+
+  // Same-account credential update (e.g., Forget ELM key, uncheck Remember, or same-account PAT rotation)
+  persistedCredVersion = nextVersion;
+  if (next.account) patAccount = next.account;
+
+  if (next.rememberToken && next.token) {
+    if (cfg.rememberToken || !cfg.token) {
+      cfg.token = next.token;
+      cfg.rememberToken = true;
+    }
+  } else if (cfg.rememberToken) {
+    cfg.rememberToken = false;
+  }
+
+  if (WIKI_MEMBER_PAT) {
+    if (!next.rememberElmKey || !next.elmKey) {
+      if (cfg.rememberElmKey) {
+        cfg.elmKey = '';
+        cfg.rememberElmKey = false;
+        rememberedElmAccount = '';
+        elmModels = [];
+        cfgElmKey.value = '';
+        cfgRememberElmKey.checked = false;
+        if (cfg.provider === 'elm') {
+          cfg.provider = 'local';
+          cfg.model = '';
+        }
+        if (cfgProvider.value === 'elm') cfgProvider.value = 'local';
+      }
+    } else if (cfg.rememberElmKey || !cfg.elmKey) {
+      cfg.elmKey = next.elmKey;
+      cfg.rememberElmKey = true;
+      rememberedElmAccount = next.account || patAccount;
+      cfgElmKey.value = next.elmKey;
+      cfgRememberElmKey.checked = true;
+    }
+  }
+
+  patUi?.update(!!cfg.token, { remembered: !!cfg.rememberToken });
+  syncSettingsProviderUi();
+  if (!settingsSheetOverlay.hidden) {
+    cfgRememberToken.checked = !!cfg.rememberToken;
+    cfgRememberElmKey.checked = !!cfg.rememberElmKey;
+    renderSettingsModelSelect();
+  }
+  renderModelPillAndHint();
+  syncSendButton();
+  return { changed: true, invalidated: false };
+}
+
+async function forgetRememberedElmKey() {
+  reconcileStoredCredentials();
+  cfg = {
+    ...cfg,
+    elmKey: '',
+    rememberElmKey: false,
+    ...(cfg.provider === 'elm' ? { provider: 'local', model: '' } : {}),
+  };
+  rememberedElmAccount = '';
+  elmModels = [];
+  cfgElmKey.value = '';
+  cfgRememberElmKey.checked = false;
+  if (cfgProvider.value === 'elm') cfgProvider.value = 'local';
+  if (!cfg.rememberToken) {
+    if (!cfg.token) patAccount = '';
+    persistedCredVersion = '';
+    if (WIKI_PAT_PERSISTABLE) await clearRememberedPatState();
+  } else if (WIKI_PAT_PERSISTABLE) {
+    const res = await saveRememberedPatState(
+      { ...cfg, account: patAccount },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { expectedVersion: persistedCredVersion },
+    );
+    if (res?.ok) persistedCredVersion = res.record?.version || '';
+  }
+  syncSettingsProviderUi();
+  renderSettingsModelSelect();
+  renderModelPillAndHint();
+  showSettingsDiag('Saved ELM API key forgotten from this device.');
+  toast('Saved ELM API key forgotten');
 }
 
 function resetSecretInputs() {
@@ -1294,6 +1542,7 @@ function resetSecretInputs() {
 
 function openSettingsSheet() {
   closeMobileSidebar();
+  if (WIKI_PAT_PERSISTABLE) reconcileStoredCredentials();
   resetSecretInputs();
   cfgUrl.value = cfg.serverUrl;
   cfgToken.value = WIKI_PAT_REQUESTED ? '' : cfg.token;
@@ -1303,7 +1552,7 @@ function openSettingsSheet() {
   cfgRememberElmKey.checked = !!cfg.rememberElmKey;
   if (cfgTopK) cfgTopK.value = String(normalizeTopK(cfg.topK));
   cfgOnCampusOnly.checked = !!cfg.onCampusOnly;
-  patUi?.update(!!cfg.token);
+  patUi?.update(!!cfg.token, { remembered: !!cfg.rememberToken });
   syncSettingsProviderUi();
   renderSettingsModelSelect();
   showSettingsDiag('');
@@ -1326,19 +1575,42 @@ function resetPatChats() {
   renderActiveSession();
 }
 
-function expirePatSession(message = '') {
+function expirePatSession(message = '', { clearStored = false, clearMemorySecrets = false } = {}) {
   patEpoch += 1;
   healthRequest += 1;
   clearTimeout(healthTimer);
-  if (cfg.token) resetPatChats();
+  const hadToken = !!cfg.token;
+  const wipeSecrets = hadToken || clearStored || clearMemorySecrets;
+  if (hadToken) resetPatChats();
   cfg.token = '';
-  patAccount = '';
-  if (WIKI_MEMBER_PAT) {
+  if (wipeSecrets) {
+    cfg.rememberToken = false;
+    cfgRememberToken.checked = false;
+    patAccount = '';
+  }
+  if (WIKI_MEMBER_PAT && wipeSecrets) {
     cfg.elmKey = '';
+    cfg.rememberElmKey = false;
+    rememberedElmAccount = '';
     cfgElmKey.value = '';
+    cfgRememberElmKey.checked = false;
     elmModels = [];
+    if (cfg.provider === 'elm') {
+      cfg.provider = 'local';
+      cfg.model = '';
+    }
+    if (cfgProvider.value === 'elm') cfgProvider.value = 'local';
+  }
+  if (clearStored && WIKI_PAT_PERSISTABLE) {
+    persistedCredVersion = '';
+    clearRememberedPatState();
   }
   patUi?.update(false);
+  syncSettingsProviderUi();
+  if (wipeSecrets && !settingsSheetOverlay.hidden) {
+    renderSettingsModelSelect();
+  }
+  renderModelPillAndHint();
   if (WIKI_PAT_AVAILABLE) btnSaveSettings.disabled = false;
   patAlert.hidden = !message;
   patAlert.textContent = message;
@@ -1349,12 +1621,17 @@ function expirePatSession(message = '') {
 
 async function handlePatSettings() {
   if (!WIKI_PAT_AVAILABLE) return;
+  if (WIKI_PAT_PERSISTABLE && !cfg.token && persistedCredVersion) {
+    reconcileStoredCredentials({ notifyIfInvalidated: true });
+  }
   const chosenModel = cfgModelSelect.value !== CUSTOM_MODEL_VALUE
     ? cfgModelSelect.value
     : cfgCustomModel.value.trim();
   const chosenTopK = normalizeTopK(cfgTopK?.value, cfg.topK || 5);
   const provider = WIKI_MEMBER_PAT && cfgProvider.value === 'elm' ? 'elm' : 'local';
   const elmKey = WIKI_MEMBER_PAT ? cfgElmKey.value.trim() : '';
+  const rememberToken = WIKI_PAT_PERSISTABLE && !!cfgRememberToken.checked;
+  const rememberElmKey = WIKI_MEMBER_PAT && !!cfgRememberElmKey.checked;
   const pat = cfgToken.value.trim();
   if (elmKey && (elmKey === pat || elmKey === cfg.token)) {
     showSettingsDiag('Use a separate University ELM API key.', 'err');
@@ -1369,16 +1646,60 @@ async function handlePatSettings() {
   }
   cfgToken.value = '';
   // If a verified PAT is already active and the token field was left blank, update model/topK
-  // preferences without wiping the active session.
+  // and remember preferences without wiping the active session.
   if (!pat && cfg.token) {
-    cfg = { ...cfg, provider, elmKey, model: chosenModel, topK: chosenTopK };
+    // Guard against stale tabs: if credentials were cleared, rotated, or had ELM forgotten in
+    // another tab since this tab loaded/saved, reconcile instead of overwriting newer state.
+    if (WIKI_PAT_PERSISTABLE && (cfg.rememberToken || cfg.rememberElmKey || persistedCredVersion)) {
+      const { changed, invalidated } = reconcileStoredCredentials({ notifyIfInvalidated: true });
+      if (invalidated) {
+        showSettingsDiag('Saved credentials changed in another tab. Paste a PAT to reconnect.', 'err');
+        return;
+      }
+      if (changed) {
+        showSettingsDiag('Saved credentials were updated in another tab. Settings refreshed — review and save again.');
+        return;
+      }
+    }
+    const nextCfg = {
+      ...cfg,
+      provider,
+      elmKey,
+      model: chosenModel,
+      topK: chosenTopK,
+      rememberToken,
+      rememberElmKey,
+    };
+    if (WIKI_PAT_PERSISTABLE) {
+      const saveRes = await saveRememberedPatState(
+        { ...nextCfg, account: patAccount },
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        { expectedVersion: persistedCredVersion },
+      );
+      if (saveRes?.stale) {
+        reconcileStoredCredentials({ notifyIfInvalidated: true });
+        showSettingsDiag('Saved credentials were updated in another tab. Settings refreshed — review and save again.');
+        return;
+      }
+      persistedCredVersion = saveRes?.record?.version || '';
+    }
+    cfg = nextCfg;
+    rememberedElmAccount = rememberElmKey && elmKey ? patAccount : '';
+    patUi?.update(true, { remembered: !!cfg.rememberToken });
+    syncSettingsProviderUi();
     refreshElmModelsIfNeeded();
     renderModelPillAndHint();
     closeSettingsSheet();
-    toast('Settings updated');
+    toast(cfg.rememberToken || cfg.rememberElmKey ? 'Settings saved on this device' : 'Settings updated');
     return;
   }
   const prevToken = cfg.token;
+  const prevAccount = patAccount;
+  const prevElmKey = cfg.elmKey;
+  const prevElmAccount = rememberedElmAccount || prevAccount;
   const hadActiveToken = !!prevToken;
   if (!hadActiveToken) expirePatSession();
   const opEpoch = ++patEpoch;
@@ -1389,22 +1710,50 @@ async function handlePatSettings() {
     if (opEpoch !== patEpoch) return;
     const health = await fetchVerifiedPatHealth(verifiedToken);
     if (opEpoch !== patEpoch) return;
-    const changedAccount = patAccountChanged(patAccount, health.pat_account, prevToken, verifiedToken);
+    const nextAccount = typeof health.pat_account === 'string' ? health.pat_account.trim() : '';
+    const changedAccount = hadActiveToken && patAccountChanged(prevAccount, nextAccount, prevToken, verifiedToken);
     if (changedAccount) resetPatChats();
-    const reusePreviousKey = hadActiveToken && changedAccount && elmKey === cfg.elmKey && !!elmKey;
-    patAccount = health.pat_account || '';
+    // Prevent a previously loaded/remembered ELM key from crossing Wiki accounts, including when
+    // only the ELM key was remembered and no prior PAT was active after reload.
+    const samePreFilledElm = !!prevElmKey && !!elmKey && elmKey === prevElmKey;
+    const elmAccountMismatch = samePreFilledElm && (
+      changedAccount
+      || !prevElmAccount
+      || !nextAccount
+      || prevElmAccount !== nextAccount
+    );
+    const nextRememberElmKey = elmAccountMismatch ? false : rememberElmKey;
+    patAccount = nextAccount;
+    rememberedElmAccount = nextRememberElmKey && elmKey ? nextAccount : '';
     cfg = {
-      ...cfg, token: verifiedToken, topK: chosenTopK,
-      ...(reusePreviousKey ? { provider: 'local', elmKey: '', model: '' } : { provider, elmKey, model: chosenModel }),
+      ...cfg,
+      token: verifiedToken,
+      topK: chosenTopK,
+      rememberToken,
+      rememberElmKey: nextRememberElmKey,
+      ...(elmAccountMismatch ? { provider: 'local', elmKey: '', model: '' } : { provider, elmKey, model: chosenModel }),
     };
+    if (elmAccountMismatch) {
+      elmModels = [];
+      cfgElmKey.value = '';
+    }
+    if (WIKI_PAT_PERSISTABLE) {
+      const saved = await saveRememberedPatState({ ...cfg, account: patAccount });
+      persistedCredVersion = saved?.version || '';
+    }
     patAlert.hidden = true;
     patAlert.textContent = '';
-    patUi?.update(true);
+    patUi?.update(true, { remembered: !!cfg.rememberToken });
+    syncSettingsProviderUi();
     syncSendButton();
     renderModelPillAndHint();
     if (!activeSession().messages.length) renderEmptyState();
     closeSettingsSheet();
-    toast(hadActiveToken ? 'Wiki PAT replaced and verified' : 'Wiki PAT verified');
+    toast(
+      elmAccountMismatch
+        ? 'Wiki PAT verified for a different account — previous ELM key was cleared'
+        : (hadActiveToken ? 'Wiki PAT replaced and verified' : (cfg.rememberToken ? 'Wiki PAT verified & saved on this device' : 'Wiki PAT verified')),
+    );
     await checkHealth(true, false, health);
   } catch (err) {
     if (opEpoch !== patEpoch) return;
@@ -1412,7 +1761,7 @@ async function handlePatSettings() {
       checkHealth(true);
       showSettingsDiag(`Replacement PAT failed: ${err.message} Previous PAT is still active.`, 'err');
     } else {
-      expirePatSession(err.message);
+      expirePatSession(err.message, { clearStored: false });
       showSettingsDiag(err.message, 'err');
     }
   } finally {
@@ -1544,6 +1893,8 @@ function wireEvents() {
   btnScrollBottom.addEventListener('click', () => scrollToBottom(true));
 
   chatInputEl.addEventListener('input', autoResizeInput);
+  chatInputEl.addEventListener('focus', () => scheduleViewportResync([0, 80, 240, 400]));
+  chatInputEl.addEventListener('blur', () => scheduleViewportResync([60, 260]));
   chatInputEl.addEventListener('keydown', e => {
     if (e.isComposing) return;
     if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
@@ -1594,6 +1945,14 @@ function wireEvents() {
   });
 
   btnSaveSettings.addEventListener('click', handleSaveSettings);
+  btnForgetElmKey?.addEventListener('click', forgetRememberedElmKey);
+
+  if (WIKI_PAT_PERSISTABLE) {
+    window.addEventListener('storage', e => {
+      if (e.key !== null && e.key !== WIKI_PAT_STORAGE_KEY) return;
+      reconcileStoredCredentials({ notifyIfInvalidated: true });
+    });
+  }
 
   btnClearAllChats.addEventListener('click', () => {
     if (inFlight) { toast('Wait for the current answer to finish', true); return; }
@@ -1632,21 +1991,51 @@ function registerServiceWorker() {
 }
 
 // ---- Init ----
+async function restoreRememberedPatBackup() {
+  if (!WIKI_PAT_PERSISTABLE || cfg.token || cfg.elmKey) return;
+  const bootEpoch = patEpoch;
+  const backup = await loadRememberedPatStateAsync();
+  if (!backup || patEpoch !== bootEpoch || cfg.token || cfg.elmKey) return;
+  const prefs = loadPatPrefsSync();
+  patAccount = backup.account || '';
+  rememberedElmAccount = backup.rememberElmKey ? (backup.account || '') : '';
+  persistedCredVersion = backup.version || '';
+  cfg = {
+    ...cfg,
+    token: backup.token,
+    elmKey: backup.elmKey,
+    rememberToken: backup.rememberToken,
+    rememberElmKey: backup.rememberElmKey,
+    provider: prefs?.provider || (backup.elmKey ? 'elm' : 'local'),
+    model: prefs?.model || '',
+    topK: prefs?.topK ?? cfg.topK,
+  };
+  patUi?.update(!!cfg.token, { remembered: !!cfg.rememberToken });
+  syncSettingsProviderUi();
+  renderModelPillAndHint();
+  if (!activeSession().messages.length) renderEmptyState();
+  syncSendButton();
+  if (cfg.token) checkHealth(true);
+}
+
 function init() {
   $('#appVersion').textContent = `v${APP_VERSION}`;
+  initStandaloneMode();
   initTheme();
   initViewportSync();
   if (WIKI_PAT_REQUESTED) {
     patUi = preparePatFields(cfgToken, cfgRememberToken, cfgProvider, btnSaveSettings, {
+      allowRemember: WIKI_PAT_PERSISTABLE,
       onClear: () => {
-        expirePatSession();
+        expirePatSession('', { clearStored: true });
         if (!activeSession().messages.length) renderEmptyState();
-        showSettingsDiag('Wiki PAT cleared from memory. Paste a PAT to reconnect.');
-        toast('Wiki PAT cleared from memory');
+        showSettingsDiag('Wiki PAT cleared from this device. Paste a PAT to reconnect.');
+        toast('Wiki PAT cleared');
       },
     });
+    patUi?.update(!!cfg.token, { remembered: !!cfg.rememberToken });
     cfgUrl.readOnly = true;
-    cfgRememberElmKey.closest('label').hidden = true;
+    cfgRememberElmKey.closest('label').hidden = !WIKI_MEMBER_PAT;
     cfgUrl.parentElement.querySelector('.preset-row').hidden = true;
   }
   wireEvents();
@@ -1656,7 +2045,13 @@ function init() {
   renderChatList();
   renderActiveSession();
   syncSendButton();
-  checkHealth(true);
+  if (WIKI_PAT_PERSISTABLE && !cfg.token) {
+    restoreRememberedPatBackup().then(() => {
+      if (!cfg.token) checkHealth(true);
+    });
+  } else {
+    checkHealth(true);
+  }
   if (!WIKI_PAT_REQUESTED || WIKI_MEMBER_PAT) registerServiceWorker();
 }
 
