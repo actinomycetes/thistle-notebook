@@ -388,6 +388,15 @@ async function checkMobileRememberedCredentials(browser, origin) {
   const context = await browser.newContext({ ...devices['iPhone 13'], serviceWorkers: 'block' });
   try {
     let revoke = false;
+    const heldHealth = new Map();
+    function holdHealth(token, status) {
+      let arrived;
+      let release;
+      const entered = new Promise(resolve => { arrived = resolve; });
+      const resumed = new Promise(resolve => { release = resolve; });
+      heldHealth.set(token, { arrived, resumed, status });
+      return { entered, release };
+    }
     const validPats = new Map([
       ['synthetic-member-pat', 'fixture-member-1'],
       ['synthetic-member-pat-rotated', 'fixture-member-1'],
@@ -424,6 +433,15 @@ async function checkMobileRememberedCredentials(browser, origin) {
         return route.fulfill({ status: 401, headers, json: { detail: 'Invalid PAT' } });
       }
       if (endpoint === '/api/member/health') {
+        const hold = heldHealth.get(token);
+        if (hold) {
+          heldHealth.delete(token);
+          hold.arrived();
+          await hold.resumed;
+          if (hold.status !== 200) {
+            return route.fulfill({ status: hold.status, headers, json: { detail: 'Invalid PAT' } });
+          }
+        }
         return route.fulfill({
           headers,
           json: {
@@ -712,6 +730,35 @@ async function checkMobileRememberedCredentials(browser, origin) {
     await page.reload();
     await page.waitForTimeout(120);
     assert.equal(await page.locator('#chatInput').isDisabled(), true);
+    // A delayed startup rejection of the old saved token must not cancel an independently valid replacement.
+    await page.click('#btnTopSettings');
+    await page.fill('#cfgToken', 'synthetic-member-pat');
+    await page.check('#cfgRememberToken');
+    const savedAgain = page.waitForResponse(r => new URL(r.url()).pathname === '/api/member/models' && r.ok());
+    await page.click('#btnSaveSettings');
+    await savedAgain;
+    const startup = holdHealth('synthetic-member-pat', 401);
+    await page.reload();
+    await startup.entered;
+    await page.click('#btnTopSettings');
+    await page.fill('#cfgToken', 'synthetic-member-pat-rotated');
+    const replacement = holdHealth('synthetic-member-pat-rotated', 200);
+    await page.click('#btnSaveSettings');
+    await replacement.entered;
+    startup.release();
+    await page.locator('#patAlert').waitFor({ state: 'visible' });
+    await page.waitForFunction(() => document.querySelector('#chatInput').disabled);
+    const recovered = page.waitForResponse(r => new URL(r.url()).pathname === '/api/member/models' && r.ok()
+      && r.request().headers().authorization === 'Bearer synthetic-member-pat-rotated');
+    replacement.release();
+    await recovered;
+    await page.waitForFunction(() => !document.querySelector('#chatInput').disabled);
+    const recoveredRecord = await page.evaluate(() => JSON.parse(localStorage.getItem('tn.mobileWikiPat:member')));
+    assert.equal(recoveredRecord?.token, 'synthetic-member-pat-rotated');
+    await page.fill('#chatInput', 'Search after recovering from the rejected saved PAT');
+    await page.click('#btnSend');
+    await page.getByText('Persisted member answer', { exact: true }).waitFor();
+    assert.equal(chatRequests.at(-1).token, 'synthetic-member-pat-rotated');
     console.log('PASS mobile opt-in remembered PAT + ELM key (cross-tab clear, account binding, rotation, Forget ELM, IDB/401)');
   } finally {
     await context.close();

@@ -76,7 +76,14 @@ function openPatIdb(idb = globalThis.indexedDB) {
   });
 }
 
-async function idbWritePat(key, value, idb = globalThis.indexedDB) {
+let pendingPatIdbWrite = Promise.resolve();
+
+function idbWritePat(key, value, idb = globalThis.indexedDB) {
+  pendingPatIdbWrite = pendingPatIdbWrite.then(() => writePatToIdb(key, value, idb));
+  return pendingPatIdbWrite;
+}
+
+async function writePatToIdb(key, value, idb) {
   const db = await openPatIdb(idb);
   if (!db) return;
   await new Promise(resolve => {
@@ -146,11 +153,15 @@ export async function loadRememberedPatStateAsync(
   local = globalThis.localStorage,
   idb = globalThis.indexedDB,
   key = WIKI_PAT_STORAGE_KEY,
+  shouldRestore = () => true,
 ) {
   if (!WIKI_PAT_PERSISTABLE) return null;
   const fromLocal = loadRememberedPatStateSync(local, key);
   if (fromLocal) return fromLocal;
   const fromIdb = sanitizeRememberedPatPayload(await idbReadPat(key, idb));
+  if (!shouldRestore()) return null;
+  const current = loadRememberedPatStateSync(local, key);
+  if (current) return current;
   if (fromIdb && local) {
     try { local.setItem(key, JSON.stringify(fromIdb)); } catch { /* ignore */ }
   }
