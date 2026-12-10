@@ -76,14 +76,31 @@ function openPatIdb(idb = globalThis.indexedDB) {
   });
 }
 
-async function idbWritePat(key, value, idb = globalThis.indexedDB) {
+let pendingPatIdbWrite = Promise.resolve();
+
+function idbWritePat(key, value, idb = globalThis.indexedDB, match) {
+  pendingPatIdbWrite = pendingPatIdbWrite.then(() => writePatToIdb(key, value, idb, match));
+  return pendingPatIdbWrite;
+}
+
+async function writePatToIdb(key, value, idb, match) {
   const db = await openPatIdb(idb);
   if (!db) return;
   await new Promise(resolve => {
     try {
       const tx = db.transaction(PAT_IDB_STORE, 'readwrite');
-      if (value == null) tx.objectStore(PAT_IDB_STORE).delete(key);
-      else tx.objectStore(PAT_IDB_STORE).put(value, key);
+      const records = tx.objectStore(PAT_IDB_STORE);
+      if (value != null) {
+        records.put(value, key);
+      } else if (!match) {
+        records.delete(key);
+      } else {
+        const request = records.get(key);
+        request.onsuccess = () => {
+          const current = sanitizeRememberedPatPayload(request.result);
+          if (current && match(current)) records.delete(key);
+        };
+      }
       tx.oncomplete = () => { db.close(); resolve(); };
       tx.onerror = () => { db.close(); resolve(); };
       tx.onabort = () => { db.close(); resolve(); };
@@ -146,11 +163,15 @@ export async function loadRememberedPatStateAsync(
   local = globalThis.localStorage,
   idb = globalThis.indexedDB,
   key = WIKI_PAT_STORAGE_KEY,
+  shouldRestore = () => true,
 ) {
   if (!WIKI_PAT_PERSISTABLE) return null;
   const fromLocal = loadRememberedPatStateSync(local, key);
   if (fromLocal) return fromLocal;
   const fromIdb = sanitizeRememberedPatPayload(await idbReadPat(key, idb));
+  if (!shouldRestore()) return null;
+  const current = loadRememberedPatStateSync(local, key);
+  if (current) return current;
   if (fromIdb && local) {
     try { local.setItem(key, JSON.stringify(fromIdb)); } catch { /* ignore */ }
   }
@@ -162,10 +183,13 @@ export async function clearRememberedPatState(
   idb = globalThis.indexedDB,
   key = WIKI_PAT_STORAGE_KEY,
   prefsKey = WIKI_PAT_PREFS_KEY,
+  { match } = {},
 ) {
+  const current = match && loadRememberedPatStateSync(local, key);
+  if (current && !match(current)) return;
   try { local?.removeItem(key); } catch { /* ignore */ }
   try { local?.removeItem(prefsKey); } catch { /* ignore */ }
-  await idbWritePat(key, null, idb);
+  await idbWritePat(key, null, idb, match);
 }
 
 export async function saveRememberedPatState(

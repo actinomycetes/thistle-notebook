@@ -388,6 +388,16 @@ async function checkMobileRememberedCredentials(browser, origin) {
   const context = await browser.newContext({ ...devices['iPhone 13'], serviceWorkers: 'block' });
   try {
     let revoke = false;
+    const heldRequests = new Map();
+    function holdRequest(endpoint, token, status) {
+      let arrived;
+      let release;
+      const entered = new Promise(resolve => { arrived = resolve; });
+      const resumed = new Promise(resolve => { release = resolve; });
+      heldRequests.set(`${endpoint} ${token}`, { arrived, resumed, status });
+      return { entered, release };
+    }
+    const holdHealth = (token, status) => holdRequest('/api/member/health', token, status);
     const validPats = new Map([
       ['synthetic-member-pat', 'fixture-member-1'],
       ['synthetic-member-pat-rotated', 'fixture-member-1'],
@@ -422,6 +432,16 @@ async function checkMobileRememberedCredentials(browser, origin) {
       const account = validPats.get(token);
       if (revoke || !account) {
         return route.fulfill({ status: 401, headers, json: { detail: 'Invalid PAT' } });
+      }
+      const key = `${endpoint} ${token}`;
+      const hold = heldRequests.get(key);
+      if (hold) {
+        heldRequests.delete(key);
+        hold.arrived();
+        await hold.resumed;
+        if (hold.status !== 200) {
+          return route.fulfill({ status: hold.status, headers, json: { detail: 'Invalid PAT' } });
+        }
       }
       if (endpoint === '/api/member/health') {
         return route.fulfill({
@@ -712,7 +732,75 @@ async function checkMobileRememberedCredentials(browser, origin) {
     await page.reload();
     await page.waitForTimeout(120);
     assert.equal(await page.locator('#chatInput').isDisabled(), true);
+    // A delayed startup rejection of the old saved token must not cancel an independently valid replacement.
+    await page.click('#btnTopSettings');
+    await page.fill('#cfgToken', 'synthetic-member-pat');
+    await page.check('#cfgRememberToken');
+    const savedAgain = page.waitForResponse(r => new URL(r.url()).pathname === '/api/member/models' && r.ok());
+    await page.click('#btnSaveSettings');
+    await savedAgain;
+    const startup = holdHealth('synthetic-member-pat', 401);
+    await page.reload();
+    await startup.entered;
+    await page.click('#btnTopSettings');
+    await page.fill('#cfgToken', 'synthetic-member-pat-rotated');
+    const replacement = holdHealth('synthetic-member-pat-rotated', 200);
+    await page.click('#btnSaveSettings');
+    await replacement.entered;
+    startup.release();
+    await page.locator('#patAlert').waitFor({ state: 'visible' });
+    await page.waitForFunction(() => document.querySelector('#chatInput').disabled);
+    const recovered = page.waitForResponse(r => new URL(r.url()).pathname === '/api/member/models' && r.ok()
+      && r.request().headers().authorization === 'Bearer synthetic-member-pat-rotated');
+    replacement.release();
+    await recovered;
+    await page.waitForFunction(() => !document.querySelector('#chatInput').disabled);
+    const recoveredRecord = await page.evaluate(() => JSON.parse(localStorage.getItem('tn.mobileWikiPat:member')));
+    assert.equal(recoveredRecord?.token, 'synthetic-member-pat-rotated');
+    await page.fill('#chatInput', 'Search after recovering from the rejected saved PAT');
+    await page.click('#btnSend');
+    await page.getByText('Persisted member answer', { exact: true }).waitFor();
+    assert.equal(chatRequests.at(-1).token, 'synthetic-member-pat-rotated');
     console.log('PASS mobile opt-in remembered PAT + ELM key (cross-tab clear, account binding, rotation, Forget ELM, IDB/401)');
+
+    let oldToken = 'synthetic-member-pat-rotated';
+    let newToken = 'synthetic-member-pat';
+    for (const [endpoint, status] of [['/api/member/health', 401], ['/api/member/models', 403]]) {
+      const held = holdRequest(endpoint, oldToken, status);
+      const otherTab = await context.newPage();
+      try {
+        await otherTab.goto(`${hosted}/thistle-notebook/mobile/`);
+        await held.entered;
+        await page.click('#btnTopSettings');
+        await page.fill('#cfgToken', newToken);
+        const saved = page.waitForResponse(r => new URL(r.url()).pathname === '/api/member/models' && r.ok()
+          && r.request().headers().authorization === `Bearer ${newToken}`);
+        await page.click('#btnSaveSettings');
+        await saved;
+
+        await otherTab.fill('#chatInput', 'Search after the PAT was rotated in another tab');
+        await otherTab.click('#btnSend');
+        const answers = otherTab.getByText('Persisted member answer', { exact: true });
+        await answers.first().waitFor();
+        assert.equal(chatRequests.at(-1).token, newToken);
+
+        const stale = otherTab.waitForResponse(r => new URL(r.url()).pathname === endpoint && r.status() === status);
+        held.release();
+        await (await stale).finished();
+        await otherTab.fill('#chatInput', 'Search after the old request was rejected', { timeout: 3000 });
+        await otherTab.click('#btnSend');
+        await answers.nth(1).waitFor();
+        assert.equal(chatRequests.at(-1).token, newToken);
+        assert.equal(await otherTab.locator('#patAlert').isVisible(), false);
+        const record = await page.evaluate(() => JSON.parse(localStorage.getItem('tn.mobileWikiPat:member')));
+        assert.equal(record?.token, newToken);
+      } finally {
+        held.release();
+        await otherTab.close();
+      }
+      [oldToken, newToken] = [newToken, oldToken];
+    }
+    console.log('PASS mobile stale cross-tab health 401 and models 403 preserve the rotated PAT');
   } finally {
     await context.close();
   }
