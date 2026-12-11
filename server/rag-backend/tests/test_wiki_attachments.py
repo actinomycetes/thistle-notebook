@@ -149,6 +149,31 @@ class AttachmentTests(unittest.TestCase):
 
         asyncio.run(exercise_chat())
 
+    def test_worksheet_name_component_lookup(self):
+        book = Workbook()
+        book.remove(book.active)
+        for title, name in [("Archive", "ZX40_Blue"), ("Current", "Label_zX4_Blue"),
+                            ("Recent", "ZX4_Amber"), ("Exact", "ZX4")]:
+            sheet = book.create_sheet(title)
+            sheet.append(["Stock ID", "Name", "Box"])
+            sheet.append([title, name, "Box 1"])
+        content = extract_sections("fixtures.xlsx", saved(book), inventory=True)
+        export = sync.render_markdown("Parts Database — fixtures.xlsx", "attachment-92", Wiki.base,
+                                      content, parent_id="101", scopes=("101",))
+        chunks = rag.parse_and_chunk_markdown(export)
+        scores = [100 if chunk["section"].endswith("Archive") else 0 for chunk in chunks]
+        query = "Show the full stock database entry and storage locations for ZX4"
+        hits = inventory_hits(query, chunks, scores, 3)
+        sections = [chunks[i]["section"] for i in hits]
+        self.assertEqual(sections, ["Worksheet Exact", "Worksheet Current", "Worksheet Recent"])
+
+        # With no standalone value in the source, both chat search modes still surface a matching row.
+        without_exact = [c for c in chunks if c["section"] != "Worksheet Exact"]
+        state = rag.IndexState(without_exact, None, None)
+        for exhaustive in (False, True):
+            results = asyncio.run(rag.HybridIndex().search(query, top_k=1, snapshot=state, exhaustive=exhaustive))
+            self.assertIn("Label_zX4_Blue", results[0]["text"])
+
     def test_named_inventory_prefers_attachment_evidence(self):
         def chunk(title, body, *, source_id, scope, parent=""):
             markdown = sync.render_markdown(title, source_id, Wiki.base, body, parent_id=parent, scopes=(scope,))
