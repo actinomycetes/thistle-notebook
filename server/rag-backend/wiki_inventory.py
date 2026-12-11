@@ -390,10 +390,11 @@ def _grounded_inventory_entities(text, indexed_values=None):
     return entities
 
 
-def _exact_cell_match_tiers(text, wanted):
-    """Return (identity_matched_keys, metadata_matched_keys) for complete cell values in `text`."""
+def _cell_match_tiers(text, wanted, component_keys=frozenset()):
+    """Classify whole-cell identity, identity component, and whole-cell metadata matches."""
     if not wanted:
-        return set(), set()
+        return set(), set(), set()
+    component_matched = set()
     identity_matched = set()
     metadata_matched = set()
     saw_field_segment = False
@@ -415,6 +416,9 @@ def _exact_cell_match_tiers(text, wanted):
                 if val and val in wanted:
                     target.add(val)
                     continue
+                if is_identity and component_keys:
+                    normalized = unicodedata.normalize("NFKC", raw_cell).casefold()
+                    component_matched.update(component_keys.intersection(re.findall(r"[^\W_]+", normalized)))
                 if "," in raw_cell or ";" in raw_cell:
                     for part in re.split(r"[,;]", raw_cell):
                         part_val = _compact_id(part)
@@ -433,7 +437,7 @@ def _exact_cell_match_tiers(text, wanted):
                     if part_val and part_val in wanted:
                         metadata_matched.add(part_val)
     metadata_matched -= identity_matched
-    return identity_matched, metadata_matched
+    return identity_matched, component_matched - identity_matched, metadata_matched - component_matched
 
 
 def _exact_cell_matched_keys(text, entity_keys):
@@ -441,7 +445,7 @@ def _exact_cell_matched_keys(text, entity_keys):
     if not entity_keys:
         return set()
     wanted = entity_keys if isinstance(entity_keys, (set, frozenset)) else frozenset(entity_keys)
-    id_hits, meta_hits = _exact_cell_match_tiers(text, wanted)
+    id_hits, _, meta_hits = _cell_match_tiers(text, wanted)
     return id_hits | meta_hits
 
 
@@ -1121,6 +1125,7 @@ def inventory_hits(query, chunks, sparse_scores, limit, *, scope=None):
     domain = _domain_preference(query) if scope is None else None
     entity_keys = _query_entity_keys(query)
     wanted_entities = frozenset(entity_keys)
+    component_keys = wanted_entities.intersection(tok.casefold() for tok in _query_tokens(query) if tok.isalnum())
     exact_loc_by_id = {item_id: [] for item_id in unique_ids}
     exact_by_entity = {key: [] for key in entity_keys}
     ranked = []
@@ -1142,12 +1147,14 @@ def inventory_hits(query, chunks, sparse_scores, limit, *, scope=None):
         storage_hit = storage and bool(STORAGE_ROW.search(text) or LOCATION.search(text))
         rank_key = (domain_hit, storage_hit, is_sheet, score)
         if wanted_entities and not section.startswith(INVENTORY_SECTION):
-            id_matches, meta_matches = _exact_cell_match_tiers(text, wanted_entities)
-            if id_matches or meta_matches:
+            id_matches, components, meta_matches = _cell_match_tiers(text, wanted_entities, component_keys)
+            if id_matches or components or meta_matches:
                 for key in id_matches:
-                    exact_by_entity[key].append((index, (True, *rank_key)))
+                    exact_by_entity[key].append((index, (2, *rank_key)))
+                for key in components:
+                    exact_by_entity[key].append((index, (1, *rank_key)))
                 for key in meta_matches:
-                    exact_by_entity[key].append((index, (False, *rank_key)))
+                    exact_by_entity[key].append((index, (0, *rank_key)))
                 continue
         if score > 0:
             ranked.append((index, rank_key))
