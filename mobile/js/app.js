@@ -124,10 +124,10 @@ const saveConfig = value => {
 const saveSessions = value => { if (!WIKI_PAT_REQUESTED) storeSessions(value); };
 let elmModels = [];
 let serverModels = {
-  defaultLocal: 'qwen2.5:7b',
+  defaultLocal: '',
   defaultElm: DEFAULT_ELM_MODEL,
   onCampusElmOrgs: null,
-  localModels: ['qwen2.5:7b', 'qwen2.5:14b'],
+  localModels: [],
   localAuto: false,
   healthChecked: false,
   autoComplex: '',
@@ -301,7 +301,15 @@ function activeSession() {
   return sess;
 }
 
+function localCatalogVisible() {
+  return !WIKI_PAT_REQUESTED || (!!cfg.token && !patUnverified);
+}
+
 function availableModelSelection(model, provider) {
+  if (provider === 'local' && WIKI_PAT_REQUESTED) {
+    if (!localCatalogVisible()) return '';
+    if (model !== AUTO_MODEL_VALUE && !serverModels.localModels.includes(model)) return '';
+  }
   if (model === AUTO_MODEL_VALUE) {
     if (provider !== 'local') return '';
     if (serverModels.healthChecked && !serverModels.localAuto) return '';
@@ -315,25 +323,36 @@ function pickDefaultOption(concrete) {
     || concrete[0];
 }
 
+function modelOptions(provider, onCampusOnly) {
+  const visible = localCatalogVisible();
+  const localModels = visible ? serverModels.localModels : [];
+  const defaultLocalModel = !WIKI_PAT_REQUESTED || localModels.includes(serverModels.defaultLocal)
+    ? serverModels.defaultLocal : '';
+  const options = buildModelOptions({
+    provider,
+    localModels,
+    elmModels,
+    defaultLocalModel,
+    defaultElmModel: serverModels.defaultElm,
+    onCampusOnly,
+    localAuto: visible && serverModels.localAuto,
+    classifyModel: classifyElmModel,
+    onCampusElmOrgs: serverModels.onCampusElmOrgs,
+  });
+  return WIKI_PAT_REQUESTED && provider === 'local'
+    ? options.filter(o => o.value !== CUSTOM_MODEL_VALUE) : options;
+}
+
 function currentEffectiveModel(provider = cfg.provider, model = cfg.model, onCampus = WIKI_MEMBER_PAT || !!cfg.onCampusOnly) {
   const prov = provider === 'elm' ? 'elm' : 'local';
   const desired = availableModelSelection(String(model || '').trim(), prov);
-  // Always preserve explicit model selections so validateRagRequest() blocks disallowed models
-  // instead of silently substituting another model.
   if (desired) return desired;
-  const opts = buildModelOptions({
-    provider: prov,
-    localModels: serverModels.localModels,
-    elmModels,
-    defaultLocalModel: serverModels.defaultLocal,
-    defaultElmModel: serverModels.defaultElm,
-    onCampusOnly: onCampus,
-    localAuto: serverModels.localAuto || (!serverModels.healthChecked && desired === AUTO_MODEL_VALUE),
-    classifyModel: classifyElmModel,
-    onCampusElmOrgs: serverModels.onCampusElmOrgs,
-  }).filter(o => o.value !== CUSTOM_MODEL_VALUE);
-  const pick = pickDefaultOption(opts);
-  return pick?.value || (prov === 'elm' ? DEFAULT_ELM_MODEL : serverModels.defaultLocal);
+  const opts = modelOptions(prov, onCampus).filter(o => o.value !== CUSTOM_MODEL_VALUE);
+  return pickDefaultOption(opts)?.value || (prov === 'elm' ? DEFAULT_ELM_MODEL : '');
+}
+
+function localCatalogMessage() {
+  return localCatalogVisible() ? 'No local models reported by the server.' : 'Verify your wiki PAT to load local models.';
 }
 
 function scrollToBottom(smooth = true) {
@@ -432,8 +451,10 @@ function renderModelPillAndHint() {
     onCampusElmOrgs: serverModels.onCampusElmOrgs,
     classifyModel: classifyElmModel,
   });
-  modelPillLabel.textContent = display || 'Model';
-  btnModelPicker.title = effective === AUTO_MODEL_VALUE && serverModels.localAuto
+  modelPillLabel.textContent = prov === 'local' && !effective ? 'Local models' : display;
+  btnModelPicker.title = prov === 'local' && !effective
+    ? localCatalogMessage()
+    : effective === AUTO_MODEL_VALUE && serverModels.localAuto
     ? `Auto — ${autoRoutingDescription()}`
     : `Model: ${effective} (${prov === 'elm' ? 'University ELM API' : 'Local Ollama'})`;
 }
@@ -468,12 +489,13 @@ async function refreshServerModels(url, headers, reqId, checkedToken, health) {
     if (Array.isArray(data?.on_campus_elm_orgs)) {
       serverModels.onCampusElmOrgs = normalizeCampusElmOrgs(data.on_campus_elm_orgs);
     }
-    if (Array.isArray(data?.local_models) && data.local_models.length) {
-      serverModels.localModels = data.local_models.map(m => String(m || '').trim()).filter(Boolean);
+    if (Array.isArray(data?.local_models)) {
+      serverModels.localModels = data.local_models.filter(m => typeof m === 'string').map(m => m.trim()).filter(Boolean);
       if (cfg.provider === 'local') {
         const normalized = normalizeTaggedGemmaModel(cfg.model, serverModels.localModels, serverModels.localAuto);
-        if (normalized !== null) {
-          cfg = { ...cfg, model: normalized };
+        const selected = availableModelSelection(normalized ?? cfg.model, 'local');
+        if (selected !== cfg.model) {
+          cfg = { ...cfg, model: selected };
           saveConfig(cfg);
         }
       }
@@ -600,12 +622,12 @@ async function checkHealth(quiet = false, poll = false, verifiedHealth = null) {
     if (!document.hidden) {
       healthTimer = setTimeout(() => checkHealth(true, true), reindexing ? 15000 : WIKI_STATUS_POLL_MS);
     }
-    if (!poll) {
-      await Promise.all([
-        refreshServerModels(norm.url, headers, reqId, checkedToken, WIKI_PAT_REQUESTED ? data : null),
-        WIKI_PAT_REQUESTED && !WIKI_MEMBER_PAT ? Promise.resolve() : refreshElmModelsIfNeeded(),
-      ]);
-    }
+    const modelCatalog = WIKI_PAT_REQUESTED ? data : null;
+    await Promise.all([
+      (!poll || Array.isArray(modelCatalog?.local_models))
+        ? refreshServerModels(norm.url, headers, reqId, checkedToken, modelCatalog) : null,
+      !poll && (!WIKI_PAT_REQUESTED || WIKI_MEMBER_PAT) ? refreshElmModelsIfNeeded() : null,
+    ]);
     if (WIKI_PAT_REQUESTED && (!cfg.token || patUnverified)) return { ok: false, message: patAlert.textContent };
     return { ok: true, message: `Connected (${chunkText}${reindexing ? ', reindexing in progress' : ''}, ${latencyMs} ms).` };
   } catch (error) {
@@ -1287,21 +1309,10 @@ async function sendQuery(rawQuery) {
 // ---- Model Picker Sheet ----
 function renderModelSheet() {
   const prov = cfg.provider === 'elm' ? 'elm' : 'local';
+  const opts = modelOptions(prov, WIKI_MEMBER_PAT || !!cfg.onCampusOnly);
   modelSheetSub.textContent = prov === 'elm'
     ? (cfg.onCampusOnly ? 'University ELM API (On-campus only)' : 'University ELM API')
-    : 'Local LLM (Ollama)';
-
-  const opts = buildModelOptions({
-    provider: prov,
-    localModels: serverModels.localModels,
-    elmModels,
-    defaultLocalModel: serverModels.defaultLocal,
-    defaultElmModel: serverModels.defaultElm,
-    onCampusOnly: WIKI_MEMBER_PAT || !!cfg.onCampusOnly,
-    localAuto: serverModels.localAuto,
-    classifyModel: classifyElmModel,
-    onCampusElmOrgs: serverModels.onCampusElmOrgs,
-  });
+    : (opts.length ? 'Local LLM (Ollama)' : localCatalogMessage());
 
   const activeVal = currentEffectiveModel(prov, cfg.model);
   const concreteValues = new Set(opts.filter(o => o.value !== CUSTOM_MODEL_VALUE).map(o => o.value));
@@ -1384,21 +1395,11 @@ function renderSettingsModelSelect(providerOverride = null, modelOverride = null
   const prov = providerOverride || (cfgProvider.value === 'elm' ? 'elm' : 'local');
   const configured = modelOverride !== null ? modelOverride : cfg.model;
   const desired = availableModelSelection(configured, prov);
-  const opts = buildModelOptions({
-    provider: prov,
-    localModels: serverModels.localModels,
-    elmModels,
-    defaultLocalModel: serverModels.defaultLocal,
-    defaultElmModel: serverModels.defaultElm,
-    onCampusOnly: WIKI_MEMBER_PAT || !!cfgOnCampusOnly.checked,
-    localAuto: serverModels.localAuto || (!serverModels.healthChecked && desired === AUTO_MODEL_VALUE),
-    classifyModel: classifyElmModel,
-    onCampusElmOrgs: serverModels.onCampusElmOrgs,
-  });
-
-  cfgModelSelect.replaceChildren(
-    ...opts.map(opt => h('option', { value: opt.value, disabled: !!opt.disabled }, opt.label)),
-  );
+  const opts = modelOptions(prov, WIKI_MEMBER_PAT || !!cfgOnCampusOnly.checked);
+  cfgModelSelect.disabled = !opts.length;
+  cfgModelSelect.replaceChildren(...(opts.length
+    ? opts.map(opt => h('option', { value: opt.value, disabled: !!opt.disabled }, opt.label))
+    : [h('option', { value: '' }, localCatalogMessage())]));
 
   const concrete = opts.filter(o => o.value !== CUSTOM_MODEL_VALUE);
   if (!desired) {
@@ -1635,6 +1636,9 @@ function handleActivePatFailure(token, { rejected, message }) {
     return;
   }
   patUnverified = true;
+  renderModelPillAndHint();
+  if (!settingsSheetOverlay.hidden) renderSettingsModelSelect();
+  if (!modelSheetOverlay.hidden) renderModelSheet();
   patAlert.hidden = false;
   patAlert.textContent = message;
   patUi?.update(true, { remembered: !!cfg.rememberToken, unverified: true });
@@ -1667,6 +1671,9 @@ function expirePatSession(message = '', {
   }
   healthRequest += 1;
   patUnverified = true;
+  serverModels.defaultLocal = '';
+  serverModels.localModels = [];
+  serverModels.localAuto = false;
   clearTimeout(healthTimer);
   const hadToken = !!cfg.token;
   const wipeSecrets = hadToken || clearStored || clearMemorySecrets;
@@ -1698,9 +1705,8 @@ function expirePatSession(message = '', {
   }
   patUi?.update(false);
   syncSettingsProviderUi();
-  if (wipeSecrets && !settingsSheetOverlay.hidden) {
-    renderSettingsModelSelect();
-  }
+  if (!settingsSheetOverlay.hidden) renderSettingsModelSelect();
+  if (!modelSheetOverlay.hidden) renderModelSheet();
   renderModelPillAndHint();
   if (WIKI_PAT_AVAILABLE && !keepReplacement) btnSaveSettings.disabled = false;
   patAlert.hidden = !message;
@@ -1936,6 +1942,8 @@ async function handleSaveSettings() {
     : cfgCustomModel.value.trim();
 
   if (cfg.serverUrl !== norm.url || cfg.token !== tokCheck.value) {
+    serverModels.defaultLocal = '';
+    serverModels.localModels = [];
     serverModels.localAuto = false;
     serverModels.healthChecked = false;
     serverModels.onCampusElmOrgs = null;
