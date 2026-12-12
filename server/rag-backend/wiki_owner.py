@@ -14,6 +14,7 @@ except ImportError:  # pragma: no cover - optional for stdlib-only unit tests
 
 WIKI_ORIGIN = "https://www.wiki.ed.ac.uk"
 PAT_HEADER = re.compile(r"Bearer ([\x21-\x7e]{1,2048})")
+CURRENT_USER_PATH = "/rest/api/user/current"
 PAGE_ID = re.compile(r"[0-9]+")
 ATTACHMENT_ID = re.compile(r"[A-Za-z0-9_-]+")
 
@@ -32,6 +33,13 @@ def wiki_client(pat):
     )
 
 
+def verification_unavailable(upstream_status=None):
+    detail = {"code": "pat_unavailable"}
+    if upstream_status is not None:
+        detail["upstream_status"] = upstream_status
+    return HTTPException(502, detail)
+
+
 @asynccontextmanager
 async def open_wiki(authorization, *, owner_key=None):
     match = PAT_HEADER.fullmatch(authorization or "")
@@ -40,14 +48,14 @@ async def open_wiki(authorization, *, owner_key=None):
     async with wiki_client(match[1]) as client:
         access = OwnerWiki(client)
         try:
-            user = await access.get("/rest/api/user/current")
+            user = await access.get(CURRENT_USER_PATH)
             if not user or user.get("type") not in ("known", "user"):
-                raise HTTPException(401, "The wiki did not accept this PAT.")
+                raise verification_unavailable(200)
             actual_key = user.get("userKey")
             if not isinstance(actual_key, str) or not actual_key:
-                raise HTTPException(401, "The wiki did not return a verified account identifier.")
+                raise verification_unavailable(200)
             if owner_key is not None and not hmac.compare_digest(actual_key.encode(), owner_key.encode()):
-                raise HTTPException(403, "Owner PAT access is not granted to this account.")
+                raise HTTPException(403, {"code": "pat_owner_denied"})
             access.user_key = actual_key
             yield access
         finally:
@@ -69,16 +77,27 @@ class OwnerWiki:
         try:
             async with self.limit:
                 response = await self.client.get(path, params={"expand": expand} if expand else None)
-            if response.status_code == 401 or response.is_redirect:
-                raise HTTPException(401, "The wiki did not accept this PAT.")
-            if response.status_code in (403, 404):
+            status = response.status_code
+            if path != CURRENT_USER_PATH and status in (403, 404):
                 return None
-            response.raise_for_status()
-            payload = response.json()
+            if path == CURRENT_USER_PATH and status == 401:
+                try:
+                    error = response.json()
+                except ValueError:
+                    error = None
+                # A proxy can issue a bare 401. Require the wiki REST error envelope.
+                if isinstance(error, dict) and error.get("statusCode") == 401 and isinstance(error.get("message"), str):
+                    raise HTTPException(401, {"code": "pat_invalid"})
+            if not 200 <= status < 300:
+                raise verification_unavailable(status)
+            try:
+                payload = response.json()
+            except ValueError:
+                raise verification_unavailable(status) from None
         except http_err:
-            raise HTTPException(502, "The wiki could not verify access.") from None
+            raise verification_unavailable() from None
         if not isinstance(payload, dict):
-            raise HTTPException(502, "The wiki could not verify access.")
+            raise verification_unavailable(status)
         return payload
 
     async def content(self, source_id, *, kind):

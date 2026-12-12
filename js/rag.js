@@ -3,7 +3,7 @@
 // renders cited Markdown safely via js/md.js, respects notebook privacy (On-campus only),
 // and inserts answers through the signed ELN workflow or active Lab note rich editor.
 
-import { WIKI_MEMBER_PAT, WIKI_PAT_AVAILABLE, WIKI_PAT_REQUESTED, WIKI_STATUS_POLL_MS, exchangeWikiPat, fetchVerifiedPatHealth, patAccountChanged, patRejectionMessage, wikiPatRequest, preparePatFields, wikiApiUrl, wikiPatServer } from '../mobile/js/wiki-pat-pilot.js';
+import { WIKI_MEMBER_PAT, WIKI_PAT_AVAILABLE, WIKI_PAT_REQUESTED, WIKI_STATUS_POLL_MS, exchangeWikiPat, readVerifiedPatHealth, patAccountChanged, wikiPatFailure, wikiPatRequest, preparePatFields, wikiApiUrl, wikiPatServer } from '../mobile/js/wiki-pat-pilot.js';
 
 export const DEFAULT_RAG_URL = 'https://lab-wiki-rag.tagawa-lab.org';
 const CFG_KEY = 'tn.wikiRag';
@@ -732,7 +732,7 @@ export function createWikiRag(ctx) {
     cfgToken.value = WIKI_PAT_REQUESTED ? '' : cfg.token;
     cfgRemember.checked = !!cfg.rememberToken;
     cfgProvider.value = cfg.provider === 'elm' ? 'elm' : 'local';
-    patUi?.update(!!cfg.token);
+    patUi?.update(!!cfg.token, { unverified: patUnverified });
     updateElmNote();
     syncAllModelSelects();
   }
@@ -744,7 +744,7 @@ export function createWikiRag(ctx) {
 
   function syncStreamingUi() {
     const active = isCurrentBusy();
-    const locked = WIKI_PAT_REQUESTED && !cfg.token;
+    const locked = WIKI_PAT_REQUESTED && (!cfg.token || patUnverified);
     submitBtn.disabled = active || locked;
     stopBtn.hidden = !active;
     inputEl.disabled = active || locked;
@@ -755,15 +755,21 @@ export function createWikiRag(ctx) {
     clearBtn.disabled = active;
   }
 
-  async function fetchServerModels(url, headers, request) {
+  async function fetchServerModels(url, headers, request, token, health) {
     try {
-      const res = await fetch(wikiApiUrl(url, 'models'), { method: 'GET', headers, ...(WIKI_PAT_REQUESTED && { redirect: 'error', cache: 'no-store' }) });
-      if (request !== healthRequest) return;
-      if (WIKI_PAT_REQUESTED && (res.status === 401 || res.status === 403)) {
-        expirePatSession(patRejectionMessage(res.status));
+      let data = Array.isArray(health?.local_models) ? health : null;
+      if (!data) {
+        const res = await fetch(wikiApiUrl(url, 'models'), { method: 'GET', headers, ...(WIKI_PAT_REQUESTED && { redirect: 'error', cache: 'no-store' }) });
+        if (request !== healthRequest) return;
+        if (!res.ok) {
+          if (WIKI_PAT_REQUESTED) {
+            const failure = await wikiPatFailure(res, 'Wiki model discovery');
+            if (failure && request === healthRequest) handleActivePatFailure(token, failure);
+          }
+          return;
+        }
+        data = await res.json();
       }
-      if (!res.ok) return;
-      const data = await res.json();
       if (request !== healthRequest) return;
       if (typeof data?.default_local_model === 'string' && data.default_local_model.trim()) {
         serverModels.defaultLocal = data.default_local_model.trim();
@@ -798,6 +804,7 @@ export function createWikiRag(ctx) {
 
   let healthTimer;
   let healthRequest = 0;
+  let patUnverified = true;
   async function checkHealth(quiet = false, poll = false, verifiedHealth = null) {
     clearTimeout(healthTimer);
     const request = ++healthRequest;
@@ -812,22 +819,31 @@ export function createWikiRag(ctx) {
       return false;
     }
     if (!poll) setStatus('Checking…');
+    const token = cfg.token;
     try {
       const headers = {};
-      if (cfg.token) headers.Authorization = `Bearer ${cfg.token}`;
+      if (token) headers.Authorization = 'Bearer ' + token;
       const res = verifiedHealth ? null : await fetch(wikiApiUrl(norm.url, 'health'), { method: 'GET', headers, ...(WIKI_PAT_REQUESTED && { redirect: 'error', cache: 'no-store' }) });
       if (request !== healthRequest) return false;
       if (res && !res.ok) {
-        if (WIKI_PAT_REQUESTED && (res.status === 401 || res.status === 403)) {
-          expirePatSession(patRejectionMessage(res.status));
+        if (WIKI_PAT_REQUESTED) {
+          const failure = await wikiPatFailure(res, 'Wiki PAT verification', { verification: true });
+          if (request === healthRequest) handleActivePatFailure(token, failure);
           return false;
         }
         setStatus(res.status === 401 ? 'Unauthorized' : `Error ${res.status}`, 'err');
         if (!quiet) toast(`Lab Wiki RAG server returned HTTP ${res.status}`, true);
         return false;
       }
-      const data = verifiedHealth ?? await res.json();
+      const data = verifiedHealth ?? await (WIKI_PAT_REQUESTED ? readVerifiedPatHealth(res) : res.json());
       if (request !== healthRequest) return false;
+      if (WIKI_PAT_REQUESTED) {
+        patUnverified = false;
+        patAlert.hidden = true;
+        patAlert.textContent = '';
+        patUi?.update(true);
+        syncStreamingUi();
+      }
       syncAlert.hidden = data?.wiki_sync_login_required !== true;
       serverModels.healthChecked = true;
       serverModels.localAuto = data?.local_auto === true;
@@ -854,10 +870,17 @@ export function createWikiRag(ctx) {
       if (isOpen() && cfg.token) {
         healthTimer = setTimeout(() => checkHealth(true, true), reindexing ? 15000 : WIKI_STATUS_POLL_MS);
       }
-      if (!poll) await fetchServerModels(norm.url, headers, request);
-      return !WIKI_PAT_REQUESTED || !!cfg.token;
+      if (!poll) await fetchServerModels(norm.url, headers, request, token, WIKI_PAT_REQUESTED ? data : null);
+      return !WIKI_PAT_REQUESTED || (!!cfg.token && !patUnverified);
     } catch {
       if (request !== healthRequest) return false;
+      if (WIKI_PAT_REQUESTED) {
+        handleActivePatFailure(token, {
+          rejected: false,
+          message: 'Wiki PAT verification did not confirm the session. Retry in Settings.',
+        });
+        return false;
+      }
       setStatus('Offline', 'err');
       if (!quiet) toast('Could not reach the Lab Wiki RAG server. Check the URL and network.', true);
       return false;
@@ -879,7 +902,22 @@ export function createWikiRag(ctx) {
     renderActiveSession();
   }
 
+  function handleActivePatFailure(token, { rejected, message }) {
+    if (!token || token !== cfg.token) return;
+    if (rejected) {
+      expirePatSession(message);
+      return;
+    }
+    patUnverified = true;
+    patAlert.hidden = false;
+    patAlert.textContent = message;
+    patUi?.update(true, { unverified: true });
+    setStatus('Wiki verification needed', 'err');
+    syncStreamingUi();
+  }
+
   function expirePatSession(message = '') {
+    patUnverified = true;
     patEpoch += 1;
     healthRequest += 1;
     clearTimeout(healthTimer);
@@ -1286,7 +1324,7 @@ export function createWikiRag(ctx) {
   async function sendQuery(rawQuery) {
     const query = String(rawQuery || '').trim();
     const originNbId = currentNbId();
-    if (!query || !originNbId || inFlightByNb.has(originNbId)) return;
+    if (!query || !originNbId || inFlightByNb.has(originNbId) || (WIKI_PAT_REQUESTED && cfg.token && patUnverified)) return;
 
     const elmKey = String(elmApiKey?.() || '').trim();
     const effectiveModel = currentEffectiveModel(cfg.provider, cfg.model);
@@ -1421,8 +1459,12 @@ export function createWikiRag(ctx) {
       });
 
       if (!res.ok) {
-        if (WIKI_PAT_REQUESTED && check.token === cfg.token && (res.status === 401 || res.status === 403)) {
-          expirePatSession(patRejectionMessage(res.status));
+        if (WIKI_PAT_REQUESTED && check.token === cfg.token) {
+          const failure = await wikiPatFailure(res.clone(), 'Wiki search');
+          if (failure && check.token === cfg.token) {
+            handleActivePatFailure(check.token, failure);
+            throw new Error(failure.message);
+          }
         }
         let detail = `HTTP ${res.status}`;
         try {
@@ -1485,7 +1527,7 @@ export function createWikiRag(ctx) {
   settingsToggleBtn.addEventListener('click', () => {
     settingsPanel.hidden = !settingsPanel.hidden;
     if (!settingsPanel.hidden) {
-      patUi?.update(!!cfg.token);
+      patUi?.update(!!cfg.token, { unverified: patUnverified });
       updateElmNote();
       renderSettingsModelSelect();
     }
@@ -1538,6 +1580,13 @@ export function createWikiRag(ctx) {
       // If a verified PAT is already active and the token field was left blank, update model
       // preferences without wiping the active session.
       if (!pat && cfg.token) {
+        if (patUnverified) {
+          cfgSaveBtn.disabled = true;
+          const epoch = patEpoch;
+          await checkHealth();
+          if (epoch === patEpoch) cfgSaveBtn.disabled = false;
+          return;
+        }
         cfg = { ...cfg, provider, model: chosenModel };
         syncAllModelSelects();
         settingsPanel.hidden = true;
@@ -1551,9 +1600,8 @@ export function createWikiRag(ctx) {
       cfgSaveBtn.disabled = true;
       setStatus('Verifying wiki PAT…');
       try {
-        const verifiedToken = await exchangeWikiPat(pat);
+        const { token: verifiedToken, health } = await exchangeWikiPat(pat);
         if (opEpoch !== patEpoch) return;
-        const health = await fetchVerifiedPatHealth(verifiedToken);
         if (opEpoch !== patEpoch) return;
         if (patAccountChanged(patAccount, health.pat_account, prevToken, verifiedToken)) resetPatChats();
         patAccount = health.pat_account || '';
@@ -1567,7 +1615,12 @@ export function createWikiRag(ctx) {
       } catch (err) {
         if (opEpoch !== patEpoch) return;
         if (hadActiveToken) {
-          checkHealth(true);
+          if (pat === prevToken) {
+            handleActivePatFailure(prevToken, { rejected: err.patRejected === true, message: err.message });
+            toast(err.message, true, 5000);
+            return;
+          }
+          setStatus(patUnverified ? 'Wiki verification needed' : 'Connected', patUnverified ? 'err' : 'ok');
           toast(`Replacement PAT failed: ${err.message} (previous PAT kept)`, true, 5000);
         } else {
           expirePatSession(err.message);

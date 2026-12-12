@@ -227,11 +227,33 @@ export async function saveRememberedPatState(
   return expectedVersion !== undefined ? { ok: true, stale: false, record: payload } : payload;
 }
 
-export function patRejectionMessage(status) {
-  if (status === 403 && owner) return 'This wiki account has not been granted owner access.';
-  return (owner || WIKI_MEMBER_PAT)
-    ? 'Your wiki PAT was rejected. If it expired or was revoked, create a new PAT and verify it in Settings.'
-    : 'Your pilot session ended. Verify your wiki PAT again in Settings.';
+export async function wikiPatFailure(response, step, { verification = false } = {}) {
+  if (response.ok) return null;
+  const detail = (await response.json().catch(() => null))?.detail;
+  const status = response.status;
+  const code = detail?.code;
+  const where = step + ' (HTTP ' + status + (Number.isInteger(detail?.upstream_status)
+    ? ', wiki HTTP ' + detail.upstream_status : '') + ')';
+  if (status === 401 && (code === 'pat_invalid' || pilot)) {
+    return { rejected: true, message: where + '. Your wiki PAT was rejected. If it expired or was revoked, create a new PAT and verify it in Settings.' };
+  }
+  if (status === 403 && owner && code === 'pat_owner_denied') {
+    return { rejected: true, message: where + '. This wiki account has not been granted owner access.' };
+  }
+  if (verification || status === 401 || status === 403 || code === 'pat_unavailable') {
+    return { rejected: false, message: where + '. Could not verify wiki access. Retry in Settings.' };
+  }
+  return null;
+}
+
+export async function readVerifiedPatHealth(response) {
+  const failure = await wikiPatFailure(response, 'Wiki PAT verification', { verification: true });
+  if (failure) throw Object.assign(new Error(failure.message), { patRejected: failure.rejected });
+  const health = await response.json().catch(() => null);
+  if (health?.status !== 'ok') {
+    throw new Error('Wiki PAT verification (HTTP 200) did not confirm the session. Retry in Settings.');
+  }
+  return health;
 }
 
 export function wikiApiUrl(server, endpoint) {
@@ -327,34 +349,30 @@ export function preparePatFields(input, remember, provider, submit, { onClear, a
 
   label.before(note, help, statusRow);
 
-  const update = (active, { remembered = false } = {}) => {
+  const update = (active, { remembered = false, unverified = false } = {}) => {
     const isActive = !!active;
     statusRow.dataset.patStatus = isActive ? 'active' : 'inactive';
     statusText.textContent = isActive
-      ? (remembered && canRemember
+      ? (unverified ? 'Wiki PAT retained. Verify again to resume searching.' : remembered && canRemember
         ? 'Wiki PAT verified (remembered on this device).'
         : 'Wiki PAT verified (active in memory for this tab).')
       : 'No wiki PAT verified yet.';
     clearBtn.hidden = !isActive;
     input.placeholder = isActive
-      ? 'Leave blank to keep active PAT, or paste a new PAT to replace'
+      ? (unverified ? 'Leave blank to retry, or paste a replacement PAT' : 'Leave blank to keep active PAT, or paste a new PAT to replace')
       : 'Paste your wiki PAT';
-    submit.textContent = isActive ? 'Save / Replace wiki PAT' : 'Verify wiki PAT';
+    submit.textContent = isActive && !unverified ? 'Save / Replace wiki PAT' : 'Verify wiki PAT';
   };
   update(false);
   return { update, statusRow, clearBtn };
 }
 
-export async function fetchVerifiedPatHealth(token) {
+async function fetchVerifiedPatHealth(token) {
   const response = await fetch(wikiApiUrl(wikiPatServer, 'health'), {
     cache: 'no-store', redirect: 'error',
-    headers: { Authorization: `Bearer ${token}` },
-  });
-  if (response.status === 401 || response.status === 403) throw new Error(patRejectionMessage(response.status));
-  if (!response.ok) throw new Error(`Could not verify the PAT with the wiki (HTTP ${response.status}).`);
-  const health = await response.json();
-  if (health?.status !== 'ok') throw new Error('The Wiki backend did not confirm the PAT session.');
-  return health;
+    headers: { Authorization: 'Bearer ' + token },
+  }).catch(() => { throw new Error('Wiki PAT verification could not reach the server. Retry in Settings.'); });
+  return readVerifiedPatHealth(response);
 }
 
 export function patAccountChanged(previousAccount, nextAccount, previousToken, nextToken) {
@@ -367,12 +385,13 @@ export async function exchangeWikiPat(value) {
   if (!/^[\x21-\x7e]{1,2048}$/.test(pat)) throw new Error('Enter the university wiki PAT by itself.');
   if (owner || WIKI_MEMBER_PAT) {
     const options = { cache: 'no-store', redirect: 'error' };
-    const access = await fetch(wikiApiUrl(wikiPatServer, 'access'), options);
+    const access = await fetch(wikiApiUrl(wikiPatServer, 'access'), options).catch(() => {
+      throw new Error('Wiki access discovery could not reach the server. Retry in Settings.');
+    });
     if (!access.ok || (await access.json().catch(() => null))?.mode !== (owner ? 'wiki-owner-pat' : 'wiki-member-pat')) {
-      throw new Error('Wiki PAT access is unavailable on this server.');
+      throw new Error('Wiki access discovery (HTTP ' + access.status + ') did not confirm PAT access.');
     }
-    await fetchVerifiedPatHealth(pat);
-    return pat;
+    return { token: pat, health: await fetchVerifiedPatHealth(pat) };
   }
   const discovery = await fetch('/api/pat', { cache: 'no-store', redirect: 'error' });
   if (!discovery.ok || (await discovery.json().catch(() => null))?.mode !== 'wiki-pat-pilot') {
@@ -386,5 +405,5 @@ export async function exchangeWikiPat(value) {
   if (!response.ok) throw new Error('Could not verify the PAT with the wiki.');
   const session = (await response.json()).session;
   if (typeof session !== 'string' || !/^[\w-]+$/.test(session)) throw new Error('The pilot returned an invalid session.');
-  return session;
+  return { token: session, health: await fetchVerifiedPatHealth(session) };
 }
