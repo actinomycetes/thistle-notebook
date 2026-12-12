@@ -428,6 +428,8 @@ async function checkMobileRememberedCredentials(browser, origin) {
   const context = await browser.newContext({ ...devices['iPhone 13'], serviceWorkers: 'block' });
   try {
     let revoke = false;
+    let includeCatalogInHealth = false;
+    const localModels = ['fixture-local', 'fixture-alt'];
     const heldRequests = new Map();
     function holdRequest(endpoint, token, status, proxy = false) {
       let arrived;
@@ -492,13 +494,14 @@ async function checkMobileRememberedCredentials(browser, origin) {
             status: 'ok',
             default_local_model: 'fixture-local',
             pat_account: account,
+            ...(includeCatalogInHealth ? { local_models: localModels } : {}),
             default_elm_model: campusModel,
             on_campus_elm_orgs: ['qwen'],
           },
         });
       }
       if (endpoint === '/api/member/models') {
-        return route.fulfill({ headers, json: { local_models: ['fixture-local', 'fixture-alt'] } });
+        return route.fulfill({ headers, json: { local_models: localModels } });
       }
       const body = request.postDataJSON();
       chatRequests.push({ token, account, provider: body.provider, elmKey: body.elm_api_key || '', model: body.model });
@@ -511,7 +514,14 @@ async function checkMobileRememberedCredentials(browser, origin) {
 
     const page = await context.newPage();
     await page.goto(`${hosted}/thistle-notebook/mobile/`);
+    await page.click('#btnModelPicker');
+    assert.equal(await page.locator('#modelOptionList button').count(), 0);
+    assert.match(await page.locator('#modelSheetSub').textContent(), /Verify your wiki PAT/);
+    await page.click('#btnCloseModelSheet');
     await page.click('#btnTopSettings');
+    assert.equal(await page.locator('#cfgModelSelect').isDisabled(), true);
+    assert.match(await page.locator('#cfgModelSelect option').textContent(), /Verify your wiki PAT/);
+    assert.equal(await page.locator('#cfgCustomModel').isVisible(), false);
     assert.equal(await page.locator('#cfgRememberToken').isVisible(), true);
     assert.equal(await page.locator('#cfgRememberToken').isChecked(), false);
     await page.fill('#cfgToken', 'synthetic-member-pat');
@@ -684,23 +694,23 @@ async function checkMobileRememberedCredentials(browser, origin) {
     assert.equal(chatRequests.at(-1).provider, 'local');
     assert.equal(chatRequests.at(-1).elmKey, '');
 
-    // 3. Cross-tab Clear PAT cannot be undone by a model preference edit in another open tab
+    // 3. Cross-tab Clear PAT locks search and removes open model choices from other tabs
     const tabB = await context.newPage();
     const tabBLoaded = tabB.waitForResponse(r => new URL(r.url()).pathname === '/api/member/models' && r.ok());
     await tabB.goto(`${hosted}/thistle-notebook/mobile/`);
     await tabBLoaded;
     await tabB.waitForFunction(() => !document.querySelector('#chatInput').disabled);
-    // Open model picker in Tab B before clearing in Tab A
+    await tabB.click('#btnModelPicker');
+    await tabB.getByRole('radio', { name: /fixture-alt/ }).click();
+    assert.equal(await tabB.locator('#modelPillLabel').textContent(), 'fixture-alt');
     await tabB.click('#btnModelPicker');
     await tabB.waitForSelector('#modelOptionList .model-opt');
-    // Clear PAT in Tab A
     await page.click('#btnTopSettings');
     await page.click('.pat-clear-btn');
-    await page.waitForTimeout(100);
-    // Tab B should be invalidated by storage event; selecting a model option must NOT resurrect stored PAT
-    await tabB.locator('#modelOptionList .model-opt').nth(1).click();
-    await tabB.waitForTimeout(100);
+    await tabB.locator('#modelOptionList .model-opt').first().waitFor({ state: 'hidden' });
+    assert.match(await tabB.locator('#modelSheetSub').textContent(), /Verify your wiki PAT/);
     assert.equal(await tabB.locator('#chatInput').isDisabled(), true);
+    assert.equal(await tabB.evaluate(() => localStorage.getItem('tn.mobileWikiPat:member')), null);
     const freshTab = await context.newPage();
     await freshTab.goto(`${hosted}/thistle-notebook/mobile/`);
     await freshTab.waitForTimeout(150);
@@ -894,6 +904,67 @@ async function checkMobileRememberedCredentials(browser, origin) {
       [oldToken, newToken] = [newToken, oldToken];
     }
     console.log('PASS mobile stale cross-tab health 401 and models 403 preserve the rotated PAT');
+
+    await page.evaluate(() => {
+      localStorage.setItem('tn.mobileWikiPatPrefs:member', JSON.stringify({
+        provider: 'local', model: 'qwen2.5:7b', topK: 5,
+      }));
+    });
+    const catalog = page.waitForResponse(r => new URL(r.url()).pathname === '/api/member/models' && r.ok());
+    await page.reload();
+    await catalog;
+    await page.waitForFunction(() => document.querySelector('#modelPillLabel').textContent === 'fixture-local');
+    await page.click('#btnModelPicker');
+    assert.deepEqual(await page.locator('#modelOptionList .model-opt-title').allTextContents(), ['fixture-local', 'fixture-alt']);
+    await page.click('#btnCloseModelSheet');
+    await page.click('#btnTopSettings');
+    const options = await page.locator('#cfgModelSelect option').evaluateAll(nodes => nodes.map(node => node.value));
+    assert.deepEqual(options, ['fixture-local', 'fixture-alt']);
+    assert.equal(await page.locator('#cfgModelSelect').inputValue(), 'fixture-local');
+    assert.equal(await page.locator('#cfgCustomModel').isVisible(), false);
+    assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('tn.mobileWikiPatPrefs:member')).model), '');
+    await page.click('#btnCloseSettings');
+    await page.fill('#chatInput', 'Search with the server default');
+    await page.click('#btnSend');
+    await page.getByText('Persisted member answer', { exact: true }).waitFor();
+    assert.equal(chatRequests.at(-1).model, 'fixture-local');
+    console.log('PASS mobile model pickers use the verified catalog and discard a removed saved model');
+
+    includeCatalogInHealth = true;
+    await page.click('#btnModelPicker');
+    await page.getByRole('radio', { name: /fixture-alt/ }).click();
+    const tokenBeforeRetry = chatRequests.at(-1).token;
+    for (const submittedPat of ['', tokenBeforeRetry, 'synthetic-other-member-pat']) {
+      const failure = holdHealth(tokenBeforeRetry, 502);
+      await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })));
+      await failure.entered;
+      failure.release();
+      await page.locator('#patAlert').filter({ hasText: 'HTTP 502' }).waitFor();
+      await page.click('#btnTopSettings');
+      assert.equal(await page.locator('#cfgModelSelect').isDisabled(), true);
+      if (submittedPat) await page.fill('#cfgToken', submittedPat);
+      await page.click('#btnSaveSettings');
+      await page.locator('#patAlert').waitFor({ state: 'hidden' });
+      if (!submittedPat) await page.click('#btnCloseSettings');
+      else await page.locator('#settingsSheetOverlay').waitFor({ state: 'hidden' });
+
+      const switchedAccount = submittedPat && submittedPat !== tokenBeforeRetry;
+      const expectedModel = switchedAccount ? 'fixture-local' : 'fixture-alt';
+      const expectedPreference = switchedAccount ? '' : expectedModel;
+      assert.equal(await page.locator('#modelPillLabel').textContent(), expectedModel);
+      assert.equal(
+        await page.evaluate(() => JSON.parse(localStorage.getItem('tn.mobileWikiPatPrefs:member')).model),
+        expectedPreference,
+      );
+      const answers = page.getByText('Persisted member answer', { exact: true });
+      const nextAnswer = answers.nth(await answers.count());
+      await page.fill('#chatInput', 'Search after wiki verification retry');
+      await page.click('#btnSend');
+      await nextAnswer.waitFor();
+      assert.equal(chatRequests.at(-1).model, expectedModel);
+      assert.equal(chatRequests.at(-1).token, submittedPat || tokenBeforeRetry);
+    }
+    console.log('PASS mobile PAT retries keep a valid same-account model and reset it on an account switch');
   } finally {
     await context.close();
   }
