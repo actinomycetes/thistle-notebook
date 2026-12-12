@@ -498,6 +498,9 @@ async function refreshElmModelsIfNeeded() {
 }
 
 async function checkHealth(quiet = false, poll = false, verifiedHealth = null) {
+  if (!verifiedHealth && cfg.token && pendingPatReplacement?.recheckingToken === cfg.token) {
+    return { ok: false, superseded: true };
+  }
   clearTimeout(healthTimer);
   const reqId = ++healthRequest;
   const norm = WIKI_PAT_REQUESTED ? { ok: true, url: wikiPatServer } : normalizeServerUrl(cfg.serverUrl);
@@ -1802,6 +1805,13 @@ async function handlePatSettings() {
   if (!hadActiveToken) expirePatSession();
   const opEpoch = ++patEpoch;
   const replacement = { expectedVersion: persistedCredVersion, revokedPrevious: false };
+  if (hadActiveToken && pat === prevToken) {
+    replacement.recheckingToken = prevToken;
+    healthRequest += 1;
+    clearTimeout(healthTimer);
+    patUnverified = true;
+    syncSendButton();
+  }
   pendingPatReplacement = replacement;
   btnSaveSettings.disabled = true;
   showSettingsDiag('Verifying wiki PAT…');

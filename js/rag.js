@@ -805,7 +805,9 @@ export function createWikiRag(ctx) {
   let healthTimer;
   let healthRequest = 0;
   let patUnverified = true;
+  let recheckingPat = '';
   async function checkHealth(quiet = false, poll = false, verifiedHealth = null) {
+    if (!verifiedHealth && recheckingPat && recheckingPat === cfg.token) return false;
     clearTimeout(healthTimer);
     const request = ++healthRequest;
     const norm = WIKI_PAT_REQUESTED ? { ok: true, url: wikiPatServer } : normalizeServerUrl(cfg.serverUrl);
@@ -917,6 +919,7 @@ export function createWikiRag(ctx) {
   }
 
   function expirePatSession(message = '') {
+    recheckingPat = '';
     patUnverified = true;
     patEpoch += 1;
     healthRequest += 1;
@@ -1597,11 +1600,17 @@ export function createWikiRag(ctx) {
       const hadActiveToken = !!prevToken;
       if (!hadActiveToken) expirePatSession();
       const opEpoch = ++patEpoch;
+      if (hadActiveToken && pat === prevToken) {
+        recheckingPat = prevToken;
+        healthRequest += 1;
+        clearTimeout(healthTimer);
+        patUnverified = true;
+        syncStreamingUi();
+      }
       cfgSaveBtn.disabled = true;
       setStatus('Verifying wiki PAT…');
       try {
         const { token: verifiedToken, health } = await exchangeWikiPat(pat);
-        if (opEpoch !== patEpoch) return;
         if (opEpoch !== patEpoch) return;
         if (patAccountChanged(patAccount, health.pat_account, prevToken, verifiedToken)) resetPatChats();
         patAccount = health.pat_account || '';
@@ -1627,7 +1636,10 @@ export function createWikiRag(ctx) {
           toast(err.message, true);
         }
       } finally {
-        if (opEpoch === patEpoch) cfgSaveBtn.disabled = false;
+        if (opEpoch === patEpoch) {
+          recheckingPat = '';
+          cfgSaveBtn.disabled = false;
+        }
         syncStreamingUi();
       }
       return;

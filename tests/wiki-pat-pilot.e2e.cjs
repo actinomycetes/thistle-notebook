@@ -136,6 +136,7 @@ async function checkProductionFrontend(browser, origin, mobile, owner = true) {
     let crawlerLoginRequired = true;
     let expectedPat = 'synthetic-owner-pat';
     let pendingHealthGate = null;
+    let failNextHealth = false;
     let includeModelListInHealth = true;
     let expectedProvider = 'local';
     const campusModel = 'Qwen/Qwen3.5-397B-A17B-FP8';
@@ -185,6 +186,11 @@ async function checkProductionFrontend(browser, origin, mobile, owner = true) {
           pendingHealthGate = null;
           gate.arrivedResolve();
           await gate.releasePromise;
+        }
+        if (failNextHealth) {
+          failNextHealth = false;
+          await route.fulfill({ status: 401, headers, body: 'Synthetic proxy rejection' });
+          return;
         }
         if (auth === 'Bearer synthetic-health-failure-pat') {
           await route.fulfill({ status: 503, headers, json: { detail: { code: 'pat_unavailable' } } });
@@ -269,6 +275,36 @@ async function checkProductionFrontend(browser, origin, mobile, owner = true) {
     assert.deepEqual(paths.slice(beforeUnavailable), [apiPrefix + '/access', apiPrefix + '/health']);
     assert.equal(await page.getByText('Owner fixture answer', { exact: true }).count(), 1);
     assert.equal(await statusRow.getAttribute('data-pat-status'), 'active');
+
+    if (!mobile) {
+      const warning = page.locator('#wikiRagPatAlert');
+      for (const blank of [false, true]) {
+        await page.click('#wikiRagClose');
+        const earlier = armHealthGate(expectedPat);
+        await page.click(controls.settings);
+        await earlier.arrivedPromise;
+        assert.equal(await page.locator(controls.verify).isVisible(), true);
+        if (!blank) await page.fill(controls.token, expectedPat);
+        failNextHealth = true;
+        const failure = page.waitForResponse(r => r.url().endsWith(apiPrefix + '/health') && r.status() === 401);
+        await page.click(controls.verify);
+        await failure;
+        await page.waitForFunction(selector => !document.querySelector(selector).disabled, controls.verify);
+        await warning.filter({ hasText: 'HTTP 401' }).waitFor();
+        assert.equal(await page.locator(controls.input).isDisabled(), true);
+
+        const success = page.waitForResponse(r => r.url().endsWith(apiPrefix + '/health') && r.ok());
+        earlier.release();
+        await (await success).finished();
+        await page.waitForTimeout(100);
+        assert.equal(await warning.isVisible(), true, 'older check must not clear the newer warning');
+        assert.equal(await page.locator(controls.input).isDisabled(), true);
+      }
+      await page.click(controls.verify);
+      await warning.waitFor({ state: 'hidden' });
+      await page.waitForFunction(selector => !document.querySelector(selector).disabled, controls.input);
+      console.log('PASS desktop same-PAT submission and blank retry ignore older successful checks');
+    }
 
     expectedPat = 'synthetic-rotated-pat';
     const rotatedRefresh = waitForModelRefresh(expectedPat);
@@ -507,20 +543,36 @@ async function checkMobileRememberedCredentials(browser, origin) {
     await page.waitForFunction(() => !document.querySelector('#chatInput').disabled);
     assert.equal(await page.evaluate(() => localStorage.getItem('tn.mobileWikiPat:member')), savedCredentials);
     await page.click('#btnCloseSettings');
-    const untyped401 = holdRequest('/api/member/health', 'synthetic-member-pat', 401, true);
-    await page.click('#btnTopSettings');
-    await page.fill('#cfgToken', 'synthetic-member-pat');
-    await page.click('#btnSaveSettings');
-    await untyped401.entered;
-    untyped401.release();
-    await page.locator('#patAlert').filter({ hasText: 'HTTP 401' }).waitFor();
-    assert.equal(await page.locator('#chatInput').isDisabled(), true);
-    assert.equal(await page.evaluate(() => localStorage.getItem('tn.mobileWikiPat:member')), savedCredentials);
+    for (const blank of [false, true]) {
+      const earlier = holdHealth('synthetic-member-pat', 200);
+      await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })));
+      await earlier.entered;
+      const untyped401 = holdRequest('/api/member/health', 'synthetic-member-pat', 401, true);
+      if (!blank) {
+        await page.click('#btnTopSettings');
+        await page.fill('#cfgToken', 'synthetic-member-pat');
+      }
+      await page.click('#btnSaveSettings');
+      await untyped401.entered;
+      untyped401.release();
+      await page.waitForFunction(() => !document.querySelector('#btnSaveSettings').disabled);
+      const warning = page.locator('#patAlert').filter({ hasText: 'HTTP 401' });
+      await warning.waitFor();
+      assert.equal(await page.locator('#chatInput').isDisabled(), true);
+
+      const success = page.waitForResponse(r => r.url().endsWith('/api/member/health') && r.ok());
+      earlier.release();
+      await (await success).finished();
+      await page.waitForTimeout(100);
+      assert.equal(await warning.isVisible(), true, 'older resume must not clear the newer warning');
+      assert.equal(await page.locator('#chatInput').isDisabled(), true);
+      assert.equal(await page.evaluate(() => localStorage.getItem('tn.mobileWikiPat:member')), savedCredentials);
+    }
     await page.click('#btnSaveSettings');
     await page.locator('#patAlert').waitFor({ state: 'hidden' });
     await page.waitForFunction(() => !document.querySelector('#chatInput').disabled);
     await page.click('#btnCloseSettings');
-    console.log('PASS mobile resume fails closed and retries without losing remembered PAT or ELM key');
+    console.log('PASS mobile same-PAT submission and blank retry ignore older resume checks and preserve credentials');
 
     // 1. Reload preserves PAT, ELM key, provider, and model automatically (no re-entry, no cookies, no chat persisted)
     const afterReload = page.waitForResponse(r => new URL(r.url()).pathname === '/api/member/models' && r.ok());
