@@ -15,12 +15,12 @@ import {
   WIKI_STATUS_POLL_MS,
   clearRememberedPatState,
   exchangeWikiPat,
-  fetchVerifiedPatHealth,
+  readVerifiedPatHealth,
   loadPatPrefsSync,
   loadRememberedPatStateAsync,
   loadRememberedPatStateSync,
   patAccountChanged,
-  patRejectionMessage,
+  wikiPatFailure,
   preparePatFields,
   savePatPrefs,
   saveRememberedPatState,
@@ -135,6 +135,8 @@ let serverModels = {
 let inFlight = null; // { abortCtrl, sessId, ui, rawAnswer, sources, model, autoModel }
 let healthTimer = 0;
 let healthRequest = 0;
+let patUnverified = true;
+let resumeCheck = null;
 let searchFilter = '';
 let userNearBottom = true;
 let patUi = null;
@@ -359,7 +361,7 @@ function autoResizeInput() {
 
 function syncSendButton() {
   const busy = !!inFlight;
-  const locked = WIKI_PAT_REQUESTED && !cfg.token;
+  const locked = WIKI_PAT_REQUESTED && (!cfg.token || patUnverified);
   btnSend.hidden = busy;
   btnStop.hidden = !busy;
   btnSend.disabled = busy || locked || !chatInputEl.value.trim();
@@ -441,15 +443,21 @@ function isCurrentHealthRequest(reqId, token) {
   return reqId === healthRequest && token === cfg.token;
 }
 
-async function refreshServerModels(url, headers, reqId, checkedToken) {
+async function refreshServerModels(url, headers, reqId, checkedToken, health) {
   try {
-    const res = await fetch(wikiApiUrl(url, 'models'), { method: 'GET', headers, ...(WIKI_PAT_REQUESTED && { redirect: 'error', cache: 'no-store' }) });
-    if (!isCurrentHealthRequest(reqId, checkedToken)) return;
-    if (WIKI_PAT_REQUESTED && (res.status === 401 || res.status === 403)) {
-      rejectActivePat(checkedToken, patRejectionMessage(res.status));
+    let data = Array.isArray(health?.local_models) ? health : null;
+    if (!data) {
+      const res = await fetch(wikiApiUrl(url, 'models'), { method: 'GET', headers, ...(WIKI_PAT_REQUESTED && { redirect: 'error', cache: 'no-store' }) });
+      if (!isCurrentHealthRequest(reqId, checkedToken)) return;
+      if (!res.ok) {
+        if (WIKI_PAT_REQUESTED) {
+          const failure = await wikiPatFailure(res, 'Wiki model discovery');
+          if (failure && isCurrentHealthRequest(reqId, checkedToken)) handleActivePatFailure(checkedToken, failure);
+        }
+        return;
+      }
+      data = await res.json();
     }
-    if (!res.ok) return;
-    const data = await res.json();
     if (!isCurrentHealthRequest(reqId, checkedToken)) return;
     if (typeof data?.default_local_model === 'string' && data.default_local_model.trim()) {
       serverModels.defaultLocal = data.default_local_model.trim();
@@ -490,6 +498,9 @@ async function refreshElmModelsIfNeeded() {
 }
 
 async function checkHealth(quiet = false, poll = false, verifiedHealth = null) {
+  if (!verifiedHealth && cfg.token && pendingPatReplacement?.recheckingToken === cfg.token) {
+    return { ok: false, superseded: true };
+  }
   clearTimeout(healthTimer);
   const reqId = ++healthRequest;
   const norm = WIKI_PAT_REQUESTED ? { ok: true, url: wikiPatServer } : normalizeServerUrl(cfg.serverUrl);
@@ -517,10 +528,11 @@ async function checkHealth(quiet = false, poll = false, verifiedHealth = null) {
     const res = verifiedHealth ? null : await fetch(wikiApiUrl(norm.url, 'health'), { method: 'GET', headers, ...(WIKI_PAT_REQUESTED && { redirect: 'error', cache: 'no-store' }) });
     if (!isCurrentHealthRequest(reqId, checkedToken)) return { ok: false, superseded: true, message: 'Superseded' };
     if (res && !res.ok) {
-      if (WIKI_PAT_REQUESTED && (res.status === 401 || res.status === 403)) {
-        const message = patRejectionMessage(res.status);
-        rejectActivePat(checkedToken, message);
-        return { ok: false, message };
+      if (WIKI_PAT_REQUESTED) {
+        const failure = await wikiPatFailure(res, 'Wiki PAT verification', { verification: true });
+        if (!isCurrentHealthRequest(reqId, checkedToken)) return { ok: false, superseded: true };
+        handleActivePatFailure(checkedToken, failure);
+        return { ok: false, message: failure.message };
       }
       const label = res.status === 401 ? 'Unauthorised' : `HTTP ${res.status}`;
       setConnectionStatus(label, res.status === 401 ? 'Check your lab access token' : norm.url, 'err');
@@ -530,8 +542,15 @@ async function checkHealth(quiet = false, poll = false, verifiedHealth = null) {
       if (!quiet) toast(msg, true);
       return { ok: false, message: msg };
     }
-    const data = verifiedHealth ?? await res.json();
+    const data = verifiedHealth ?? await (WIKI_PAT_REQUESTED ? readVerifiedPatHealth(res) : res.json());
     if (!isCurrentHealthRequest(reqId, checkedToken)) return { ok: false, superseded: true, message: 'Superseded' };
+    if (WIKI_PAT_REQUESTED) {
+      patUnverified = false;
+      patAlert.hidden = true;
+      patAlert.textContent = '';
+      patUi?.update(true, { remembered: !!cfg.rememberToken });
+      syncSendButton();
+    }
     if (WIKI_PAT_REQUESTED && typeof data?.pat_account === 'string' && data.pat_account.trim()) {
       const verifiedAccount = data.pat_account.trim();
       patAccount = verifiedAccount;
@@ -583,14 +602,21 @@ async function checkHealth(quiet = false, poll = false, verifiedHealth = null) {
     }
     if (!poll) {
       await Promise.all([
-        refreshServerModels(norm.url, headers, reqId, checkedToken),
+        refreshServerModels(norm.url, headers, reqId, checkedToken, WIKI_PAT_REQUESTED ? data : null),
         WIKI_PAT_REQUESTED && !WIKI_MEMBER_PAT ? Promise.resolve() : refreshElmModelsIfNeeded(),
       ]);
     }
-    if (WIKI_PAT_REQUESTED && !cfg.token) return { ok: false, message: patAlert.textContent };
+    if (WIKI_PAT_REQUESTED && (!cfg.token || patUnverified)) return { ok: false, message: patAlert.textContent };
     return { ok: true, message: `Connected (${chunkText}${reindexing ? ', reindexing in progress' : ''}, ${latencyMs} ms).` };
-  } catch {
+  } catch (error) {
     if (!isCurrentHealthRequest(reqId, checkedToken)) return { ok: false, superseded: true, message: 'Superseded' };
+    if (WIKI_PAT_REQUESTED) {
+      const message = error instanceof TypeError
+        ? 'Wiki PAT verification could not reach the server. Retry in Settings.'
+        : 'Wiki PAT verification did not confirm the session. Retry in Settings.';
+      handleActivePatFailure(checkedToken, { message, rejected: false });
+      return { ok: false, message };
+    }
     setConnectionStatus('Offline', 'Could not reach server — check network', 'err');
     const msg = 'Could not reach the Lab Wiki RAG server. Check the URL, VPN/network, and CORS.';
     if (!quiet) toast(msg, true);
@@ -1051,7 +1077,7 @@ function renderActiveSession() {
 // ---- Send Query & SSE Streaming ----
 async function sendQuery(rawQuery) {
   const query = String(rawQuery || '').trim();
-  if (!query || inFlight) return;
+  if (!query || inFlight || (WIKI_PAT_REQUESTED && cfg.token && patUnverified)) return;
 
   const effectiveModel = currentEffectiveModel(cfg.provider, cfg.model);
   const check = WIKI_PAT_REQUESTED && (!WIKI_MEMBER_PAT || !cfg.token)
@@ -1202,8 +1228,12 @@ async function sendQuery(rawQuery) {
     });
 
     if (!res.ok) {
-      if (WIKI_PAT_REQUESTED && check.token === cfg.token && (res.status === 401 || res.status === 403)) {
-        rejectActivePat(check.token, patRejectionMessage(res.status));
+      if (WIKI_PAT_REQUESTED && check.token === cfg.token) {
+        const failure = await wikiPatFailure(res.clone(), 'Wiki search');
+        if (failure && check.token === cfg.token) {
+          handleActivePatFailure(check.token, failure);
+          throw new Error(failure.message);
+        }
       }
       let detail = `HTTP ${res.status}`;
       try {
@@ -1495,7 +1525,7 @@ function reconcileStoredCredentials({ notifyIfInvalidated = false } = {}) {
     }
   }
 
-  patUi?.update(!!cfg.token, { remembered: !!cfg.rememberToken });
+  patUi?.update(!!cfg.token, { remembered: !!cfg.rememberToken, unverified: patUnverified });
   syncSettingsProviderUi();
   if (!settingsSheetOverlay.hidden) {
     cfgRememberToken.checked = !!cfg.rememberToken;
@@ -1505,6 +1535,9 @@ function reconcileStoredCredentials({ notifyIfInvalidated = false } = {}) {
   renderModelPillAndHint();
   syncSendButton();
   if (cfg.token && cfg.token !== previousToken) {
+    patUnverified = true;
+    patUi?.update(true, { remembered: !!cfg.rememberToken, unverified: true });
+    syncSendButton();
     patAlert.hidden = true;
     patAlert.textContent = '';
     checkHealth(true);
@@ -1567,7 +1600,7 @@ function openSettingsSheet() {
   cfgRememberElmKey.checked = !!cfg.rememberElmKey;
   if (cfgTopK) cfgTopK.value = String(normalizeTopK(cfg.topK));
   cfgOnCampusOnly.checked = !!cfg.onCampusOnly;
-  patUi?.update(!!cfg.token, { remembered: !!cfg.rememberToken });
+  patUi?.update(!!cfg.token, { remembered: !!cfg.rememberToken, unverified: patUnverified });
   syncSettingsProviderUi();
   renderSettingsModelSelect();
   showSettingsDiag('');
@@ -1595,6 +1628,20 @@ function setStatusForMissingPat() {
     WIKI_PAT_AVAILABLE ? 'Verify your PAT in Settings' : WIKI_PAT_INSTRUCTION, 'warn');
 }
 
+function handleActivePatFailure(token, { rejected, message }) {
+  if (!token || token !== cfg.token || pendingPatReplacement?.committing) return;
+  if (rejected) {
+    rejectActivePat(token, message);
+    return;
+  }
+  patUnverified = true;
+  patAlert.hidden = false;
+  patAlert.textContent = message;
+  patUi?.update(true, { remembered: !!cfg.rememberToken, unverified: true });
+  setConnectionStatus('Wiki verification needed', message, 'warn');
+  syncSendButton();
+}
+
 function rejectActivePat(token, message) {
   if (!token || token !== cfg.token || pendingPatReplacement?.committing) return;
   if (WIKI_PAT_PERSISTABLE) {
@@ -1619,6 +1666,7 @@ function expirePatSession(message = '', {
     pendingPatReplacement = null;
   }
   healthRequest += 1;
+  patUnverified = true;
   clearTimeout(healthTimer);
   const hadToken = !!cfg.token;
   const wipeSecrets = hadToken || clearStored || clearMemorySecrets;
@@ -1690,6 +1738,17 @@ async function handlePatSettings() {
   // If a verified PAT is already active and the token field was left blank, update model/topK
   // and remember preferences without wiping the active session.
   if (!pat && cfg.token) {
+    if (patUnverified) {
+      btnSaveSettings.disabled = true;
+      showSettingsDiag('Verifying wiki PAT…');
+      const epoch = patEpoch;
+      const result = await checkHealth(true);
+      if (epoch === patEpoch) {
+        btnSaveSettings.disabled = false;
+        if (!result.superseded) showSettingsDiag(result.message, result.ok ? 'ok' : 'err');
+      }
+      return;
+    }
     // Guard against stale tabs: if credentials were cleared, rotated, or had ELM forgotten in
     // another tab since this tab loaded/saved, reconcile instead of overwriting newer state.
     if (WIKI_PAT_PERSISTABLE && (cfg.rememberToken || cfg.rememberElmKey || persistedCredVersion)) {
@@ -1746,13 +1805,19 @@ async function handlePatSettings() {
   if (!hadActiveToken) expirePatSession();
   const opEpoch = ++patEpoch;
   const replacement = { expectedVersion: persistedCredVersion, revokedPrevious: false };
+  if (hadActiveToken && pat === prevToken) {
+    replacement.recheckingToken = prevToken;
+    healthRequest += 1;
+    clearTimeout(healthTimer);
+    patUnverified = true;
+    syncSendButton();
+  }
   pendingPatReplacement = replacement;
   btnSaveSettings.disabled = true;
   showSettingsDiag('Verifying wiki PAT…');
   try {
-    const verifiedToken = await exchangeWikiPat(pat);
+    const { token: verifiedToken, health } = await exchangeWikiPat(pat);
     if (opEpoch !== patEpoch) return;
-    const health = await fetchVerifiedPatHealth(verifiedToken);
     await pendingCredentialClear;
     if (opEpoch !== patEpoch) return;
     if (WIKI_PAT_PERSISTABLE &&
@@ -1823,8 +1888,12 @@ async function handlePatSettings() {
   } catch (err) {
     if (opEpoch !== patEpoch) return;
     if (hadActiveToken && !replacement.revokedPrevious) {
-      checkHealth(true);
-      showSettingsDiag(`Replacement PAT failed: ${err.message} Previous PAT is still active.`, 'err');
+      if (pat === prevToken) {
+        handleActivePatFailure(prevToken, { rejected: err.patRejected === true, message: err.message });
+        showSettingsDiag(err.message, 'err');
+        return;
+      }
+      showSettingsDiag(`Replacement PAT failed: ${err.message} Previous PAT was kept.`, 'err');
     } else {
       expirePatSession(err.message, { clearStored: false });
       showSettingsDiag(err.message, 'err');
@@ -2042,12 +2111,25 @@ function wireEvents() {
     }
   });
 
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden) {
-      clearTimeout(healthTimer);
-    } else if (cfg.token) {
-      checkHealth(true, true);
+  const resumeHealth = () => {
+    if (!cfg.token || resumeCheck?.token === cfg.token) return;
+    const check = { token: cfg.token };
+    resumeCheck = check;
+    const needsModels = WIKI_PAT_REQUESTED && patUnverified;
+    if (WIKI_PAT_REQUESTED) {
+      patUnverified = true;
+      syncSendButton();
     }
+    checkHealth(true, !needsModels).finally(() => {
+      if (resumeCheck === check) resumeCheck = null;
+    });
+  };
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) clearTimeout(healthTimer);
+    else resumeHealth();
+  });
+  window.addEventListener('pageshow', event => {
+    if (event.persisted) resumeHealth();
   });
 }
 
@@ -2080,7 +2162,7 @@ async function restoreRememberedPatBackup() {
     model: prefs?.model || '',
     topK: prefs?.topK ?? cfg.topK,
   };
-  patUi?.update(!!cfg.token, { remembered: !!cfg.rememberToken });
+  patUi?.update(!!cfg.token, { remembered: !!cfg.rememberToken, unverified: patUnverified });
   syncSettingsProviderUi();
   renderModelPillAndHint();
   if (!activeSession().messages.length) renderEmptyState();
@@ -2103,7 +2185,7 @@ function init() {
         toast('Wiki PAT cleared');
       },
     });
-    patUi?.update(!!cfg.token, { remembered: !!cfg.rememberToken });
+    patUi?.update(!!cfg.token, { remembered: !!cfg.rememberToken, unverified: patUnverified });
     cfgUrl.readOnly = true;
     cfgRememberElmKey.closest('label').hidden = !WIKI_MEMBER_PAT;
     cfgUrl.parentElement.querySelector('.preset-row').hidden = true;

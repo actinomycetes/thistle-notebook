@@ -20,6 +20,7 @@ class OwnerAccessTests(unittest.IsolatedAsyncioTestCase):
         self.wiki_requests = []
         self.model_messages = []
         self.revoked = False
+        self.current_user_response = None
         self.pages = {
             "100": {"title": "Fixture", "body": {"view": {"value": "<h2>Notes</h2><p>Verified notes.</p>"}}},
             "101": {"title": "Restricted", "body": {"view": {"value": "<h2>Notes</h2><p>Restricted notes.</p>"}}},
@@ -76,8 +77,10 @@ class OwnerAccessTests(unittest.IsolatedAsyncioTestCase):
         self.wiki_requests.append(request.url.path)
         pat = request.headers["Authorization"]
         if pat == "Bearer expired" or self.revoked:
-            return httpx.Response(401)
+            return httpx.Response(401, json={"statusCode": 401, "message": "Synthetic expired PAT"})
         if request.url.path.endswith("/user/current"):
+            if self.current_user_response is not None:
+                return self.current_user_response
             if pat == "Bearer shared-lab-token":
                 return httpx.Response(200, json={"type": "anonymous"})
             token = pat.removeprefix("Bearer ")
@@ -112,7 +115,7 @@ class OwnerAccessTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_identity_expiry_revocation_and_legacy_token(self):
-        for token, status in [("ordinary", 403), ("expired", 401), ("shared-lab-token", 401)]:
+        for token, status in [("ordinary", 403), ("expired", 401), ("shared-lab-token", 502)]:
             with self.subTest(token=token):
                 self.assertEqual((await self.chat(token, owner=True)).status_code, status)
         self.assertEqual(self.wiki_requests, ["/rest/api/user/current"] * 3)
@@ -121,6 +124,37 @@ class OwnerAccessTests(unittest.IsolatedAsyncioTestCase):
         self.revoked = True
         self.assertEqual((await self.chat("owner", owner=True)).status_code, 401)
         self.assertEqual(len(self.model_messages), 1)
+
+    async def test_verification_unavailable_is_distinct_from_revocation(self):
+        async def health(pat="ordinary"):
+            return await self.client.get("/api/member/health", headers={"Authorization": f"Bearer {pat}"})
+
+        for response in (
+            httpx.Response(302, headers={"Location": "https://login.invalid/secret"}),
+            httpx.Response(401, text="proxy text"),
+            httpx.Response(403, text="proxy text"),
+            httpx.Response(404),
+            httpx.Response(200, text="<html>proxy</html>"),
+            httpx.Response(200, json={"type": "anonymous"}),
+            httpx.Response(200, json={"type": "known"}),
+        ):
+            with self.subTest(upstream=response.status_code):
+                self.current_user_response = response
+                result = await health()
+                self.assertEqual(result.status_code, 502)
+                self.assertEqual(result.json(), {"detail": {
+                    "code": "pat_unavailable", "upstream_status": response.status_code,
+                }})
+
+        self.current_user_response = None
+        self.wiki_requests.clear()
+        success = await health()
+        self.assertEqual(success.status_code, 200)
+        self.assertEqual(success.json()["local_models"], ["fixture-local"])
+        self.assertEqual(self.wiki_requests, ["/rest/api/user/current"])
+        expired = await health("expired")
+        self.assertEqual(expired.status_code, 401)
+        self.assertEqual(expired.json(), {"detail": {"code": "pat_invalid"}})
 
     async def test_matching_owner_pat_can_search_full_index_only_on_owner_route(self):
         self.denied = {"100", "101", "200"}
@@ -280,7 +314,7 @@ class OwnerAccessTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("RZ3_L05_12", str(self.model_messages))
 
     async def test_content_verification_errors_stop_inference(self):
-        for upstream, expected in [(401, 401), (503, 502)]:
+        for upstream, expected in [(401, 502), (503, 502)]:
             self.page_failure = upstream
             self.assertEqual((await self.chat()).status_code, expected)
         self.assertEqual(self.model_messages, [])

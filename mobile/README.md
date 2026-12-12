@@ -17,7 +17,7 @@ Built in the same zero-build vanilla HTML/CSS/ES-module style as the Thistle sui
 - **Privacy & CORS**
   - Enforces a strict Content Security Policy matching Thistle Notebook (`connect-src 'self' https://elm.edina.ac.uk https://lab-wiki-rag.tagawa-lab.org http://localhost:8000 http://127.0.0.1:8000`).
   - Hosting on GitHub Pages under `https://actinomycetes.github.io/<repo>/` matches `DEFAULT_ALLOWED_ORIGINS` in `thistle-notebook/server/rag-backend/rag_server.py` out of the box and shares the `tn.wikiRag` / `tn.wikiRagToken` configuration keys if used alongside Thistle Notebook.
-  - By default, the PAT, ELM key, and Wiki Assist chats stay in memory for the current page. On personal devices (such as an iPhone/iPad Home Screen web app), users can opt in to remembering their Wiki PAT and/or ELM key in client-side browser storage (`localStorage` + `IndexedDB` backup, never cookies); chats remain in memory, and Clear PAT or 401/403 revocation wipes stored credentials.
+  - By default, the PAT, ELM key, and Wiki Assist chats stay in memory for the current page. On personal devices (such as an iPhone/iPad Home Screen web app), users can opt in to remembering their Wiki PAT and/or ELM key in client-side browser storage (`localStorage` + `IndexedDB` backup, never cookies); chats remain in memory. Clear PAT or a confirmed credential rejection wipes stored credentials. If the wiki cannot verify access temporarily, search pauses and the saved credentials are kept. Open Settings and choose Verify wiki PAT with the PAT field blank to retry.
 
 ## Running locally
 

@@ -1816,7 +1816,7 @@ async def pat_health(response, authorization, *, owner_key=None):
     return {
         "status": "ok", "reindexing": rag_index.is_building, "pat_account": account,
         "wiki_sync_login_required": CRAWLER_LOGIN_MARKER.is_file(), "default_local_model": DEFAULT_LOCAL_MODEL,
-        "local_auto": len(models) > 1 and bool(auto_model), "local_auto_complex_model": auto_model or None,
+        "local_models": models, "local_auto": len(models) > 1 and bool(auto_model), "local_auto_complex_model": auto_model or None,
         **(elm_member_settings() if owner_key is None else {}),
     }
 
