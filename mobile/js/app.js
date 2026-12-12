@@ -1725,6 +1725,8 @@ async function handlePatSettings() {
     : cfgCustomModel.value.trim();
   const chosenTopK = normalizeTopK(cfgTopK?.value, cfg.topK || 5);
   const provider = WIKI_MEMBER_PAT && cfgProvider.value === 'elm' ? 'elm' : 'local';
+  const previousLocalModel = cfgModelSelect.disabled && provider === 'local' && cfg.provider === 'local'
+    ? cfg.model : '';
   const elmKey = WIKI_MEMBER_PAT ? cfgElmKey.value.trim() : '';
   const rememberToken = WIKI_PAT_PERSISTABLE && !!cfgRememberToken.checked;
   const rememberElmKey = WIKI_MEMBER_PAT && !!cfgRememberElmKey.checked;
@@ -1846,13 +1848,15 @@ async function handlePatSettings() {
     );
     const clearElm = elmAccountMismatch || (samePreFilledElm && replacement.revokedPrevious);
     const nextRememberElmKey = !clearElm && rememberElmKey;
+    const retainedModel = prevAccount && prevAccount === nextAccount ? previousLocalModel : '';
+    const nextModel = provider === 'local' && changedAccount ? '' : chosenModel || retainedModel;
     const nextCfg = {
       ...cfg,
       token: verifiedToken,
       topK: chosenTopK,
       rememberToken,
       rememberElmKey: nextRememberElmKey,
-      ...(clearElm ? { provider: 'local', elmKey: '', model: '' } : { provider, elmKey, model: chosenModel }),
+      ...(clearElm ? { provider: 'local', elmKey: '', model: '' } : { provider, elmKey, model: nextModel }),
     };
     replacement.committing = true;
     healthRequest += 1;
@@ -1868,6 +1872,11 @@ async function handlePatSettings() {
         return;
       }
       persistedCredVersion = save?.record?.version || '';
+    }
+    if (retainedModel) {
+      // Only offer the retained selection once the new session has reported its catalog.
+      serverModels.localModels = [];
+      serverModels.localAuto = false;
     }
     cfg = nextCfg;
     pendingPatReplacement = null;

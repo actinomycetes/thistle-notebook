@@ -428,6 +428,8 @@ async function checkMobileRememberedCredentials(browser, origin) {
   const context = await browser.newContext({ ...devices['iPhone 13'], serviceWorkers: 'block' });
   try {
     let revoke = false;
+    let includeCatalogInHealth = false;
+    const localModels = ['fixture-local', 'fixture-alt'];
     const heldRequests = new Map();
     function holdRequest(endpoint, token, status, proxy = false) {
       let arrived;
@@ -492,13 +494,14 @@ async function checkMobileRememberedCredentials(browser, origin) {
             status: 'ok',
             default_local_model: 'fixture-local',
             pat_account: account,
+            ...(includeCatalogInHealth ? { local_models: localModels } : {}),
             default_elm_model: campusModel,
             on_campus_elm_orgs: ['qwen'],
           },
         });
       }
       if (endpoint === '/api/member/models') {
-        return route.fulfill({ headers, json: { local_models: ['fixture-local', 'fixture-alt'] } });
+        return route.fulfill({ headers, json: { local_models: localModels } });
       }
       const body = request.postDataJSON();
       chatRequests.push({ token, account, provider: body.provider, elmKey: body.elm_api_key || '', model: body.model });
@@ -926,6 +929,42 @@ async function checkMobileRememberedCredentials(browser, origin) {
     await page.getByText('Persisted member answer', { exact: true }).waitFor();
     assert.equal(chatRequests.at(-1).model, 'fixture-local');
     console.log('PASS mobile model pickers use the verified catalog and discard a removed saved model');
+
+    includeCatalogInHealth = true;
+    await page.click('#btnModelPicker');
+    await page.getByRole('radio', { name: /fixture-alt/ }).click();
+    const tokenBeforeRetry = chatRequests.at(-1).token;
+    for (const submittedPat of ['', tokenBeforeRetry, 'synthetic-other-member-pat']) {
+      const failure = holdHealth(tokenBeforeRetry, 502);
+      await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })));
+      await failure.entered;
+      failure.release();
+      await page.locator('#patAlert').filter({ hasText: 'HTTP 502' }).waitFor();
+      await page.click('#btnTopSettings');
+      assert.equal(await page.locator('#cfgModelSelect').isDisabled(), true);
+      if (submittedPat) await page.fill('#cfgToken', submittedPat);
+      await page.click('#btnSaveSettings');
+      await page.locator('#patAlert').waitFor({ state: 'hidden' });
+      if (!submittedPat) await page.click('#btnCloseSettings');
+      else await page.locator('#settingsSheetOverlay').waitFor({ state: 'hidden' });
+
+      const switchedAccount = submittedPat && submittedPat !== tokenBeforeRetry;
+      const expectedModel = switchedAccount ? 'fixture-local' : 'fixture-alt';
+      const expectedPreference = switchedAccount ? '' : expectedModel;
+      assert.equal(await page.locator('#modelPillLabel').textContent(), expectedModel);
+      assert.equal(
+        await page.evaluate(() => JSON.parse(localStorage.getItem('tn.mobileWikiPatPrefs:member')).model),
+        expectedPreference,
+      );
+      const answers = page.getByText('Persisted member answer', { exact: true });
+      const nextAnswer = answers.nth(await answers.count());
+      await page.fill('#chatInput', 'Search after wiki verification retry');
+      await page.click('#btnSend');
+      await nextAnswer.waitFor();
+      assert.equal(chatRequests.at(-1).model, expectedModel);
+      assert.equal(chatRequests.at(-1).token, submittedPat || tokenBeforeRetry);
+    }
+    console.log('PASS mobile PAT retries keep a valid same-account model and reset it on an account switch');
   } finally {
     await context.close();
   }
