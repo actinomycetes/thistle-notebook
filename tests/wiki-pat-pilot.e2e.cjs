@@ -283,6 +283,10 @@ async function checkProductionFrontend(browser, origin, mobile, owner = true) {
         const earlier = armHealthGate(expectedPat);
         await page.click(controls.settings);
         await earlier.arrivedPromise;
+        // The network request can start while the desktop drawer is still sliding open.
+        await page.locator('#wikiRagDrawer').evaluate(drawer =>
+          Promise.all(drawer.getAnimations().map(animation => animation.finished))
+        );
         assert.equal(await page.locator(controls.verify).isVisible(), true);
         if (!blank) await page.fill(controls.token, expectedPat);
         failNextHealth = true;
